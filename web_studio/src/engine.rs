@@ -697,6 +697,14 @@ pub fn resolve_generation_plan(
                 "自動 [CFG {:.1} / {}段 / {} / {}]",
                 take.cfg, steps, model_arg, take.priority
             );
+            let cfg_warn = format!(
+                "CFG > 1.0 のため Turbo LoRA が外れ、ベースモデル {} ステップ × 2 パス（通常の約 6〜10 倍の時間）になります。通常の速さに戻すには CFG を 1.0 にしてください。",
+                steps
+            );
+            warning = Some(match warning {
+                Some(prev) => format!("{} / {}", prev, cfg_warn),
+                None => cfg_warn,
+            });
         } else if is_fl2va_model {
             match take.priority.as_str() {
                 "fastest" => {
