@@ -22,6 +22,7 @@ const state = {
   worker: { alive: false, gpu_pci_bus: null, loaded_model: null },
   enhDraftPrompts: {},
   enhancedSourceKey: null,
+  currentPlayer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -596,13 +597,18 @@ function renderRenders() {
       </div>
       <div class="cut-meta">${escapeHtml(segDesc)}</div>
       <div class="hist-btns" style="margin-top:5px">
-        <button class="btn btn-xs btn-accent" data-act="play">▶ 再生</button>
-        <a class="btn btn-xs" href="${url}?download=1&name=${encodeURIComponent(r.name + '.mp4')}">⬇ ダウンロード</a>
-        <button class="btn btn-xs btn-danger" data-act="del">削除</button>
+        <button class="btn btn-xs btn-accent" data-act="play">${escapeHtml(t("btn_play"))}</button>
+        <button class="btn btn-xs" data-act="popup">${escapeHtml(t("btn_popup_play"))}</button>
+        <a class="btn btn-xs" href="${url}?download=1&name=${encodeURIComponent(r.name + '.mp4')}">${escapeHtml(t("dl_btn"))}</a>
+        <button class="btn btn-xs btn-danger" data-act="del">${escapeHtml(t("dlg_delete_btn"))}</button>
       </div>
     `;
     div.querySelector('[data-act="play"]').addEventListener("click", () => {
       playRender(r);
+    });
+    div.querySelector('[data-act="popup"]').addEventListener("click", () => {
+      playRender(r);
+      openPopupForCurrentPlayer(0);
     });
     div.querySelector('[data-act="del"]').addEventListener("click", async () => {
       await api(`/api/projects/${state.project.id}/renders/${r.id}`, { method: "DELETE" });
@@ -678,6 +684,7 @@ function renderHistory() {
         </div>
         <div class="hist-btns">
           ${t.status === "done" ? `<button class="btn btn-xs btn-accent" data-act="play">${escapeHtml(window.t("btn_play"))}</button>` : ""}
+          ${t.status === "done" ? `<button class="btn btn-xs" data-act="popup">${escapeHtml(window.t("btn_popup_play"))}</button>` : ""}
           <button class="btn btn-xs" data-act="load">${escapeHtml(window.t("btn_load_take"))}</button>
           ${t.enhanced_prompt || t.enhanced_negative_prompt ? `<button class="btn btn-xs" data-act="show_en">${escapeHtml(window.t("btn_show_enhanced"))}</button>` : ""}
           ${t.status === "done" && !isActive ? `<button class="btn btn-xs" data-act="adopt">${escapeHtml(window.t("btn_adopt"))}</button>` : ""}
@@ -691,6 +698,14 @@ function renderHistory() {
     if (th) th.addEventListener("click", playFn);
     const pb = div.querySelector('[data-act="play"]');
     if (pb) pb.addEventListener("click", playFn);
+    const popb = div.querySelector('[data-act="popup"]');
+    if (popb) {
+      popb.addEventListener("click", () => {
+        if (t.status !== "done") return;
+        playTake(t);
+        openPopupForCurrentPlayer(0);
+      });
+    }
     div.querySelector('[data-act="load"]').addEventListener("click", () => {
       loadTakeIntoForm(t);
       showToast("履歴の設定とマテリアル参照をフォームへ読み込みました（元の履歴は変更されません）");
@@ -739,10 +754,14 @@ function playTake(t) {
   const srcName = t.video_preview || t.video_master;
   if (!srcName) return;
   const url = `/api/projects/${state.project.id}/outputs/${encodeURIComponent(srcName)}`;
+  const title = `Cut #${t.cut_number} | seed ${t.seed} | ${t.resolved_model}`;
+  const dlUrl = `${url}?download=1&name=${encodeURIComponent(`cut${t.cut_number}_s${t.seed}_preview.mp4`)}`;
+  state.currentPlayer = { url, title, downloadUrl: dlUrl };
   video.src = url;
   video.classList.add("visible");
   placeholder.classList.add("hidden");
-  $("playerMeta").textContent = `Cut #${t.cut_number} | seed ${t.seed} | ${t.resolved_model}`;
+  $("btnPopupPlayer").classList.remove("hidden");
+  $("playerMeta").textContent = title;
   $("playerMeta").className = "badge badge-accent";
 
   // Next cut default number = current cut number + 1
@@ -812,10 +831,14 @@ function playRender(r) {
   const video = $("mainVideo");
   const placeholder = $("playerPlaceholder");
   const url = `/api/projects/${state.project.id}/renders/${encodeURIComponent(r.file_name)}`;
+  const title = `${r.name} (${r.duration_sec}s)`;
+  const dlUrl = `${url}?download=1&name=${encodeURIComponent(r.name + ".mp4")}`;
+  state.currentPlayer = { url, title, downloadUrl: dlUrl };
   video.src = url;
   video.classList.add("visible");
   placeholder.classList.add("hidden");
-  $("playerMeta").textContent = `連続レンダリング: ${r.name} (${r.duration_sec}s)`;
+  $("btnPopupPlayer").classList.remove("hidden");
+  $("playerMeta").textContent = title;
   $("playerMeta").className = "badge badge-ok";
   $("nextCutBox").classList.add("hidden");
   $("takeMaterialsBox").classList.add("hidden");
@@ -1393,12 +1416,34 @@ function openTextModal(title, text) {
   modal.classList.remove("hidden");
 }
 
-function openMediaModal(url, title, ext) {
+function openPopupForCurrentPlayer(explicitStartSec = null) {
+  if (!state.currentPlayer) return;
+  const mainVid = $("mainVideo");
+  const startTime =
+    explicitStartSec !== null
+      ? explicitStartSec
+      : mainVid && !Number.isNaN(mainVid.currentTime)
+        ? mainVid.currentTime
+        : 0;
+  if (mainVid && !mainVid.paused) {
+    mainVid.pause();
+  }
+  openMediaModal(state.currentPlayer.url, state.currentPlayer.title, "mp4", {
+    downloadUrl: state.currentPlayer.downloadUrl,
+    startTime,
+    syncBackToMain: true,
+  });
+}
+
+let modalSyncBackToMain = false;
+
+function openMediaModal(url, title, ext, opts = {}) {
   const modal = $("mediaModal");
   const body = $("modalBody");
-  $("modalTitle").textContent = title || "プレビュー";
+  modalSyncBackToMain = !!opts.syncBackToMain;
+  $("modalTitle").textContent = title || "Preview";
   $("modalDownloadBtn").classList.remove("hidden");
-  $("modalDownloadBtn").href = `${url}?download=1`;
+  $("modalDownloadBtn").href = opts.downloadUrl || `${url}?download=1`;
   body.innerHTML = "";
   if (isImageExt(ext)) {
     const img = document.createElement("img");
@@ -1411,6 +1456,17 @@ function openMediaModal(url, title, ext) {
     vid.controls = true;
     vid.autoplay = true;
     vid.playsInline = true;
+    if (opts.startTime && opts.startTime > 0) {
+      vid.addEventListener(
+        "loadedmetadata",
+        () => {
+          try {
+            vid.currentTime = Math.min(opts.startTime, vid.duration || opts.startTime);
+          } catch {}
+        },
+        { once: true }
+      );
+    }
     body.appendChild(vid);
   } else if (isAudioExt(ext)) {
     const aud = document.createElement("audio");
@@ -1419,7 +1475,7 @@ function openMediaModal(url, title, ext) {
     aud.autoplay = true;
     body.appendChild(aud);
   } else {
-    body.innerHTML = `<div class="hint">この形式はブラウザ内プレビューに未対応です。右上のダウンロードボタンから取得してください。</div>`;
+    body.innerHTML = `<div class="hint">Preview not supported in browser. Use Download instead.</div>`;
   }
   modal.classList.remove("hidden");
 }
@@ -1427,9 +1483,17 @@ function openMediaModal(url, title, ext) {
 function closeMediaModal() {
   const modal = $("mediaModal");
   const body = $("modalBody");
+  const mainVid = $("mainVideo");
   body.querySelectorAll("video, audio").forEach((el) => {
-    try { el.pause(); el.src = ""; } catch {}
+    try {
+      if (modalSyncBackToMain && el.tagName === "VIDEO" && mainVid && !Number.isNaN(el.currentTime)) {
+        mainVid.currentTime = el.currentTime;
+      }
+      el.pause();
+      el.src = "";
+    } catch {}
   });
+  modalSyncBackToMain = false;
   body.innerHTML = "";
   modal.classList.add("hidden");
 }
@@ -2113,6 +2177,7 @@ function bindEvents() {
   });
 
   // Media lightbox modal close handlers
+  $("btnPopupPlayer").addEventListener("click", () => openPopupForCurrentPlayer(null));
   $("btnCloseModal").addEventListener("click", closeMediaModal);
   $("mediaModal").addEventListener("click", (e) => {
     if (e.target === $("mediaModal")) closeMediaModal();
