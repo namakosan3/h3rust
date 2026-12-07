@@ -316,7 +316,10 @@ C:\work\h3rust\target\release\h3rust.exe worker --device 0
 
 ### モデルの維持・自動退避・モデル解放の仕組み
 - **Phase 1 キャッシュヒット時（シード変更・ステップ調整等）**：Qwen3-VL を起動しないため、GPU 上の DiT を **0.000 秒でそのまま再利用**して即サンプリングを開始します。
-- **Phase 1 キャッシュミス時（新規プロンプト・画像変更）や VRAM 余裕 12 GiB 未満の Phase 3 デコード時**：LoRA マージ済み DiT の連続ウェイト領域（`arena.buf`）だけをピン留めホスト RAM へ一瞬退避（非同期 D2H 約 0.5 秒）→ Qwen3-VL / VAE を安全に実行 → 終了後に GPU VRAM へ即復帰（非同期 H2D 約 0.5 秒）します。これにより **16 GiB / 24 GiB GPU でも OOM を起こさず、ディスク再読込と LoRA 再適用を完全にスキップ**します（ホスト RAM が不足する環境では自動で破棄→再読込にフォールバックします）。
+- **イミュータブル・ピン留め RAM スナップショット＋遅延アンパーク（Lazy Unpark）**：
+  - Phase 1 キャッシュミス時（新規プロンプト・画像変更）や VRAM 余裕が少ない Phase 3 デコード時（**INT8 VAE は空き VRAM 11.8 GiB 未満、FP16 VAE は空き VRAM 9.5 GiB 未満**で自動発動）は、LoRA マージ済み DiT の連続ウェイト領域（`arena.buf`）をピン留めホスト RAM へ退避して Qwen3-VL / VAE を安全に実行します。
+  - 初回退避時にピン留め RAM 上へ不変スナップショットを 1 度作成して保持するため、**2 回目以降の再退避は GPU バッファ解放のみ（約 5〜60 ms）**で完了し、復帰も次の Phase 2 開始直前まで遅延（不要な往復コピーを排除）されます。
+  - 復帰時の GPU メモリ確保（`GpuBuf::try_alloc`）に失敗した場合もクラッシュせず自動で退避バッファを破棄して通常読込へフォールバックするため、**RTX 5060 Ti (16 GiB) / RTX 4090 (24 GiB) / RTX 5090 (32 GiB) の全環境で OOM なく安全に連続稼働**します。
 - **モデル／LoRA／`--offload-layers` を変えた場合**：キャッシュキー不一致を検出して古い DiT を自動アンロードし、新しいモデルをロード・常駐します。
 - **明示的なモデル解放（`UNLOAD` と `QUIT` の使い分け）**：
   - **`UNLOAD`**：DiT の GPU VRAM（11〜20 GiB）およびピン留め RAM を `cudaFree` / `cudaFreeHost` で全解放します。同じ GPU で後ほど別ジョブを投げる前提で、CUDA コンテキスト（約 300〜500 MiB）のみ残します。
@@ -390,7 +393,7 @@ finally:
     w.close()  # QUIT -> cudaDeviceReset() で VRAM 0 MiB まで完全解放
 ```
 
-> **単発コマンドしか叩けないハーネスの場合**：`h3rust-web.exe` をローカル起動しておき、HTTP API（`POST /api/projects/{pid}/generate` に `"keep_model": true`、解放時は `POST /api/worker/unload`）を呼ぶことで同等のモデル常駐・自動解放を利用できます。
+> **単発コマンドしか叩けないハーネスの場合**：`h3rust-web.exe` をローカル起動しておき、HTTP API（`POST /api/projects/{pid}/generate` に `"keep_model": true` で FIFO キュー投入、`GET /api/queue` で進捗確認、`POST /api/jobs/{jid}/cancel` や `POST /api/queue/clear` でキャンセル、解放時は `POST /api/worker/unload`）を呼ぶことで同等のモデル常駐・自動解放を利用できます。詳細は [web_studio/README_WEB.md](web_studio/README_WEB.md) を参照してください。
 
 ---
 
