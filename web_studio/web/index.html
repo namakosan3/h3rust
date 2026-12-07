@@ -227,14 +227,22 @@
           <div class="mat-slot" data-slot="first_key">
             <div class="mat-head">
               <span>開始キーフレーム</span>
-              <label class="btn btn-xs">選択<input type="file" accept="image/*" class="hidden-file" data-upload="first_key" /></label>
+              <div class="inline-controls">
+                <button type="button" class="btn btn-xs btn-adj-key" data-key-slot="first_key" data-adj-dir="prev" title="前のカットの最終フレームをセット">前カット最後</button>
+                <button type="button" class="btn btn-xs btn-adj-key" data-key-slot="first_key" data-adj-dir="next" title="次のカットの先頭フレームをセット">次カット最初</button>
+                <label class="btn btn-xs">選択<input type="file" accept="image/*" class="hidden-file" data-upload="first_key" /></label>
+              </div>
             </div>
             <div id="slot_first_key" class="mat-body empty">未設定</div>
           </div>
           <div class="mat-slot" data-slot="last_key">
             <div class="mat-head">
               <span>終了キーフレーム</span>
-              <label class="btn btn-xs">選択<input type="file" accept="image/*" class="hidden-file" data-upload="last_key" /></label>
+              <div class="inline-controls">
+                <button type="button" class="btn btn-xs btn-adj-key" data-key-slot="last_key" data-adj-dir="prev" title="前のカットの最終フレームをセット">前カット最後</button>
+                <button type="button" class="btn btn-xs btn-adj-key" data-key-slot="last_key" data-adj-dir="next" title="次のカットの先頭フレームをセット">次カット最初</button>
+                <label class="btn btn-xs">選択<input type="file" accept="image/*" class="hidden-file" data-upload="last_key" /></label>
+              </div>
             </div>
             <div id="slot_last_key" class="mat-body empty">未設定</div>
           </div>

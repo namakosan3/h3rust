@@ -931,7 +931,9 @@ fn handle_extract_frame(stream: &mut TcpStream, pid: &str, req: &HttpRequest, st
         }
     };
 
-    let orig_name = if extracted.is_last_frame {
+    let orig_name = if mode == "first" {
+        format!("cut{}_first.png", source_cut_number)
+    } else if extracted.is_last_frame {
         format!("cut{}_last.png", source_cut_number)
     } else {
         format!("cut{}_{:.2}s.png", source_cut_number, extracted.point_sec)

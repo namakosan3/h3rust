@@ -324,6 +324,7 @@ async function loadProject(projectId) {
   renderHistory();
   renderMaterialSlots();
   updateRenderRangeDefaults();
+  updateAdjacentKeyframeButtons();
   schedulePlanPreview();
 }
 
@@ -412,6 +413,7 @@ function selectCut(c) {
   $("cutNumberInput").value = c.number;
   $("cutNameInput").value = c.name || "";
   renderCuts();
+  updateAdjacentKeyframeButtons();
   // Preview active take if available
   if (c.active_take_id) {
     const t = state.project.takes.find((x) => x.id === c.active_take_id);
@@ -745,6 +747,7 @@ function loadTakeIntoForm(t) {
   };
   state.linkSource = t.link_source ? { ...t.link_source } : null;
   renderMaterialSlots();
+  updateAdjacentKeyframeButtons();
   checkNegCfgHint();
   schedulePlanPreview();
 }
@@ -1023,6 +1026,121 @@ function startJobPolling(jobId) {
   state.jobTimer = setInterval(poll, 1000);
 }
 
+function findAdjacentCutTake(direction) {
+  if (!state.project) return null;
+  const curRaw = parseInt($("cutNumberInput").value, 10);
+  const curNum = Number.isNaN(curRaw) ? 0 : curRaw;
+  const takes = state.project.takes || [];
+  const cuts = state.project.cuts || [];
+
+  const doneTakeForCut = (cut) => {
+    if (cut.active_take_id) {
+      const act = takes.find(
+        (t) => t.id === cut.active_take_id && t.status === "done" && (t.video_master || t.video_preview)
+      );
+      if (act) return act;
+    }
+    for (let i = takes.length - 1; i >= 0; i--) {
+      const t = takes[i];
+      if (t.cut_id === cut.id && t.status === "done" && (t.video_master || t.video_preview)) {
+        return t;
+      }
+    }
+    return null;
+  };
+
+  const candidates = [];
+  for (const c of cuts) {
+    const t = doneTakeForCut(c);
+    if (t) candidates.push({ cut: c, take: t });
+  }
+  candidates.sort((a, b) => a.cut.number - b.cut.number);
+
+  if (direction === "prev") {
+    let best = null;
+    for (const item of candidates) {
+      if (item.cut.number < curNum) best = item;
+    }
+    return best;
+  } else {
+    for (const item of candidates) {
+      if (item.cut.number > curNum) return item;
+    }
+    return null;
+  }
+}
+
+function updateAdjacentKeyframeButtons() {
+  const curRaw = parseInt($("cutNumberInput").value, 10);
+  const curNum = Number.isNaN(curRaw) ? 0 : curRaw;
+  const prevCand = findAdjacentCutTake("prev");
+  const nextCand = findAdjacentCutTake("next");
+
+  document.querySelectorAll(".btn-adj-key").forEach((btn) => {
+    const dir = btn.dataset.adjDir;
+    const cand = dir === "prev" ? prevCand : nextCand;
+    if (cand) {
+      btn.disabled = false;
+      const cutName = cand.cut.name ? `（${cand.cut.name}）` : "";
+      if (dir === "prev") {
+        btn.textContent = `前(#${cand.cut.number})最後`;
+        btn.title = `Cut #${cand.cut.number}${cutName} の最終フレームをセット`;
+      } else {
+        btn.textContent = `次(#${cand.cut.number})最初`;
+        btn.title = `Cut #${cand.cut.number}${cutName} の先頭フレームをセット`;
+      }
+    } else {
+      btn.disabled = true;
+      btn.textContent = dir === "prev" ? "前カット最後" : "次カット最初";
+      btn.title =
+        dir === "prev"
+          ? `Cut #${curNum} より前に生成済みカットがありません`
+          : `Cut #${curNum} より後に生成済みカットがありません`;
+    }
+  });
+}
+
+async function pickAdjacentCutKeyframe(slot, direction, btn) {
+  if (!state.project) return;
+  const cand = findAdjacentCutTake(direction);
+  if (!cand) {
+    showToast(
+      direction === "prev"
+        ? "現在のカット番号より前に生成済みカットがありません"
+        : "現在のカット番号より後に生成済みカットがありません"
+    );
+    return;
+  }
+  const mode = direction === "prev" ? "last" : "first";
+  const origText = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "抽出中...";
+  }
+  try {
+    const res = await api(`/api/projects/${state.project.id}/extract-frame`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ take_id: cand.take.id, mode }),
+    });
+    state.project.assets[res.asset.id] = res.asset;
+    state.assets[slot] = res.asset.id;
+    if (slot === "first_key" && direction === "prev") {
+      state.linkSource = res.link_source;
+    }
+    renderMaterialSlots();
+    schedulePlanPreview();
+    const slotLabel = slot === "first_key" ? "開始キーフレーム" : "終了キーフレーム";
+    const posLabel = direction === "prev" ? "最終フレーム" : "先頭フレーム";
+    showToast(`Cut #${cand.cut.number} の${posLabel}を${slotLabel}に設定しました`);
+  } catch (e) {
+    showToast(`フレーム抽出エラー: ${e.message}`);
+  } finally {
+    if (btn) btn.textContent = origText;
+    updateAdjacentKeyframeButtons();
+  }
+}
+
 async function extractAndLinkNextCut(mode, explicitSec = null) {
   if (!state.project || !state.selectedTakeId) return;
   try {
@@ -1045,6 +1163,7 @@ async function extractAndLinkNextCut(mode, explicitSec = null) {
     state.linkSource = res.link_source;
     renderCuts();
     renderMaterialSlots();
+    updateAdjacentKeyframeButtons();
     schedulePlanPreview();
     showToast(
       res.link_source.is_last_frame
@@ -1301,6 +1420,14 @@ function bindEvents() {
     });
     await loadProject(state.project.id);
     selectCut(cut);
+  });
+
+  $("cutNumberInput").addEventListener("input", updateAdjacentKeyframeButtons);
+  $("cutNumberInput").addEventListener("change", updateAdjacentKeyframeButtons);
+  document.querySelectorAll(".btn-adj-key").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      pickAdjacentCutKeyframe(btn.dataset.keySlot, btn.dataset.adjDir, btn)
+    );
   });
 
   $("resPreset").addEventListener("change", () => {

@@ -138,6 +138,22 @@ pub fn extract_frame_png(
     let tmp_png = std::env::temp_dir().join(format!("{}.png", make_unique_id("frame")));
 
     let (point_sec, point_frame, is_last_frame) = match mode {
+        "first" => {
+            let out = Command::new(&cfg.ffmpeg_exe)
+                .args(["-y", "-v", "error", "-i"])
+                .arg(src_video)
+                .args(["-frames:v", "1", "-q:v", "1"])
+                .arg(&tmp_png)
+                .output()
+                .map_err(|e| format!("ffmpeg extract first: {}", e))?;
+            if !out.status.success() || !tmp_png.is_file() {
+                return Err(format!(
+                    "先頭フレーム抽出失敗: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            (0.0, 0, false)
+        }
         "last" => {
             // Grab exact final frame reliably by seeking near EOF and updating single output image
             let out = Command::new(&cfg.ffmpeg_exe)
