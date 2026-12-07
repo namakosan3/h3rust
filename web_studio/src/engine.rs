@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::json::JsonValue;
 use crate::store::{ProjectData, ProjectStore, TakeRecord, now_unix_secs};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -1207,34 +1207,70 @@ struct QueuedTask {
     pending_enhance: Option<PendingEnhance>,
 }
 
-pub struct JobManager {
-    pub jobs: Mutex<HashMap<String, JobState>>,
+pub fn normalize_gpu_key(bus: &str) -> String {
+    let b = bus.trim().to_ascii_uppercase();
+    if b.is_empty() {
+        "auto".to_string()
+    } else {
+        b
+    }
+}
+
+struct GpuLane {
+    gpu_key: String,
     queue: Mutex<VecDeque<QueuedTask>>,
     queue_cv: Condvar,
     worker: Mutex<Option<PersistentWorker>>,
     worker_meta: Mutex<WorkerStatus>,
 }
 
+pub struct JobManager {
+    pub jobs: Mutex<HashMap<String, JobState>>,
+    lanes: Mutex<BTreeMap<String, Arc<GpuLane>>>,
+}
+
 impl JobManager {
     pub fn new() -> Arc<Self> {
-        let mgr = Arc::new(Self {
+        Arc::new(Self {
             jobs: Mutex::new(HashMap::new()),
+            lanes: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    fn get_or_create_lane(self: &Arc<Self>, gpu_key: &str) -> Arc<GpuLane> {
+        let mut lanes = self.lanes.lock().unwrap();
+        if let Some(existing) = lanes.get(gpu_key) {
+            return Arc::clone(existing);
+        }
+        let lane = Arc::new(GpuLane {
+            gpu_key: gpu_key.to_string(),
             queue: Mutex::new(VecDeque::new()),
             queue_cv: Condvar::new(),
             worker: Mutex::new(None),
             worker_meta: Mutex::new(WorkerStatus::default()),
         });
-        let bg = Arc::clone(&mgr);
-        thread::spawn(move || bg.dispatcher_loop());
-        mgr
+        lanes.insert(gpu_key.to_string(), Arc::clone(&lane));
+        drop(lanes);
+        let bg = Arc::clone(self);
+        let lane_bg = Arc::clone(&lane);
+        thread::spawn(move || bg.lane_dispatcher_loop(lane_bg));
+        lane
     }
 
-    fn dispatcher_loop(self: Arc<Self>) {
+    fn all_lanes(&self) -> Vec<Arc<GpuLane>> {
+        self.lanes.lock().unwrap().values().cloned().collect()
+    }
+
+    fn find_lane(&self, gpu_key: &str) -> Option<Arc<GpuLane>> {
+        self.lanes.lock().unwrap().get(gpu_key).cloned()
+    }
+
+    fn lane_dispatcher_loop(self: Arc<Self>, lane: Arc<GpuLane>) {
         loop {
             let task = {
-                let mut q = self.queue.lock().unwrap();
+                let mut q = lane.queue.lock().unwrap();
                 while q.is_empty() {
-                    q = self.queue_cv.wait(q).unwrap();
+                    q = lane.queue_cv.wait(q).unwrap();
                 }
                 q.pop_front().unwrap()
             };
@@ -1269,11 +1305,11 @@ impl JobManager {
                 }
             }
 
-            self.execute_task(&task);
+            self.execute_task(&lane, &task);
         }
     }
 
-    fn execute_task(self: &Arc<Self>, task: &QueuedTask) {
+    fn execute_task(self: &Arc<Self>, lane: &GpuLane, task: &QueuedTask) {
         let t0 = Instant::now();
         let mut args = task.args.clone();
 
@@ -1431,6 +1467,7 @@ impl JobManager {
 
         if task.keep_model {
             self.run_on_persistent_worker(
+                lane,
                 &task.cfg,
                 &task.store,
                 &task.job_id,
@@ -1446,9 +1483,9 @@ impl JobManager {
             return;
         }
 
-        // Non-resident mode: ensure any previously held worker is unloaded first to free VRAM
-        if let Some(old) = self.worker.lock().unwrap().take() {
-            *self.worker_meta.lock().unwrap() = WorkerStatus::default();
+        // Non-resident mode: ensure any previously held worker on THIS GPU is unloaded first to free VRAM
+        if let Some(old) = lane.worker.lock().unwrap().take() {
+            *lane.worker_meta.lock().unwrap() = WorkerStatus::default();
             self.push_log(
                 &task.job_id,
                 format!(
@@ -1562,27 +1599,110 @@ impl JobManager {
         }
     }
 
-    pub fn worker_status_json(&self) -> JsonValue {
-        self.worker_meta.lock().unwrap().to_json()
+    pub fn workers_status_json(&self) -> JsonValue {
+        let mut out = Vec::new();
+        for lane in self.all_lanes() {
+            let wm = lane.worker_meta.lock().unwrap();
+            if wm.alive {
+                out.push(wm.to_json());
+            }
+        }
+        JsonValue::Array(out)
     }
 
-    pub fn unload_worker(&self) -> Result<(bool, Option<String>), String> {
-        if self.has_running_job().is_some() {
-            return Err("生成ジョブ実行中はアンロードできません（先にキャンセルしてください）".to_string());
+    pub fn worker_status_json(&self) -> JsonValue {
+        for lane in self.all_lanes() {
+            let wm = lane.worker_meta.lock().unwrap();
+            if wm.alive {
+                return wm.to_json();
+            }
         }
-        let old = self.worker.lock().unwrap().take();
-        *self.worker_meta.lock().unwrap() = WorkerStatus::default();
-        if let Some(w) = old {
-            let was_gpu = if w.gpu_pci_bus.is_empty() {
-                None
-            } else {
-                Some(w.gpu_pci_bus.clone())
+        WorkerStatus::default().to_json()
+    }
+
+    pub fn worker_status_for_gpu_json(&self, gpu_pci_bus: &str) -> JsonValue {
+        let key = normalize_gpu_key(gpu_pci_bus);
+        if let Some(lane) = self.find_lane(&key) {
+            return lane.worker_meta.lock().unwrap().to_json();
+        }
+        WorkerStatus::default().to_json()
+    }
+
+    pub fn has_running_job_on_gpu(&self, gpu_pci_bus: &str) -> Option<String> {
+        let key = normalize_gpu_key(gpu_pci_bus);
+        let guard = self.jobs.lock().unwrap();
+        guard
+            .values()
+            .find(|j| j.status == "running" && normalize_gpu_key(&j.gpu_pci_bus) == key)
+            .map(|j| j.job_id.clone())
+    }
+
+    pub fn has_active_jobs_on_gpu(&self, gpu_pci_bus: &str) -> bool {
+        let key = normalize_gpu_key(gpu_pci_bus);
+        let q_nonempty = self
+            .find_lane(&key)
+            .is_some_and(|l| !l.queue.lock().unwrap().is_empty());
+        q_nonempty || self.has_running_job_on_gpu(&key).is_some()
+    }
+
+    pub fn unload_worker(&self, gpu_pci_bus: Option<&str>) -> Result<(bool, Vec<String>), String> {
+        if let Some(bus) = gpu_pci_bus.filter(|s| !s.trim().is_empty()) {
+            let key = normalize_gpu_key(bus);
+            if self.has_active_jobs_on_gpu(&key) {
+                return Err(format!(
+                    "GPU PCI {} に実行中またはキュー待機中のジョブがあるためモデルを解放できません（先にキューを取り消してください）",
+                    key
+                ));
+            }
+            let Some(lane) = self.find_lane(&key) else {
+                return Ok((false, Vec::new()));
             };
-            w.shutdown();
-            Ok((true, was_gpu))
-        } else {
-            Ok((false, None))
+            let old = lane.worker.lock().unwrap().take();
+            *lane.worker_meta.lock().unwrap() = WorkerStatus::default();
+            if let Some(w) = old {
+                let was = if w.gpu_pci_bus.is_empty() {
+                    "auto".to_string()
+                } else {
+                    w.gpu_pci_bus.clone()
+                };
+                w.shutdown();
+                return Ok((true, vec![was]));
+            }
+            return Ok((false, Vec::new()));
         }
+
+        // Unload all idle workers across GPUs (skipping any GPU with running or queued jobs)
+        let lanes = self.all_lanes();
+        let mut unloaded_gpus = Vec::new();
+        let mut busy_gpus = Vec::new();
+        for lane in lanes {
+            let alive = lane.worker_meta.lock().unwrap().alive;
+            if !alive {
+                continue;
+            }
+            if self.has_active_jobs_on_gpu(&lane.gpu_key) {
+                busy_gpus.push(lane.gpu_key.clone());
+                continue;
+            }
+            let old = lane.worker.lock().unwrap().take();
+            *lane.worker_meta.lock().unwrap() = WorkerStatus::default();
+            if let Some(w) = old {
+                let was = if w.gpu_pci_bus.is_empty() {
+                    "auto".to_string()
+                } else {
+                    w.gpu_pci_bus.clone()
+                };
+                w.shutdown();
+                unloaded_gpus.push(was);
+            }
+        }
+        if unloaded_gpus.is_empty() && !busy_gpus.is_empty() {
+            return Err(format!(
+                "GPU PCI {} に実行中またはキュー待機中のジョブがあるためモデルを解放できません（先にキューを取り消してください）",
+                busy_gpus.join(", ")
+            ));
+        }
+        Ok((!unloaded_gpus.is_empty(), unloaded_gpus))
     }
 
     pub fn has_running_job(&self) -> Option<String> {
@@ -1593,9 +1713,13 @@ impl JobManager {
             .map(|j| j.job_id.clone())
     }
 
+    #[allow(dead_code)]
     pub fn has_active_jobs(&self) -> bool {
-        let q_nonempty = !self.queue.lock().unwrap().is_empty();
-        q_nonempty || self.has_running_job().is_some()
+        let any_q = self
+            .all_lanes()
+            .iter()
+            .any(|l| !l.queue.lock().unwrap().is_empty());
+        any_q || self.has_running_job().is_some()
     }
 
     pub fn active_take_ids(&self) -> std::collections::HashSet<String> {
@@ -1607,24 +1731,71 @@ impl JobManager {
             .collect()
     }
 
-    pub fn queue_snapshot_json(&self) -> JsonValue {
-        let queued_ids: Vec<String> = {
-            let q = self.queue.lock().unwrap();
-            q.iter().map(|t| t.job_id.clone()).collect()
-        };
+    pub fn get_job_progress(&self, job_id: &str) -> Option<(String, String, u32, f64, Option<String>)> {
         let guard = self.jobs.lock().unwrap();
-        let running = guard
-            .values()
-            .find(|j| j.status == "running")
-            .map(|j| j.to_json_with_opts(true, None));
-        let mut queued_arr = Vec::with_capacity(queued_ids.len());
-        for (idx, jid) in queued_ids.iter().enumerate() {
-            if let Some(j) = guard.get(jid) {
-                if j.status == "queued" {
-                    queued_arr.push(j.to_json_with_opts(false, Some(idx + 1)));
+        guard.get(job_id).map(|j| {
+            (
+                j.status.clone(),
+                j.phase.clone(),
+                j.progress_pct,
+                j.elapsed_sec,
+                j.error.clone(),
+            )
+        })
+    }
+
+    pub fn queue_snapshot_json(&self) -> JsonValue {
+        let lanes = self.all_lanes();
+        let lane_queued_ids: Vec<(Arc<GpuLane>, Vec<String>, WorkerStatus)> = lanes
+            .into_iter()
+            .map(|l| {
+                let qids = l.queue.lock().unwrap().iter().map(|t| t.job_id.clone()).collect();
+                let wm = l.worker_meta.lock().unwrap().clone();
+                (l, qids, wm)
+            })
+            .collect();
+
+        let guard = self.jobs.lock().unwrap();
+        let mut lanes_arr = Vec::new();
+        let mut all_running = Vec::new();
+        let mut all_queued = Vec::new();
+        let mut all_workers = Vec::new();
+
+        for (lane, qids, wm) in &lane_queued_ids {
+            let running_job = guard
+                .values()
+                .find(|j| j.status == "running" && normalize_gpu_key(&j.gpu_pci_bus) == lane.gpu_key)
+                .map(|j| j.to_json_with_opts(true, None));
+            let mut lane_q = Vec::with_capacity(qids.len());
+            for (idx, jid) in qids.iter().enumerate() {
+                if let Some(j) = guard.get(jid) {
+                    if j.status == "queued" {
+                        let jv = j.to_json_with_opts(false, Some(idx + 1));
+                        all_queued.push(jv.clone());
+                        lane_q.push(jv);
+                    }
                 }
             }
+            if wm.alive {
+                all_workers.push(wm.to_json());
+            }
+            if let Some(ref rj) = running_job {
+                all_running.push(rj.clone());
+            }
+            let lane_q_count = lane_q.len();
+            let lane_active = lane_q_count + if running_job.is_some() { 1 } else { 0 };
+            if lane_active > 0 || wm.alive {
+                let mut lm = JsonValue::obj();
+                lm.insert("gpu_pci_bus".into(), JsonValue::Str(lane.gpu_key.clone()));
+                lm.insert("running".into(), running_job.unwrap_or(JsonValue::Null));
+                lm.insert("queued".into(), JsonValue::Array(lane_q));
+                lm.insert("queued_count".into(), JsonValue::Number(lane_q_count as f64));
+                lm.insert("active_count".into(), JsonValue::Number(lane_active as f64));
+                lm.insert("worker".into(), wm.to_json());
+                lanes_arr.push(JsonValue::from_obj(lm));
+            }
         }
+
         let mut recent: Vec<&JobState> = guard
             .values()
             .filter(|j| j.status != "running" && j.status != "queued")
@@ -1632,19 +1803,30 @@ impl JobManager {
         recent.sort_by(|a, b| b.job_id.cmp(&a.job_id));
         let recent_arr: Vec<JsonValue> = recent
             .into_iter()
-            .take(12)
+            .take(16)
             .map(|j| j.to_json_with_opts(false, None))
             .collect();
 
-        let queued_count = queued_arr.len();
-        let active_count = queued_count + if running.is_some() { 1 } else { 0 };
+        let running_count = all_running.len();
+        let queued_count = all_queued.len();
+        let active_count = running_count + queued_count;
+        let first_running = all_running.first().cloned().unwrap_or(JsonValue::Null);
+        let first_worker = all_workers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| WorkerStatus::default().to_json());
+
         let mut m = JsonValue::obj();
-        m.insert("running".into(), running.unwrap_or(JsonValue::Null));
-        m.insert("queued".into(), JsonValue::Array(queued_arr));
+        m.insert("lanes".into(), JsonValue::Array(lanes_arr));
+        m.insert("running".into(), first_running);
+        m.insert("running_jobs".into(), JsonValue::Array(all_running));
+        m.insert("running_count".into(), JsonValue::Number(running_count as f64));
+        m.insert("queued".into(), JsonValue::Array(all_queued));
         m.insert("queued_count".into(), JsonValue::Number(queued_count as f64));
         m.insert("active_count".into(), JsonValue::Number(active_count as f64));
         m.insert("recent".into(), JsonValue::Array(recent_arr));
-        m.insert("worker".into(), self.worker_status_json());
+        m.insert("workers".into(), JsonValue::Array(all_workers));
+        m.insert("worker".into(), first_worker);
         JsonValue::from_obj(m)
     }
 
@@ -1660,18 +1842,18 @@ impl JobManager {
         guard.get(job_id).map(JobState::to_json)
     }
 
-    /// Cancel either a waiting queued job (immediately removed) or the currently running job.
-    /// Returns Ok(true) if cancelled immediately from the queue, Ok(false) if stop signal sent to running job.
+    /// Cancel either a waiting queued job (immediately removed) or a currently running job.
+    /// Returns Ok(true) if cancelled immediately from a queue, Ok(false) if stop signal sent to running job.
     pub fn cancel_job(&self, job_id: &str, store: &Arc<Mutex<ProjectStore>>) -> Result<bool, String> {
-        // 1. Check if waiting in queue
-        let removed_queued = {
-            let mut q = self.queue.lock().unwrap();
+        // 1. Check if waiting in any GPU lane queue
+        let mut removed_queued: Option<QueuedTask> = None;
+        for lane in self.all_lanes() {
+            let mut q = lane.queue.lock().unwrap();
             if let Some(pos) = q.iter().position(|t| t.job_id == job_id) {
-                q.remove(pos)
-            } else {
-                None
+                removed_queued = q.remove(pos);
+                break;
             }
-        };
+        }
         if let Some(task) = removed_queued {
             {
                 let mut guard = self.jobs.lock().unwrap();
@@ -1709,12 +1891,23 @@ impl JobManager {
         Ok(false)
     }
 
-    /// Cancel all waiting jobs currently in the queue (leaves any currently running job untouched).
-    pub fn cancel_all_queued(&self, store: &Arc<Mutex<ProjectStore>>) -> usize {
-        let removed: Vec<QueuedTask> = {
-            let mut q = self.queue.lock().unwrap();
-            q.drain(..).collect()
+    /// Cancel waiting jobs in a specific GPU lane, or across all GPU lanes when gpu_pci_bus is None.
+    pub fn cancel_all_queued(
+        &self,
+        store: &Arc<Mutex<ProjectStore>>,
+        gpu_pci_bus: Option<&str>,
+    ) -> usize {
+        let target_lanes: Vec<Arc<GpuLane>> = if let Some(bus) = gpu_pci_bus.filter(|s| !s.trim().is_empty()) {
+            let key = normalize_gpu_key(bus);
+            self.find_lane(&key).into_iter().collect()
+        } else {
+            self.all_lanes()
         };
+        let mut removed = Vec::new();
+        for lane in target_lanes {
+            let mut q = lane.queue.lock().unwrap();
+            removed.extend(q.drain(..));
+        }
         let count = removed.len();
         if count == 0 {
             return 0;
@@ -1764,8 +1957,10 @@ impl JobManager {
             ));
         }
 
+        let gpu_key = normalize_gpu_key(&meta.gpu_pci_bus);
+        let lane = self.get_or_create_lane(&gpu_key);
         let job_id = crate::store::make_unique_id("job");
-        let was_busy = self.has_active_jobs();
+        let was_busy = self.has_active_jobs_on_gpu(&gpu_key);
         let has_enhance = pending_enhance.is_some();
         {
             let mut guard = self.jobs.lock().unwrap();
@@ -1781,12 +1976,16 @@ impl JobManager {
                     prompt_preview: meta.prompt_preview.clone(),
                     summary: meta.summary.clone(),
                     specs: meta.specs.clone(),
-                    gpu_pci_bus: meta.gpu_pci_bus.clone(),
+                    gpu_pci_bus: if meta.gpu_pci_bus.trim().is_empty() {
+                        "auto".to_string()
+                    } else {
+                        meta.gpu_pci_bus.trim().to_ascii_uppercase()
+                    },
                     model_label: meta.model_label.clone(),
                     created_at: now_unix_secs(),
                     status: "queued".to_string(),
                     phase: if was_busy {
-                        "キュー待機中...".to_string()
+                        format!("GPU PCI {} キュー待機中...", gpu_key)
                     } else if has_enhance {
                         "✨ プロンプト強化中...".to_string()
                     } else if keep_model {
@@ -1808,7 +2007,7 @@ impl JobManager {
         }
 
         let queue_pos = {
-            let mut q = self.queue.lock().unwrap();
+            let mut q = lane.queue.lock().unwrap();
             q.push_back(QueuedTask {
                 job_id: job_id.clone(),
                 cfg,
@@ -1824,7 +2023,7 @@ impl JobManager {
                 pending_enhance,
             });
             let pos = q.len();
-            self.queue_cv.notify_one();
+            lane.queue_cv.notify_one();
             pos
         };
 
@@ -1834,6 +2033,7 @@ impl JobManager {
     #[allow(clippy::too_many_arguments)]
     fn run_on_persistent_worker(
         &self,
+        lane: &GpuLane,
         cfg: &AppConfig,
         store: &Arc<Mutex<ProjectStore>>,
         jid: &str,
@@ -1846,7 +2046,7 @@ impl JobManager {
         model_label: &str,
         t0: Instant,
     ) {
-        let mut worker_guard = self.worker.lock().unwrap();
+        let mut worker_guard = lane.worker.lock().unwrap();
 
         // Check if existing worker is on a different GPU or exited unexpectedly
         let need_replace = match worker_guard.as_mut() {
@@ -1855,17 +2055,7 @@ impl JobManager {
         };
         if need_replace {
             if let Some(old) = worker_guard.take() {
-                *self.worker_meta.lock().unwrap() = WorkerStatus::default();
-                if old.gpu_pci_bus != gpu_pci_bus {
-                    self.push_log(
-                        jid,
-                        format!(
-                            "[Resident] GPU 切替 (PCI {} -> PCI {}) のため前のモデルをアンロードしました",
-                            old.gpu_pci_bus, gpu_pci_bus
-                        ),
-                        t0.elapsed().as_secs_f64(),
-                    );
-                }
+                *lane.worker_meta.lock().unwrap() = WorkerStatus::default();
                 old.shutdown();
             }
         }
@@ -1881,7 +2071,7 @@ impl JobManager {
             );
             match PersistentWorker::spawn(cfg, gpu_pci_bus) {
                 Ok(w) => {
-                    *self.worker_meta.lock().unwrap() = WorkerStatus {
+                    *lane.worker_meta.lock().unwrap() = WorkerStatus {
                         alive: true,
                         gpu_pci_bus: if gpu_pci_bus.is_empty() {
                             None
@@ -1922,7 +2112,7 @@ impl JobManager {
             if let Some(dead) = worker_guard.take() {
                 dead.shutdown();
             }
-            *self.worker_meta.lock().unwrap() = WorkerStatus::default();
+            *lane.worker_meta.lock().unwrap() = WorkerStatus::default();
             let _ = fs::remove_file(cancel_file);
             self.finish_job(
                 store,
@@ -1985,13 +2175,13 @@ impl JobManager {
             if let Some(dead) = worker_guard.take() {
                 dead.shutdown();
             }
-            *self.worker_meta.lock().unwrap() = WorkerStatus::default();
+            *lane.worker_meta.lock().unwrap() = WorkerStatus::default();
             if was_cancelled {
                 final_status = "cancelled";
                 final_err = Some("ユーザーによりキャンセルされました".to_string());
             }
         } else if final_status == "done" {
-            let mut wm = self.worker_meta.lock().unwrap();
+            let mut wm = lane.worker_meta.lock().unwrap();
             wm.alive = true;
             wm.gpu_pci_bus = if gpu_pci_bus.is_empty() {
                 None

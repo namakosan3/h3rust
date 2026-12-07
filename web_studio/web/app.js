@@ -22,10 +22,12 @@ const state = {
   cutSaveTimer: null,
   isApplyingCutForm: false,
   isSubmittingGen: false,
-  queue: { running: null, queued: [], queued_count: 0, active_count: 0, recent: [] },
+  queue: { lanes: [], running: null, running_jobs: [], running_count: 0, queued: [], queued_count: 0, active_count: 0, recent: [], workers: [] },
   trackedActiveJobs: new Map(),
   enhancer: null,
   worker: { alive: false, gpu_pci_bus: null, loaded_model: null },
+  workers: [],
+  keepModelByGpu: {},
   enhDraftPrompts: {},
   enhancedSourceKey: null,
   currentPlayer: null,
@@ -236,13 +238,21 @@ function populateSystemUI() {
     refreshEnhancerStatusBadge();
   }
 
-  const savedKeep = localStorage.getItem("h3rust_keep_model");
-  $("keepModelCheck").checked =
-    savedKeep !== null ? savedKeep === "1" : !!(sys.worker && sys.worker.alive);
-  if (sys.worker && sys.worker.alive) {
-    $("keepModelCheck").checked = true;
+  const savedGlobal = localStorage.getItem("h3rust_keep_model");
+  state.workers = Array.isArray(sys.workers) ? sys.workers : sys.worker && sys.worker.alive ? [sys.worker] : [];
+  for (const w of state.workers) {
+    if (w && w.alive) {
+      const k = normalizeGpuKey(w.gpu_pci_bus);
+      state.keepModelByGpu[k] = true;
+    }
   }
-  updateWorkerResidencyUI(sys.worker || { alive: false, gpu_pci_bus: null, loaded_model: null });
+  const curBus = normalizeGpuKey($("gpuSelect").value);
+  if (state.keepModelByGpu[curBus] === undefined) {
+    const savedBus = localStorage.getItem(`h3rust_keep_model_${curBus}`);
+    state.keepModelByGpu[curBus] = savedBus !== null ? savedBus === "1" : savedGlobal === "1";
+  }
+  $("keepModelCheck").checked = !!state.keepModelByGpu[curBus];
+  updateWorkerResidencyUI(sys.worker || { alive: false, gpu_pci_bus: null, loaded_model: null }, sys.workers);
 
   if (sys.queue) {
     applyQueueSnapshot(sys.queue, { skipCompletionEvents: true });
@@ -254,29 +264,110 @@ function populateSystemUI() {
   }
 }
 
-function updateWorkerResidencyUI(worker) {
-  state.worker = worker || { alive: false, gpu_pci_bus: null, loaded_model: null };
+function normalizeGpuKey(bus) {
+  const s = String(bus || "").trim().toUpperCase();
+  return s || "auto";
+}
+
+function formatGpuBusLabel(bus) {
+  const key = normalizeGpuKey(bus);
+  if (key === "auto") return "GPU (自動)";
+  const found =
+    state.system && Array.isArray(state.system.gpus)
+      ? state.system.gpus.find((g) => normalizeGpuKey(g.pci_bus) === key)
+      : null;
+  if (found && found.name) {
+    return `${shortGpuName(found.name)} (PCI ${key})`;
+  }
+  return `PCI ${key}`;
+}
+
+function getLaneForGpu(bus) {
+  const key = normalizeGpuKey(bus);
+  const lanes = (state.queue && state.queue.lanes) || [];
+  return lanes.find((l) => normalizeGpuKey(l.gpu_pci_bus) === key) || null;
+}
+
+function getWorkerForGpu(bus) {
+  const key = normalizeGpuKey(bus);
+  const lane = getLaneForGpu(key);
+  if (lane && lane.worker) return lane.worker;
+  const list = state.workers || [];
+  const found = list.find((w) => w && w.alive && normalizeGpuKey(w.gpu_pci_bus) === key);
+  if (found) return found;
+  if (state.worker && state.worker.alive && normalizeGpuKey(state.worker.gpu_pci_bus) === key) {
+    return state.worker;
+  }
+  return { alive: false, gpu_pci_bus: key === "auto" ? null : key, loaded_model: null };
+}
+
+function syncKeepModelForSelectedGpu() {
+  const sel = $("gpuSelect");
+  const chk = $("keepModelCheck");
+  if (!sel || !chk) return;
+  const key = normalizeGpuKey(sel.value);
+  const w = getWorkerForGpu(key);
+  if (w.alive) {
+    state.keepModelByGpu[key] = true;
+  } else if (state.keepModelByGpu[key] === undefined) {
+    const savedBus = localStorage.getItem(`h3rust_keep_model_${key}`);
+    const savedGlobal = localStorage.getItem("h3rust_keep_model");
+    state.keepModelByGpu[key] = savedBus !== null ? savedBus === "1" : savedGlobal === "1";
+  }
+  chk.checked = !!state.keepModelByGpu[key];
+  updateWorkerResidencyUI(state.worker, state.workers);
+}
+
+function updateWorkerResidencyUI(worker, workersList = null) {
+  if (worker) {
+    state.worker = worker;
+  }
+  if (Array.isArray(workersList)) {
+    state.workers = workersList;
+  }
   const wrap = $("keepModelWrap");
   const dot = $("workerResidencyDot");
-  if (!wrap || !dot) return;
-  if (state.worker.alive) {
-    const bus = state.worker.gpu_pci_bus || "auto";
-    const mdl = state.worker.loaded_model || "MiniMax H3";
+  const chk = $("keepModelCheck");
+  if (!wrap || !dot || !chk) return;
+
+  const curKey = normalizeGpuKey($("gpuSelect") ? $("gpuSelect").value : "");
+  const curWorker = getWorkerForGpu(curKey);
+  const lane = getLaneForGpu(curKey);
+  const hasQueuedOrRunning = !!(lane && (lane.active_count || 0) > 0);
+
+  // Prevent unchecking "keep model" while this GPU still has running or queued jobs
+  const lockKeep = hasQueuedOrRunning && (chk.checked || curWorker.alive);
+  chk.disabled = lockKeep;
+  wrap.classList.toggle("is-locked", lockKeep);
+
+  if (curWorker.alive) {
+    const bus = curWorker.gpu_pci_bus || curKey;
+    const mdl = curWorker.loaded_model || "MiniMax H3";
     wrap.classList.add("resident");
     dot.classList.remove("hidden");
-    dot.title = t("keep_model_resident_tip", { bus, model: mdl });
-    wrap.title = t("keep_model_resident_tip", { bus, model: mdl });
+    const tip = lockKeep
+      ? `GPU PCI ${bus} に実行中またはキュー待機中のジョブがあるため解除できません（先にキューを取り消してください）`
+      : t("keep_model_resident_tip", { bus, model: mdl });
+    dot.title = tip;
+    wrap.title = tip;
   } else {
     wrap.classList.remove("resident");
     dot.classList.add("hidden");
-    wrap.title = t("keep_model_tip");
+    wrap.title = lockKeep
+      ? `GPU PCI ${curKey} に実行中またはキュー待機中のジョブがあるため変更できません（先にキューを取り消してください）`
+      : t("keep_model_tip");
   }
 }
 
-async function unloadResidentWorker(reasonText = null) {
+async function unloadResidentWorker(reasonText = null, targetGpuBus = null) {
   try {
-    const res = await api("/api/worker/unload", { method: "POST" });
-    updateWorkerResidencyUI(res.worker);
+    const bus = targetGpuBus !== null ? targetGpuBus : $("gpuSelect").value || "";
+    const res = await api("/api/worker/unload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bus ? { gpu_pci_bus: bus } : {}),
+    });
+    updateWorkerResidencyUI(res.worker, res.workers);
     if (res.gpus) {
       const selectedBus = $("gpuSelect").value;
       renderGpuSelect(res.gpus);
@@ -284,8 +375,14 @@ async function unloadResidentWorker(reasonText = null) {
         $("gpuSelect").value = selectedBus;
       }
     }
+    if (res.queue) {
+      await applyQueueSnapshot(res.queue, { skipCompletionEvents: true });
+    }
     if (res.unloaded) {
-      const busLabel = res.was_gpu ? ` (GPU PCI ${res.was_gpu})` : "";
+      const gpus = Array.isArray(res.unloaded_gpus) && res.unloaded_gpus.length
+        ? res.unloaded_gpus.join(", ")
+        : res.was_gpu || "";
+      const busLabel = gpus ? ` (GPU PCI ${gpus})` : "";
       showToast(reasonText ? `${reasonText}${busLabel}` : `モデルをアンロードしました${busLabel}`);
     }
     return true;
@@ -1739,11 +1836,34 @@ function syncPriorityCardStyles() {
 }
 
 function renderQueueUI() {
-  const q = state.queue || { running: null, queued: [], queued_count: 0, active_count: 0, recent: [] };
-  const running = q.running || null;
+  const q = state.queue || {
+    lanes: [],
+    running: null,
+    running_jobs: [],
+    running_count: 0,
+    queued: [],
+    queued_count: 0,
+    active_count: 0,
+    recent: [],
+    workers: [],
+  };
+  const lanes = Array.isArray(q.lanes) ? q.lanes : [];
+  const runningJobs = Array.isArray(q.running_jobs)
+    ? q.running_jobs
+    : q.running
+      ? [q.running]
+      : [];
   const queued = q.queued || [];
   const queuedCount = q.queued_count !== undefined ? q.queued_count : queued.length;
-  const activeCount = q.active_count !== undefined ? q.active_count : queuedCount + (running ? 1 : 0);
+  const runningCount = q.running_count !== undefined ? q.running_count : runningJobs.length;
+  const activeCount = q.active_count !== undefined ? q.active_count : queuedCount + runningCount;
+
+  const selGpuKey = normalizeGpuKey($("gpuSelect") ? $("gpuSelect").value : "");
+  const selLane = lanes.find((l) => normalizeGpuKey(l.gpu_pci_bus) === selGpuKey) || null;
+  const primaryRunning =
+    (selLane && selLane.running) ||
+    runningJobs[0] ||
+    null;
 
   const bar = $("queueBar");
   const dot = $("queueDot");
@@ -1757,24 +1877,28 @@ function renderQueueUI() {
   const clearBtn = $("btnQueueClearWaiting");
 
   if (bar && dot && curLbl) {
-    if (running) {
+    if (primaryRunning) {
       bar.classList.add("active");
       dot.className = "queue-dot running";
-      const cutLabel = `#${running.cut_number} ${running.cut_name || "Cut " + running.cut_number}`;
-      curLbl.textContent = `${cutLabel} · ${running.phase || t("job_running")}`;
-      pctEl.textContent = `${running.progress_pct || 0}% (${running.elapsed_sec || 0}s)`;
+      const gpuTag = `[PCI ${normalizeGpuKey(primaryRunning.gpu_pci_bus)}] `;
+      const multiPrefix = runningCount > 1 ? `(${runningCount} GPU 並列) ` : "";
+      const cutLabel = `#${primaryRunning.cut_number} ${primaryRunning.cut_name || "Cut " + primaryRunning.cut_number}`;
+      curLbl.textContent = `${multiPrefix}${gpuTag}${cutLabel} · ${primaryRunning.phase || t("job_running")}`;
+      pctEl.textContent = `${primaryRunning.progress_pct || 0}% (${primaryRunning.elapsed_sec || 0}s)`;
       pctEl.classList.remove("hidden");
       miniTrack.classList.remove("hidden");
-      miniFill.style.width = `${running.progress_pct || 0}%`;
+      miniFill.style.width = `${primaryRunning.progress_pct || 0}%`;
       btnCancelCur.classList.remove("hidden");
+      btnCancelCur.dataset.targetJobId = primaryRunning.job_id;
     } else if (queued.length > 0) {
       bar.classList.add("active");
       dot.className = "queue-dot running";
       const first = queued[0];
-      curLbl.textContent = `#${first.cut_number} ${first.cut_name || "Cut " + first.cut_number} · ${first.phase || ""}`;
+      curLbl.textContent = `[PCI ${normalizeGpuKey(first.gpu_pci_bus)}] #${first.cut_number} ${first.cut_name || "Cut " + first.cut_number} · ${first.phase || ""}`;
       pctEl.classList.add("hidden");
       miniTrack.classList.add("hidden");
       btnCancelCur.classList.add("hidden");
+      btnCancelCur.dataset.targetJobId = "";
     } else {
       bar.classList.remove("active");
       dot.className = "queue-dot idle";
@@ -1782,37 +1906,44 @@ function renderQueueUI() {
       pctEl.classList.add("hidden");
       miniTrack.classList.add("hidden");
       btnCancelCur.classList.add("hidden");
+      btnCancelCur.dataset.targetJobId = "";
     }
   }
 
   if (countBadge) {
-    countBadge.textContent = t("queue_waiting_badge", { n: queuedCount });
+    countBadge.textContent =
+      runningCount > 1
+        ? `並列 ${runningCount} / 待機 ${queuedCount}`
+        : t("queue_waiting_badge", { n: queuedCount });
   }
   if (toggleBtn) {
-    toggleBtn.classList.toggle("has-waiting", queuedCount > 0);
+    toggleBtn.classList.toggle("has-waiting", queuedCount > 0 || runningCount > 1);
   }
   if (clearBtn) {
     clearBtn.classList.toggle("hidden", queuedCount === 0);
   }
 
-  // Keep Generate button enabled so the user can freely switch cuts and enqueue more jobs!
+  // Generate button reflects whether the CURRENTLY SELECTED GPU has active jobs
   const genBtn = $("btnGenerate");
+  const selGpuActive = selLane ? (selLane.active_count || 0) : 0;
   if (genBtn && !state.isSubmittingGen) {
     genBtn.disabled = false;
-    genBtn.textContent = activeCount > 0 ? t("btn_enqueue") : t("btn_generate");
+    genBtn.textContent = selGpuActive > 0 ? t("btn_enqueue") : t("btn_generate");
   }
 
-  // Update center live job panel & cancel button for the currently running job
-  if (running) {
-    state.activeJobId = running.job_id;
+  updateWorkerResidencyUI(q.worker, q.workers);
+
+  // Update center live job panel for the selected GPU's running job (or first running job)
+  if (primaryRunning) {
+    state.activeJobId = primaryRunning.job_id;
     $("jobPanel").classList.remove("hidden");
     $("btnCancelJob").classList.remove("hidden");
-    const cutTag = `[#${running.cut_number} ${running.cut_name || "Cut " + running.cut_number}] `;
-    $("jobPhase").textContent = cutTag + (running.phase || t("job_running"));
-    $("jobElapsed").textContent = `${running.elapsed_sec || 0}s`;
-    $("jobProgressBar").style.width = `${running.progress_pct || 0}%`;
+    const cutTag = `[PCI ${normalizeGpuKey(primaryRunning.gpu_pci_bus)} · #${primaryRunning.cut_number} ${primaryRunning.cut_name || "Cut " + primaryRunning.cut_number}] `;
+    $("jobPhase").textContent = cutTag + (primaryRunning.phase || t("job_running"));
+    $("jobElapsed").textContent = `${primaryRunning.elapsed_sec || 0}s`;
+    $("jobProgressBar").style.width = `${primaryRunning.progress_pct || 0}%`;
     const logEl = $("jobLogs");
-    const nextLogs = (running.logs || []).join("\n");
+    const nextLogs = (primaryRunning.logs || []).join("\n");
     if (logEl.textContent !== nextLogs) {
       logEl.textContent = nextLogs;
       logEl.scrollTop = logEl.scrollHeight;
@@ -1820,9 +1951,11 @@ function renderQueueUI() {
   } else {
     state.activeJobId = null;
     $("btnCancelJob").classList.add("hidden");
-    const lastFin = (q.recent || [])[0];
+    const lastFin =
+      (q.recent || []).find((r) => normalizeGpuKey(r.gpu_pci_bus) === selGpuKey) ||
+      (q.recent || [])[0];
     if (lastFin && !$("jobPanel").classList.contains("hidden")) {
-      const cutTag = `[#${lastFin.cut_number} ${lastFin.cut_name || "Cut " + lastFin.cut_number}] `;
+      const cutTag = `[PCI ${normalizeGpuKey(lastFin.gpu_pci_bus)} · #${lastFin.cut_number} ${lastFin.cut_name || "Cut " + lastFin.cut_number}] `;
       $("jobPhase").textContent = cutTag + (lastFin.phase || lastFin.status);
       $("jobElapsed").textContent = `${lastFin.elapsed_sec || 0}s`;
       if (lastFin.status === "done") {
@@ -1833,12 +1966,12 @@ function renderQueueUI() {
     }
   }
 
-  // Render dropdown body with Running + Upcoming Queued items and per-item Cancel
+  // Render per-GPU grouped queue dropdown
   const body = $("queueDropdownBody");
   if (!body) return;
   body.innerHTML = "";
 
-  if (!running && !queued.length) {
+  if (!lanes.length && !runningJobs.length && !queued.length) {
     body.innerHTML = `<div class="hint">${escapeHtml(t("queue_empty_msg"))}</div>`;
     return;
   }
@@ -1854,67 +1987,118 @@ function renderQueueUI() {
     }
   };
 
-  if (running) {
-    const sec = document.createElement("div");
-    sec.innerHTML = `<div class="queue-sec-title">${escapeHtml(t("queue_sec_running"))}</div>`;
-    const card = document.createElement("div");
-    card.className = "queue-item is-running";
-    card.innerHTML = `
-      <div class="queue-item-top">
-        <div class="queue-item-title" style="cursor:pointer">
-          <span class="cut-num-badge">#${running.cut_number}</span>
-          <span class="queue-item-cutname">${escapeHtml(running.cut_name || "Cut " + running.cut_number)}</span>
-          <span class="badge badge-accent">${running.progress_pct || 0}%</span>
-        </div>
-        <button type="button" class="btn btn-xs btn-danger" data-cancel-jid="${escapeHtml(running.job_id)}">${escapeHtml(t("btn_cancel"))}</button>
-      </div>
-      <div class="queue-item-phase">
-        <span>${escapeHtml(running.phase || "")}</span>
-        <span>${running.elapsed_sec || 0}s</span>
-      </div>
-      <div class="queue-mini-track"><div class="queue-mini-fill" style="width:${running.progress_pct || 0}%"></div></div>
-      ${running.specs ? `<div class="queue-item-meta">${escapeHtml(running.specs)}</div>` : ""}
-      ${running.summary ? `<div class="queue-item-summary">${escapeHtml(running.summary)}</div>` : ""}
-      ${running.prompt_preview ? `<div class="queue-item-prompt">${escapeHtml(running.prompt_preview)}</div>` : ""}
-    `;
-    card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(running));
-    card.querySelector("[data-cancel-jid]").addEventListener("click", (e) => {
-      e.stopPropagation();
-      cancelJobById(running.job_id);
-    });
-    sec.appendChild(card);
-    body.appendChild(sec);
-  }
+  for (const lane of lanes) {
+    const gKey = normalizeGpuKey(lane.gpu_pci_bus);
+    const lRun = lane.running || null;
+    const lQueued = lane.queued || [];
+    const lWorker = lane.worker || { alive: false };
+    const isSel = gKey === selGpuKey;
 
-  if (queued.length > 0) {
-    const sec = document.createElement("div");
-    sec.innerHTML = `<div class="queue-sec-title">${escapeHtml(t("queue_sec_waiting", { n: queued.length }))}</div>`;
-    queued.forEach((item, idx) => {
-      const pos = item.queue_position || idx + 1;
-      const posLabel = pos === 1 ? t("queue_order_next", { pos }) : t("queue_order_n", { pos });
+    const grp = document.createElement("div");
+    grp.className = "queue-gpu-group" + (isSel ? " is-selected-gpu" : "");
+
+    const head = document.createElement("div");
+    head.className = "queue-gpu-head";
+    const statusParts = [];
+    if (lRun) statusParts.push(`<span class="badge badge-accent">実行中 1</span>`);
+    if (lQueued.length) statusParts.push(`<span class="badge badge-warn">待機 ${lQueued.length}</span>`);
+    if (lWorker.alive) {
+      statusParts.push(`<span class="badge badge-ok">常駐: ${escapeHtml(lWorker.loaded_model || "H3")}</span>`);
+    }
+    head.innerHTML = `
+      <div class="queue-gpu-title">
+        <span>${escapeHtml(formatGpuBusLabel(gKey))}</span>
+        ${statusParts.join("")}
+      </div>
+      <div class="queue-gpu-actions">
+        ${lQueued.length > 0 ? `<button type="button" class="btn btn-xs" data-clear-gpu="${escapeHtml(gKey)}">待機解除</button>` : ""}
+        ${lWorker.alive && !lRun && lQueued.length === 0 ? `<button type="button" class="btn btn-xs btn-danger" data-unload-gpu="${escapeHtml(gKey)}">モデル解放</button>` : ""}
+      </div>
+    `;
+    const clrGpuBtn = head.querySelector("[data-clear-gpu]");
+    if (clrGpuBtn) {
+      clrGpuBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        clearWaitingQueue(gKey);
+      });
+    }
+    const unlGpuBtn = head.querySelector("[data-unload-gpu]");
+    if (unlGpuBtn) {
+      unlGpuBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const ok = await unloadResidentWorker("常駐モデルを解放しました", gKey);
+        if (ok) {
+          state.keepModelByGpu[gKey] = false;
+          localStorage.setItem(`h3rust_keep_model_${gKey}`, "0");
+          syncKeepModelForSelectedGpu();
+        }
+      });
+    }
+    grp.appendChild(head);
+
+    if (lRun) {
       const card = document.createElement("div");
-      card.className = "queue-item";
+      card.className = "queue-item is-running";
       card.innerHTML = `
         <div class="queue-item-top">
           <div class="queue-item-title" style="cursor:pointer">
-            <span class="badge badge-warn">${escapeHtml(posLabel)}</span>
-            <span class="cut-num-badge">#${item.cut_number}</span>
-            <span class="queue-item-cutname">${escapeHtml(item.cut_name || "Cut " + item.cut_number)}</span>
+            <span class="cut-num-badge">#${lRun.cut_number}</span>
+            <span class="queue-item-cutname">${escapeHtml(lRun.cut_name || "Cut " + lRun.cut_number)}</span>
+            <span class="badge badge-accent">${lRun.progress_pct || 0}%</span>
           </div>
-          <button type="button" class="btn btn-xs btn-danger" data-cancel-jid="${escapeHtml(item.job_id)}">${escapeHtml(t("btn_cancel"))}</button>
+          <button type="button" class="btn btn-xs btn-danger" data-cancel-jid="${escapeHtml(lRun.job_id)}">${escapeHtml(t("btn_cancel"))}</button>
         </div>
-        ${item.specs ? `<div class="queue-item-meta">${escapeHtml(item.specs)}</div>` : ""}
-        ${item.summary ? `<div class="queue-item-summary">${escapeHtml(item.summary)}</div>` : ""}
-        ${item.prompt_preview ? `<div class="queue-item-prompt">${escapeHtml(item.prompt_preview)}</div>` : ""}
+        <div class="queue-item-phase">
+          <span>${escapeHtml(lRun.phase || "")}</span>
+          <span>${lRun.elapsed_sec || 0}s</span>
+        </div>
+        <div class="queue-mini-track"><div class="queue-mini-fill" style="width:${lRun.progress_pct || 0}%"></div></div>
+        ${lRun.specs ? `<div class="queue-item-meta">${escapeHtml(lRun.specs)}</div>` : ""}
+        ${lRun.summary ? `<div class="queue-item-summary">${escapeHtml(lRun.summary)}</div>` : ""}
+        ${lRun.prompt_preview ? `<div class="queue-item-prompt">${escapeHtml(lRun.prompt_preview)}</div>` : ""}
       `;
-      card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(item));
+      card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(lRun));
       card.querySelector("[data-cancel-jid]").addEventListener("click", (e) => {
         e.stopPropagation();
-        cancelJobById(item.job_id);
+        cancelJobById(lRun.job_id);
       });
-      sec.appendChild(card);
-    });
-    body.appendChild(sec);
+      grp.appendChild(card);
+    }
+
+    if (lQueued.length > 0) {
+      lQueued.forEach((item, idx) => {
+        const pos = item.queue_position || idx + 1;
+        const posLabel = pos === 1 ? t("queue_order_next", { pos }) : t("queue_order_n", { pos });
+        const card = document.createElement("div");
+        card.className = "queue-item";
+        card.innerHTML = `
+          <div class="queue-item-top">
+            <div class="queue-item-title" style="cursor:pointer">
+              <span class="badge badge-warn">${escapeHtml(posLabel)}</span>
+              <span class="cut-num-badge">#${item.cut_number}</span>
+              <span class="queue-item-cutname">${escapeHtml(item.cut_name || "Cut " + item.cut_number)}</span>
+            </div>
+            <button type="button" class="btn btn-xs btn-danger" data-cancel-jid="${escapeHtml(item.job_id)}">${escapeHtml(t("btn_cancel"))}</button>
+          </div>
+          ${item.specs ? `<div class="queue-item-meta">${escapeHtml(item.specs)}</div>` : ""}
+          ${item.summary ? `<div class="queue-item-summary">${escapeHtml(item.summary)}</div>` : ""}
+          ${item.prompt_preview ? `<div class="queue-item-prompt">${escapeHtml(item.prompt_preview)}</div>` : ""}
+        `;
+        card.querySelector(".queue-item-title").addEventListener("click", () => jumpToCutIfPresent(item));
+        card.querySelector("[data-cancel-jid]").addEventListener("click", (e) => {
+          e.stopPropagation();
+          cancelJobById(item.job_id);
+        });
+        grp.appendChild(card);
+      });
+    } else if (!lRun && lWorker.alive) {
+      const hint = document.createElement("div");
+      hint.className = "hint";
+      hint.textContent = "待機中ジョブなし（モデル常駐中）";
+      grp.appendChild(hint);
+    }
+
+    body.appendChild(grp);
   }
 }
 
@@ -1929,13 +2113,16 @@ async function applyQueueSnapshot(q, opts = {}) {
   if (!q) return;
   const prevTracked = new Map(state.trackedActiveJobs);
   state.queue = q;
-  if (q.worker) {
-    updateWorkerResidencyUI(q.worker);
-  }
+  updateWorkerResidencyUI(q.worker, q.workers);
 
   const nextTracked = new Map();
-  if (q.running) {
-    nextTracked.set(q.running.job_id, q.running);
+  const runningList = Array.isArray(q.running_jobs)
+    ? q.running_jobs
+    : q.running
+      ? [q.running]
+      : [];
+  for (const rj of runningList) {
+    nextTracked.set(rj.job_id, rj);
   }
   for (const item of q.queued || []) {
     nextTracked.set(item.job_id, item);
@@ -1968,7 +2155,7 @@ async function applyQueueSnapshot(q, opts = {}) {
     if (curBus && [...$("gpuSelect").options].some((o) => o.value === curBus)) {
       $("gpuSelect").value = curBus;
     }
-    updateWorkerResidencyUI(g.worker);
+    updateWorkerResidencyUI(g.worker, g.workers);
   } catch {}
 
   for (const jid of finishedIds) {
@@ -2020,9 +2207,13 @@ async function cancelJobById(jobId) {
   }
 }
 
-async function clearWaitingQueue() {
+async function clearWaitingQueue(gpuPciBus = null) {
   try {
-    const res = await api("/api/queue/clear", { method: "POST" });
+    const res = await api("/api/queue/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(gpuPciBus ? { gpu_pci_bus: gpuPciBus } : {}),
+    });
     if (res.queue) {
       await applyQueueSnapshot(res.queue, { skipCompletionEvents: true });
     }
@@ -2527,7 +2718,10 @@ function bindEvents() {
   queueDd.addEventListener("click", (e) => e.stopPropagation());
   $("btnQueueCancelCurrent").addEventListener("click", (e) => {
     e.stopPropagation();
-    if (state.queue && state.queue.running) {
+    const targetId = e.currentTarget.dataset.targetJobId;
+    if (targetId) {
+      cancelJobById(targetId);
+    } else if (state.queue && state.queue.running) {
       cancelJobById(state.queue.running.job_id);
     }
   });
@@ -2607,23 +2801,41 @@ function bindEvents() {
     if (curBus && [...$("gpuSelect").options].some((o) => o.value === curBus)) {
       $("gpuSelect").value = curBus;
     }
-    updateWorkerResidencyUI(d.worker);
+    updateWorkerResidencyUI(d.worker, d.workers);
     showToast("GPU 状況を更新しました");
   });
 
-  $("gpuSelect").addEventListener("change", async () => {
-    const nextBus = $("gpuSelect").value;
-    if (state.worker && state.worker.alive && state.worker.gpu_pci_bus !== nextBus) {
-      await unloadResidentWorker("GPU を切り替えたため前のモデルをアンロードしました");
-    }
+  $("gpuSelect").addEventListener("change", () => {
+    // Each GPU has its own independent queue & resident worker; switching GPU does NOT unload other GPUs.
+    syncKeepModelForSelectedGpu();
+    renderQueueUI();
   });
 
   $("keepModelCheck").addEventListener("change", async () => {
-    const keep = $("keepModelCheck").checked;
-    localStorage.setItem("h3rust_keep_model", keep ? "1" : "0");
-    if (!keep && state.worker && state.worker.alive) {
-      await unloadResidentWorker("モデル維持を OFF にしたためアンロードしました");
+    const chk = $("keepModelCheck");
+    const keep = chk.checked;
+    const curKey = normalizeGpuKey($("gpuSelect").value);
+    const lane = getLaneForGpu(curKey);
+    const hasActive = !!(lane && (lane.active_count || 0) > 0);
+    if (!keep && hasActive) {
+      chk.checked = true;
+      showToast(`GPU PCI ${curKey} にキューが残っているため解除できません（先にキューを取り消してください）`, 4200);
+      return;
     }
+    state.keepModelByGpu[curKey] = keep;
+    localStorage.setItem(`h3rust_keep_model_${curKey}`, keep ? "1" : "0");
+    localStorage.setItem("h3rust_keep_model", keep ? "1" : "0");
+    if (!keep) {
+      const w = getWorkerForGpu(curKey);
+      if (w && w.alive) {
+        const ok = await unloadResidentWorker("モデル維持を OFF にしたためアンロードしました", curKey);
+        if (!ok) {
+          chk.checked = true;
+          state.keepModelByGpu[curKey] = true;
+        }
+      }
+    }
+    updateWorkerResidencyUI(state.worker, state.workers);
   });
 
   $("btnAddCut").addEventListener("click", async () => {

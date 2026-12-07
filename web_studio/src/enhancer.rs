@@ -298,7 +298,7 @@ pub struct EnhanceResult {
     pub model_used: String,
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+pub fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
     let mut i = 0;
@@ -322,6 +322,43 @@ fn base64_encode(bytes: &[u8]) -> String {
         i += 3;
     }
     out
+}
+
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' => vals.push(b - b'A'),
+            b'a'..=b'z' => vals.push(b - b'a' + 26),
+            b'0'..=b'9' => vals.push(b - b'0' + 52),
+            b'+' | b'-' => vals.push(62),
+            b'/' | b'_' => vals.push(63),
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => {}
+            _ => return Err(format!("invalid base64 byte: 0x{:02x}", b)),
+        }
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    let mut i = 0;
+    while i < vals.len() {
+        let rem = vals.len() - i;
+        if rem == 1 {
+            return Err("invalid base64 length".to_string());
+        }
+        let a = vals[i] as u32;
+        let b = vals[i + 1] as u32;
+        let c = if rem > 2 { vals[i + 2] as u32 } else { 0 };
+        let d = if rem > 3 { vals[i + 3] as u32 } else { 0 };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if rem > 2 {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if rem > 3 {
+            out.push((triple & 0xFF) as u8);
+        }
+        i += 4;
+    }
+    Ok(out)
 }
 
 fn strip_think_tags(raw: &str) -> String {

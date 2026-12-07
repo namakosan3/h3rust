@@ -5,6 +5,8 @@
 h3rust は、MiniMax H3 の動画生成を Rust と CUDA で動かすツールです。自作小説『人形の涙』のアニメ化のために作りました。
 
 - **モデルは切り替えられます**：`--model ref2va`（参照画像・キーフレーム・参照動画・声を使う）、`--model fl2va`（始めと終わりの絵から）、それぞれの W6A8 版、またはファイルの指定。
+- **常駐 `worker` モード対応**：モデルを毎回解放せず GPU に維持して連続生成でき、モデル維持 OFF 時や明示解放時には VRAM を完全に解放します。
+- **Web Studio ＆ Streamable HTTP MCP（`/mcp`）同梱**：単体バイナリのブラウザ UI（`h3rust-web.exe`）と、Claude 等の AI クライアントから直接操作できる Streamable HTTP MCP インタフェース（`http://127.0.0.1:7860/mcp`）を搭載しています。**GPU ごとの独立キューによる複数 GPU 並列実行**、カット／履歴の設定復元、複数画像 Vision プロンプト強化、連続レンダリングに対応し、参照動画（プリビズ）なし時はバランス／品質優先の既定を自動で **Turbo 4 段** に切り替えます。
 - **下の数字はすべて Ref2VA の「全部入り」で測りました**：参照画像・キーフレーム・参照動画（プリビズ＝カメラと人の配置だけを決めた 3D の下書き動画）・声。
 - 比べた相手は、すでに速くしてある ComfyUI（Turbo LoRA＋Express 3 段）です。同じ入力・同じ seed・同じ 1280×704・24 fps で比べています。
 
@@ -182,5 +184,7 @@ B は最後の段だけ INT8 QKᵀ＋BF16 PV で厳密に計算するので、�
 ## 使い方
 
 - **ビルド方法・実装の詳細**：[docs/BUILD.md](docs/BUILD.md)
-- **全 CLI オプション・Manifest 一括実行・ポータブル導入ガイド**：[USAGE_GUIDE.md](USAGE_GUIDE.md)
+- **全 CLI オプション・常駐 `worker` モード・Manifest 一括実行・ポータブル導入ガイド**：[USAGE_GUIDE.md](USAGE_GUIDE.md)
+- **Web Studio（ブラウザ UI・GPU 別キュー・ローカルサーバー）**：[web_studio/README_WEB.md](web_studio/README_WEB.md)
+- **Streamable HTTP MCP 利用マニュアル（`/mcp`）**：[web_studio/MCP_GUIDE.md](web_studio/MCP_GUIDE.md)
 - **英語版 README**：[README.md](README.md)

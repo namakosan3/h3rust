@@ -3,6 +3,7 @@ mod engine;
 mod enhancer;
 mod http;
 mod json;
+mod mcp;
 mod media;
 mod sha256;
 mod store;
@@ -25,10 +26,11 @@ const STYLE_CSS: &str = include_str!("../web/style.css");
 const I18N_JS: &str = include_str!("../web/i18n.js");
 const APP_JS: &str = include_str!("../web/app.js");
 
-struct AppState {
-    cfg: Arc<AppConfig>,
-    store: Arc<Mutex<ProjectStore>>,
-    jobs: Arc<JobManager>,
+pub(crate) struct AppState {
+    pub cfg: Arc<AppConfig>,
+    pub store: Arc<Mutex<ProjectStore>>,
+    pub jobs: Arc<JobManager>,
+    pub mcp: Arc<mcp::McpState>,
 }
 
 fn main() {
@@ -45,6 +47,7 @@ fn main() {
         cfg: Arc::clone(&cfg),
         store: Arc::new(Mutex::new(store)),
         jobs: JobManager::new(),
+        mcp: Arc::new(mcp::McpState::new()),
     });
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -56,6 +59,7 @@ fn main() {
     println!("============================================================================");
     println!("  h3rust Web Studio Server");
     println!("  URL        : http://{}:{}", cfg.host, cfg.port);
+    println!("  MCP URL    : http://{}:{}/mcp", cfg.host, cfg.port);
     println!(
         "  h3rust.exe : {} ({})",
         cfg.h3rust_exe.display(),
@@ -99,6 +103,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         Ok(r) => r,
         Err(_) => return,
     };
+
+    // Streamable HTTP MCP endpoint (/mcp)
+    if req.path == "/mcp" || req.path == "/mcp/" {
+        mcp::handle_mcp_request(&mut stream, &req, &state);
+        return;
+    }
 
     // Static Web Studio UI
     if req.method == "GET" {
@@ -148,27 +158,48 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let mut m = JsonValue::obj();
             m.insert("gpus".into(), JsonValue::Array(gpus.iter().map(|g| g.to_json()).collect()));
             m.insert("worker".into(), state.jobs.worker_status_json());
+            m.insert("workers".into(), state.jobs.workers_status_json());
             send_json(&mut stream, 200, &JsonValue::from_obj(m));
         }
         ("GET", ["api", "worker", "status"]) => {
-            send_json(&mut stream, 200, &state.jobs.worker_status_json());
-        }
-        ("POST", ["api", "worker", "unload"]) => match state.jobs.unload_worker() {
-            Ok((unloaded, was_gpu)) => {
-                let gpus = detect_gpus(&state.cfg);
-                let mut m = JsonValue::obj();
-                m.insert("ok".into(), JsonValue::Bool(true));
-                m.insert("unloaded".into(), JsonValue::Bool(unloaded));
-                m.insert(
-                    "was_gpu".into(),
-                    was_gpu.map(JsonValue::Str).unwrap_or(JsonValue::Null),
-                );
-                m.insert("worker".into(), state.jobs.worker_status_json());
-                m.insert("gpus".into(), JsonValue::Array(gpus.iter().map(|g| g.to_json()).collect()));
-                send_json(&mut stream, 200, &JsonValue::from_obj(m));
+            let mut m = JsonValue::obj();
+            m.insert("worker".into(), state.jobs.worker_status_json());
+            m.insert("workers".into(), state.jobs.workers_status_json());
+            if let Some(bus) = req.query.get("gpu_pci_bus").filter(|s| !s.trim().is_empty()) {
+                m.insert("gpu_worker".into(), state.jobs.worker_status_for_gpu_json(bus));
             }
-            Err(e) => send_error(&mut stream, 409, &e),
-        },
+            send_json(&mut stream, 200, &JsonValue::from_obj(m));
+        }
+        ("POST", ["api", "worker", "unload"]) => {
+            let body = parse_body_json(&req).ok();
+            let target_gpu = body
+                .as_ref()
+                .and_then(|b| b.get_str("gpu_pci_bus"))
+                .filter(|s| !s.trim().is_empty());
+            match state.jobs.unload_worker(target_gpu) {
+                Ok((unloaded, unloaded_gpus)) => {
+                    let gpus = detect_gpus(&state.cfg);
+                    let was_gpu = unloaded_gpus.first().cloned();
+                    let mut m = JsonValue::obj();
+                    m.insert("ok".into(), JsonValue::Bool(true));
+                    m.insert("unloaded".into(), JsonValue::Bool(unloaded));
+                    m.insert(
+                        "was_gpu".into(),
+                        was_gpu.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+                    );
+                    m.insert(
+                        "unloaded_gpus".into(),
+                        JsonValue::Array(unloaded_gpus.into_iter().map(JsonValue::Str).collect()),
+                    );
+                    m.insert("worker".into(), state.jobs.worker_status_json());
+                    m.insert("workers".into(), state.jobs.workers_status_json());
+                    m.insert("gpus".into(), JsonValue::Array(gpus.iter().map(|g| g.to_json()).collect()));
+                    m.insert("queue".into(), state.jobs.queue_snapshot_json());
+                    send_json(&mut stream, 200, &JsonValue::from_obj(m));
+                }
+                Err(e) => send_error(&mut stream, 409, &e),
+            }
+        }
         ("GET", ["api", "projects"]) => handle_list_projects(&mut stream, &state),
         ("POST", ["api", "projects"]) => handle_create_project(&mut stream, &req, &state),
         ("GET", ["api", "projects", pid]) => handle_get_project(&mut stream, pid, &state),
@@ -192,7 +223,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             send_json(&mut stream, 200, &state.jobs.queue_snapshot_json());
         }
         ("POST", ["api", "queue", "clear"]) => {
-            let cleared = state.jobs.cancel_all_queued(&state.store);
+            let body = parse_body_json(&req).ok();
+            let target_gpu = body
+                .as_ref()
+                .and_then(|b| b.get_str("gpu_pci_bus"))
+                .filter(|s| !s.trim().is_empty());
+            let cleared = state.jobs.cancel_all_queued(&state.store, target_gpu);
             let mut m = JsonValue::obj();
             m.insert("ok".into(), JsonValue::Bool(true));
             m.insert("cleared".into(), JsonValue::Number(cleared as f64));
@@ -268,6 +304,7 @@ fn handle_system(stream: &mut TcpStream, state: &AppState) {
     m.insert("system_prompts".into(), system_prompt_presets_json());
     m.insert("enhancer".into(), EnhancerConfig::load(&state.cfg).to_public_json());
     m.insert("worker".into(), state.jobs.worker_status_json());
+    m.insert("workers".into(), state.jobs.workers_status_json());
     m.insert("queue".into(), state.jobs.queue_snapshot_json());
     m.insert(
         "running_job_id".into(),
@@ -620,7 +657,7 @@ fn handle_get_project_file(
     send_file(stream, &path, range, if dl { Some(dl_name) } else { None });
 }
 
-fn build_take_from_body(body: &JsonValue, cut: &CutRecord) -> TakeRecord {
+pub(crate) fn build_take_from_body(body: &JsonValue, cut: &CutRecord) -> TakeRecord {
     let fps = (body.get_u64("fps").unwrap_or(24) as usize).clamp(8, 60);
     let duration_mode = body.get_str("duration_mode").unwrap_or("frames").to_string();
     let (raw_frames, duration_sec) = if duration_mode == "seconds" {
@@ -764,26 +801,18 @@ fn handle_preview_plan(stream: &mut TcpStream, pid: &str, req: &HttpRequest, sta
     send_json(stream, 200, &JsonValue::from_obj(m));
 }
 
-fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: &AppState) {
-    let body = match parse_body_json(req) {
-        Ok(b) => b,
-        Err(e) => {
-            send_error(stream, 400, &e);
-            return;
-        }
-    };
-    let will_queue = state.jobs.has_active_jobs();
+pub(crate) fn submit_generation_job(
+    state: &AppState,
+    pid: &str,
+    body: &JsonValue,
+) -> Result<(String, String, String, bool, usize, String, Option<String>), (u16, String)> {
+    let gpu_req = body.get_str("gpu_pci_bus").unwrap_or("");
+    let will_queue = state.jobs.has_active_jobs_on_gpu(gpu_req);
 
     let inv = ModelInventory::scan(&state.cfg);
     let (take, plan, out_prefix, cancel_file, pending_enhance) = {
         let st = state.store.lock().unwrap();
-        let mut proj = match st.load_project(pid) {
-            Ok(p) => p,
-            Err(e) => {
-                send_error(stream, 404, &e);
-                return;
-            }
-        };
+        let mut proj = st.load_project(pid).map_err(|e| (404, e))?;
 
         // Resolve or create target cut (defaults to Cut number 0 if not specified!)
         let cut_id_req = body.get_str("cut_id").filter(|s| !s.is_empty());
@@ -829,10 +858,8 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
             c
         };
 
-        let mut take = build_take_from_body(&body, &cut);
+        let mut take = build_take_from_body(body, &cut);
 
-        // Optional: schedule LLM auto-enhance asynchronously in the background queue dispatcher
-        // so POST /generate returns immediately (< 10ms) and never blocks switching/queueing other cuts!
         let auto_enhance = body.get_bool("auto_enhance").unwrap_or(false);
         let enhance_style = body.get_str("enhance_style").unwrap_or("h3_enhance").to_string();
         let need_llm_enhance = auto_enhance
@@ -865,8 +892,7 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
             None
         };
 
-        // Persist the submitted Generation Settings on the Cut itself so switching cuts
-        // or restarting the server restores this cut's exact settings & keyframes!
+        // Persist the submitted Generation Settings on the Cut
         {
             let mut sm = JsonValue::obj();
             sm.insert("width".into(), JsonValue::Number(take.width as f64));
@@ -919,16 +945,9 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
             proj.last_selected_cut_id = Some(cut.id.clone());
         }
 
-        let odir = match st.outputs_dir(&proj.id) {
-            Ok(d) => d,
-            Err(e) => {
-                send_error(stream, 500, &e);
-                return;
-            }
-        };
+        let odir = st.outputs_dir(&proj.id).map_err(|e| (500, e))?;
         let _ = fs::create_dir_all(&odir);
 
-        // Combine system prompt + effective prompt (enhanced_prompt if present, else raw prompt)
         let eff_prompt = take.enhanced_prompt.as_deref().unwrap_or(&take.prompt);
         let combined_prompt = match (take.system_prompt.trim().is_empty(), eff_prompt.trim().is_empty()) {
             (true, _) => eff_prompt.to_string(),
@@ -936,14 +955,12 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
             (false, false) => format!("{}\n\n{}", take.system_prompt.trim(), eff_prompt.trim()),
         };
         let prompt_file = odir.join(format!("{}_prompt.txt", take.id));
-        if let Err(e) = fs::write(&prompt_file, combined_prompt.as_bytes()) {
-            send_error(stream, 500, &format!("write prompt file: {}", e));
-            return;
-        }
+        fs::write(&prompt_file, combined_prompt.as_bytes())
+            .map_err(|e| (500, format!("write prompt file: {}", e)))?;
         let out_prefix = odir.join(&take.id);
         let cancel_file = odir.join(format!("{}.cancel", take.id));
 
-        let plan = match resolve_generation_plan(
+        let plan = resolve_generation_plan(
             &state.cfg,
             &inv,
             &proj,
@@ -952,13 +969,8 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
             &prompt_file,
             &out_prefix,
             &cancel_file,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                send_error(stream, 400, &e);
-                return;
-            }
-        };
+        )
+        .map_err(|e| (400, e))?;
 
         take.status = if will_queue {
             "queued".to_string()
@@ -970,10 +982,7 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
         take.resolved_args = plan.args.clone();
         proj.takes.push(take.clone());
         proj.cuts.sort_by_key(|c| c.number);
-        if let Err(e) = st.save_project(&proj) {
-            send_error(stream, 500, &e);
-            return;
-        }
+        st.save_project(&proj).map_err(|e| (500, e))?;
         let pending_enhance = pending_enhance_ctx.map(|(ecfg, ectx)| PendingEnhance {
             ecfg,
             ectx,
@@ -1027,22 +1036,16 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
         keep_model,
         pending_enhance,
     ) {
-        Ok((job_id, queued, queue_position)) => {
-            let mut m = JsonValue::obj();
-            m.insert("job_id".into(), JsonValue::Str(job_id));
-            m.insert("queued".into(), JsonValue::Bool(queued));
-            m.insert("queue_position".into(), JsonValue::Number(queue_position as f64));
-            m.insert("queue".into(), state.jobs.queue_snapshot_json());
-            m.insert("take".into(), take.to_json());
-            m.insert("summary".into(), JsonValue::Str(plan.summary));
-            m.insert(
-                "warning".into(),
-                plan.warning.map(JsonValue::Str).unwrap_or(JsonValue::Null),
-            );
-            send_json(stream, 201, &JsonValue::from_obj(m));
-        }
+        Ok((job_id, queued, queue_position)) => Ok((
+            job_id,
+            take.id,
+            take.cut_id,
+            queued,
+            queue_position,
+            plan.summary,
+            plan.warning,
+        )),
         Err(e) => {
-            // Mark failed in project history if spawn failed immediately
             let st = state.store.lock().unwrap();
             if let Ok(mut proj) = st.load_project(pid) {
                 if let Some(t) = proj.takes.iter_mut().find(|x| x.id == take.id) {
@@ -1051,8 +1054,43 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
                 }
                 let _ = st.save_project(&proj);
             }
-            send_error(stream, 500, &e);
+            Err((500, e))
         }
+    }
+}
+
+fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: &AppState) {
+    let body = match parse_body_json(req) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    match submit_generation_job(state, pid, &body) {
+        Ok((job_id, take_id, _cut_id, queued, queue_position, summary, warning)) => {
+            let take_json = {
+                let st = state.store.lock().unwrap();
+                st.load_project(pid)
+                    .ok()
+                    .and_then(|p| p.takes.into_iter().find(|t| t.id == take_id))
+                    .map(|t| t.to_json())
+                    .unwrap_or(JsonValue::Null)
+            };
+            let mut m = JsonValue::obj();
+            m.insert("job_id".into(), JsonValue::Str(job_id));
+            m.insert("queued".into(), JsonValue::Bool(queued));
+            m.insert("queue_position".into(), JsonValue::Number(queue_position as f64));
+            m.insert("queue".into(), state.jobs.queue_snapshot_json());
+            m.insert("take".into(), take_json);
+            m.insert("summary".into(), JsonValue::Str(summary));
+            m.insert(
+                "warning".into(),
+                warning.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+            );
+            send_json(stream, 201, &JsonValue::from_obj(m));
+        }
+        Err((status, e)) => send_error(stream, status, &e),
     }
 }
 
@@ -1269,7 +1307,7 @@ fn handle_delete_render(stream: &mut TcpStream, pid: &str, rid: &str, state: &Ap
     send_json(stream, 200, &JsonValue::from_obj(m));
 }
 
-fn load_vision_images_for_enhance(
+pub(crate) fn load_vision_images_for_enhance(
     st: &ProjectStore,
     proj: &store::ProjectData,
     assets: &TakeAssets,

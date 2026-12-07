@@ -198,6 +198,42 @@ body {
   letter-spacing: 0.4px;
   margin-bottom: 5px;
 }
+.queue-gpu-group {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 9px;
+  background: rgba(255, 255, 255, 0.02);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.queue-gpu-group.is-selected-gpu {
+  border-color: rgba(91, 140, 255, 0.55);
+}
+.queue-gpu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.queue-gpu-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+.queue-gpu-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.keep-model-wrap.is-locked {
+  opacity: 0.72;
+  cursor: not-allowed;
+}
 .queue-item {
   padding: 8px 10px;
   border-radius: 8px;

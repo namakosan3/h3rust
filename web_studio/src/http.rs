@@ -98,17 +98,64 @@ pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         }
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    // Cap upload size at 2 GiB
-    if content_len > 2 * 1024 * 1024 * 1024 {
-        return Err("payload too large".to_string());
-    }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).map_err(|e| format!("read body: {}", e))?;
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let mut body = Vec::new();
+    if is_chunked {
+        loop {
+            let mut size_line = String::new();
+            let n = reader.read_line(&mut size_line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            let hex = size_line
+                .trim()
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if hex.is_empty() {
+                continue;
+            }
+            let chunk_len = usize::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid chunk size: {}", hex))?;
+            if chunk_len == 0 {
+                // Consume trailing CRLF / trailer lines
+                let mut tr = String::new();
+                loop {
+                    tr.clear();
+                    let tn = reader.read_line(&mut tr).map_err(|e| e.to_string())?;
+                    if tn == 0 || tr.trim().is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            if body.len().saturating_add(chunk_len) > 2 * 1024 * 1024 * 1024 {
+                return Err("payload too large".to_string());
+            }
+            let start = body.len();
+            body.resize(start + chunk_len, 0);
+            reader
+                .read_exact(&mut body[start..])
+                .map_err(|e| format!("read chunk body: {}", e))?;
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf);
+        }
+    } else {
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        // Cap upload size at 2 GiB
+        if content_len > 2 * 1024 * 1024 * 1024 {
+            return Err("payload too large".to_string());
+        }
+        body.resize(content_len, 0);
+        if content_len > 0 {
+            reader.read_exact(&mut body).map_err(|e| format!("read body: {}", e))?;
+        }
     }
 
     Ok(HttpRequest {
@@ -118,6 +165,157 @@ pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         headers,
         body,
     })
+}
+
+pub fn send_bytes_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) {
+    let mut hdr = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n",
+        status,
+        reason,
+        content_type,
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        hdr.push_str(k);
+        hdr.push_str(": ");
+        hdr.push_str(v);
+        hdr.push_str("\r\n");
+    }
+    hdr.push_str("Connection: close\r\n\r\n");
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+pub fn send_empty_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, &str)],
+) {
+    let mut hdr = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nCache-Control: no-store\r\n",
+        status, reason
+    );
+    for (k, v) in extra_headers {
+        hdr.push_str(k);
+        hdr.push_str(": ");
+        hdr.push_str(v);
+        hdr.push_str("\r\n");
+    }
+    hdr.push_str("Connection: close\r\n\r\n");
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.flush();
+}
+
+pub fn send_json_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    val: &JsonValue,
+    extra_headers: &[(&str, &str)],
+) {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        _ => "Internal Server Error",
+    };
+    let s = val.to_json_string();
+    send_bytes_with_headers(
+        stream,
+        status,
+        reason,
+        "application/json; charset=utf-8",
+        extra_headers,
+        s.as_bytes(),
+    );
+}
+
+pub struct SseStream<'a> {
+    stream: &'a mut TcpStream,
+    finished: bool,
+}
+
+impl<'a> SseStream<'a> {
+    pub fn begin(stream: &'a mut TcpStream, extra_headers: &[(&str, &str)]) -> std::io::Result<Self> {
+        let mut hdr = String::from(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nTransfer-Encoding: chunked\r\n",
+        );
+        for (k, v) in extra_headers {
+            hdr.push_str(k);
+            hdr.push_str(": ");
+            hdr.push_str(v);
+            hdr.push_str("\r\n");
+        }
+        hdr.push_str("Connection: close\r\n\r\n");
+        stream.write_all(hdr.as_bytes())?;
+        stream.flush()?;
+        Ok(Self {
+            stream,
+            finished: false,
+        })
+    }
+
+    fn write_chunk(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let head = format!("{:x}\r\n", payload.len());
+        self.stream.write_all(head.as_bytes())?;
+        self.stream.write_all(payload)?;
+        self.stream.write_all(b"\r\n")?;
+        self.stream.flush()
+    }
+
+    pub fn send_event(&mut self, event: Option<&str>, data: &str) -> std::io::Result<()> {
+        let mut frame = String::new();
+        if let Some(ev) = event {
+            frame.push_str("event: ");
+            frame.push_str(ev);
+            frame.push('\n');
+        }
+        for line in data.split('\n') {
+            frame.push_str("data: ");
+            frame.push_str(line.trim_end_matches('\r'));
+            frame.push('\n');
+        }
+        frame.push('\n');
+        self.write_chunk(frame.as_bytes())
+    }
+
+    pub fn send_comment(&mut self, comment: &str) -> std::io::Result<()> {
+        let frame = format!(": {}\n\n", comment);
+        self.write_chunk(frame.as_bytes())
+    }
+
+    pub fn finish(mut self) {
+        if !self.finished {
+            self.finished = true;
+            let _ = self.stream.write_all(b"0\r\n\r\n");
+            let _ = self.stream.flush();
+        }
+    }
+}
+
+impl<'a> Drop for SseStream<'a> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            let _ = self.stream.write_all(b"0\r\n\r\n");
+            let _ = self.stream.flush();
+        }
+    }
 }
 
 pub fn send_bytes(

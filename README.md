@@ -5,6 +5,8 @@
 h3rust runs MiniMax H3 video generation in Rust and CUDA. I built it for the anime adaptation of my novel, *Tears of the Doll*.
 
 - **Models are switchable:** `--model ref2va` (reference images, keyframes, a reference video and voice), `--model fl2va` (first and last frames), their W6A8 builds, or a checkpoint path.
+- **Persistent `worker` mode:** keeps the LoRA-merged DiT resident between runs (skipping reload/merge overhead) and releases VRAM cleanly when disabled or explicitly unloaded.
+- **Web Studio & Streamable HTTP MCP (`/mcp`):** includes a standalone single-binary browser UI (`h3rust-web.exe`) and a Streamable HTTP MCP interface (`http://127.0.0.1:7860/mcp`) for AI clients such as Claude — featuring **per-GPU independent queues** for parallel multi-GPU rendering, per-cut/history setting recall, multi-image vision prompt enhancement, sequence concatenation, and automatic **4-step Turbo** defaults for Balanced/Quality when no previz/reference video is provided.
 - **Every number below was measured with Ref2VA, everything on:** reference images, keyframes, a reference video (the previz, a rough 3D layout animation that fixes only the camera and blocking) and voice.
 - The baseline is ComfyUI that is already sped up (Turbo LoRA + Express 3-step). Same inputs, same seed, 1280×704, 24 fps.
 
@@ -183,5 +185,6 @@ The 5060 Ti sat on PCIe 4.0 x4, yet doubling the VRAM-resident layers with W6A8 
 
 - **Build & implementation notes:** [docs/BUILD.md](docs/BUILD.md)
 - **Full CLI options, persistent GPU `worker` mode, manifest batch mode & setup guide:** [USAGE_GUIDE.md](USAGE_GUIDE.md)
-- **Web Studio (standalone browser UI & local HTTP server):** [web_studio/README_WEB.md](web_studio/README_WEB.md)
+- **Web Studio (standalone browser UI, per-GPU queues & local HTTP server):** [web_studio/README_WEB.md](web_studio/README_WEB.md)
+- **Streamable HTTP MCP usage guide (`/mcp`):** [web_studio/MCP_GUIDE.md](web_studio/MCP_GUIDE.md)
 - **Japanese README:** [README_ja.md](README_ja.md)

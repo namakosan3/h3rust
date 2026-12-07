@@ -1,0 +1,104 @@
+# h3rust Studio MCP 利用マニュアル
+
+## 1. 接続設定
+
+- **トランスポート**: Streamable HTTP
+- **エンドポイント URL**: `http://127.0.0.1:7860/mcp`（ホスト・ポート変更時は設定値に合わせる）
+
+クライアント設定例：
+```json
+{
+  "mcpServers": {
+    "h3rust-studio": {
+      "url": "http://127.0.0.1:7860/mcp"
+    }
+  }
+}
+```
+
+---
+
+## 2. 基本操作手順
+
+1. **GPU・モデル維持・エンハンサーの確認**
+   - `list_gpus` で利用可能な GPU 一覧（`pci_bus`, 空き VRAM, ロード状態）を確認します。
+   - `configure_runtime` で使用する `gpu_pci_bus` と `keep_model` を設定します。
+   - プロンプト強化を使う場合は `get_enhancer_status` で接続状態（`connected`）を確認します。
+2. **プロジェクトとカットの準備**
+   - `list_projects` / `create_project` / `select_project` で対象プロジェクトを選択します。
+   - `list_cuts` / `create_cut` / `select_cut` / `update_cut` / `delete_cut` でカットを管理します。
+3. **生成設定と素材の登録**
+   - `list_presets` でシステムプロンプト・自動プロファイル・利用可能モデル／LoRA 一覧を確認できます。
+   - `configure_cut` で解像度・尺・FPS・プロンプト・ネガティブプロンプト・シード・CFG・自動／マニュアル設定を更新します。
+   - `set_cut_materials` で開始／終了キーフレーム・参照画像・参照動画・音声を設定します。
+4. **動画生成とキュー管理**
+   - `generate_video` で生成を実行します（`mode: "queue"` は即時にキュー投入、`mode: "sync"` は完了まで進捗通知付きで待機）。
+   - `get_queue` で各 GPU ごとの実行中・待機中・直近完了結果を確認し、`cancel_generation` でキャンセルします。
+5. **履歴管理・ダウンロード・連続レンダリング**
+   - `list_takes` で履歴一覧と当時の設定・出力 URL を取得します。
+   - `select_take` で履歴からカットを選択・採用（設定復元・現在の GPU 選択は維持）し、`delete_takes` で不要な履歴を削除します。
+   - `render_sequence` で `start_cut`〜`end_cut` を連続レンダリングし、`download_media` で動画・素材を保存または URL 取得します。
+
+---
+
+## 3. ツール一覧
+
+### 3-1. GPU・モデル維持・エンハンサー
+
+| ツール名 | 用途 | 主なパラメーター |
+|---|---|---|
+| `list_gpus` | 利用可能な GPU 一覧、選択中 GPU、`keep_model`、モデルロード状態を取得 | なし |
+| `configure_runtime` | 使用 GPU 選択、`keep_model` 設定・解除、モデルの即時解放を実行 | `gpu_pci_bus`, `keep_model`, `unload_now`, `unload_all` |
+| `get_enhancer_status` | プロンプトエンハンサーの設定内容と接続可否（`connected`）を確認 | `check_connection` (既定 `true`) |
+| `enhance_prompt` | プロンプト（およびネガティブ）を事前強化 | `project_id`, `cut_id`, `prompt`, `negative_prompt`, `system_prompt`, `enhance_style`, `apply_to_cut` |
+
+- `keep_model: false` の場合、動画生成の完了ごとに GPU メモリが解放されます。
+- `keep_model: true` の場合、別 GPU へ切り替えても他 GPU のモデルは解放されず、`keep_model: false` または `unload_now: true` の明示指定時に解放されます。
+- 対象 GPU に実行中またはキュー待機中のジョブが残っている間は、その GPU の `keep_model` 解除およびモデル解放はできません（先に `cancel_generation` でキューを取り消してください）。
+
+### 3-2. プロジェクト・カット管理
+
+| ツール名 | 用途 | 主なパラメーター |
+|---|---|---|
+| `list_projects` | プロジェクト一覧と選択中プロジェクトを取得 | なし |
+| `create_project` | プロジェクトを新規作成 | `name` (必須), `default_width`, `default_height`, `default_fps`, `select` |
+| `select_project` | 操作対象プロジェクトを選択 | `project_id` (必須) |
+| `delete_project` | プロジェクトを削除 | `project_id` (必須) |
+| `list_cuts` | プロジェクト内のカット一覧（カット番号昇順）を取得 | `project_id` |
+| `create_cut` | カットを新規作成 | `project_id`, `number`, `name`, `select` |
+| `select_cut` | 操作対象カットを選択し、現在の設定と採用テイクを取得 | `project_id`, `cut_id` または `cut_number` |
+| `update_cut` | カットの番号・名前を更新 | `project_id`, `cut_id` / `cut_number`, `number`, `name` |
+| `delete_cut` | カットを一覧から削除（生成済み履歴は保持） | `project_id`, `cut_id` / `cut_number` |
+
+### 3-3. 生成設定・素材設定
+
+| ツール名 | 用途 | 主なパラメーター |
+|---|---|---|
+| `list_presets` | システムプロンプト、自動プロファイル、モデル／LoRA 一覧、音声・強化モードを取得 | なし |
+| `configure_cut` | カットの生成パラメーターを設定し、解決済み実行プランを取得 | `width`, `height`, `duration_mode` (`frames`\|`seconds`), `frames`, `duration_sec`, `fps`, `seed`, `cfg`, `system_prompt_id`, `system_prompt`, `prompt`, `negative_prompt`, `auto_enhance` (既定 `false`), `enhance_style`, `enhanced_prompt`, `enhanced_negative_prompt`, `audio_mode`, `param_mode` (`auto`\|`manual`), `priority` (`fastest`\|`speed`\|`balanced`\|`quality`), `seed_manual_from_auto`, `manual_params` |
+| `set_cut_materials` | キーフレーム・参照画像・参照動画・音声を設定／追加／抽出／クリア | `slot` (`first_key`\|`last_key`\|`ref_images`\|`ref_videos`\|`audio`), `action` (`set`\|`add`\|`clear`\|`extract_prev_cut_last`\|`extract_next_cut_first`\|`extract_from_take`), `file_path`, `file_paths`, `asset_id`, `asset_ids`, `data_base64`, `filename`, `source_take_id`, `extract_mode`, `time_sec`, `frame_idx`, `audio_mode` |
+
+- `param_mode` を `"auto"` から `"manual"` へ切り替えると、現在の自動設定内容が `manual_params` の初期値に自動反映されます。
+- `first_key` に `action: "extract_prev_cut_last"` を指定すると前カットの最終フレームを、`last_key` に `action: "extract_next_cut_first"` を指定すると次カットの先頭フレームを自動抽出して設定します。
+
+### 3-4. 動画生成・GPU 別キュー・キャンセル
+
+| ツール名 | 用途 | 主なパラメーター |
+|---|---|---|
+| `generate_video` | 動画生成を実行（同期待機または GPU 別キュー投入） | `project_id`, `cut_id` / `cut_number`, `mode` (`queue`\|`sync`, 既定 `queue`), `gpu_pci_bus`, `keep_model`, `auto_enhance`, `enhance_style`, `seed`, `cfg`, `priority`, `prompt`, `negative_prompt`, `timeout_sec` |
+| `get_queue` | GPU ごとの実行中・待機中・完了報告一覧、または指定 `job_id` の詳細ログを取得 | `gpu_pci_bus`, `job_id` |
+| `cancel_generation` | 指定ジョブのキャンセル、または待機中キューの一括キャンセル | `job_id`, `clear_waiting`, `gpu_pci_bus` |
+
+- キューは `gpu_pci_bus` ごとに独立して動作するため、異なる GPU へ投入したジョブは並列実行されます。
+
+### 3-5. 履歴・ダウンロード・連続レンダリング
+
+| ツール名 | 用途 | 主なパラメーター |
+|---|---|---|
+| `list_takes` | 生成履歴の一覧（全設定情報・使用 GPU・素材詳細・ダウンロード URL 付き）を取得 | `project_id`, `cut_id` / `cut_number`, `status`, `limit` |
+| `select_take` | 履歴からカットを選択し、当時の設定と素材を復元（`adopt: true` で採用も更新・GPU 選択は維持） | `project_id`, `take_id` (必須), `adopt` (既定 `true`) |
+| `delete_takes` | 履歴を削除（採用中・実行中・待機中の履歴は自動保護） | `project_id`, `take_ids` (必須) |
+| `download_media` | 生成動画・音声・サムネイル・素材・連続レンダリング動画を取得／ローカル保存 | `project_id`, `target` (`take_video_preview`\|`take_video_master`\|`take_audio`\|`take_thumb`\|`asset`\|`render`), `take_id` / `asset_id` / `render_id`, `save_to`, `include_base64` (10 MiB 以下のみ) |
+| `render_sequence` | `start_cut`〜`end_cut` の採用テイクを昇順連結（飛番スキップ・接続点自動トリム） | `project_id`, `start_cut` (必須), `end_cut` (必須), `name`, `out_overrides`, `save_to` |
+| `list_renders` | 連続レンダリング済み動画の一覧・パス・ダウンロード URL を取得 | `project_id` |
+| `delete_render` | 連続レンダリング済み動画を削除 | `project_id`, `render_id` (必須) |

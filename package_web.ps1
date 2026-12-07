@@ -20,9 +20,10 @@ $Exe = Join-Path $WebRoot "target\release\h3rust-web.exe"
 $StartBat = Join-Path $WebRoot "start_h3rust_web.bat"
 $EnvEx = Join-Path $WebRoot ".env.example"
 $Readme = Join-Path $WebRoot "README_WEB.md"
+$McpGuide = Join-Path $WebRoot "MCP_GUIDE.md"
 $Installer = Join-Path $Root "install_h3rust_web.bat"
 
-foreach ($f in @($Exe, $StartBat, $EnvEx, $Readme, $Installer)) {
+foreach ($f in @($Exe, $StartBat, $EnvEx, $Readme, $McpGuide, $Installer)) {
     if (-not (Test-Path -LiteralPath $f)) {
         throw "Required file missing: $f (run with -Build to compile h3rust-web.exe)"
     }
@@ -38,6 +39,7 @@ Copy-Item -LiteralPath $Exe -Destination (Join-Path $StageDir "h3rust-web.exe")
 Copy-Item -LiteralPath $StartBat -Destination (Join-Path $StageDir "start_h3rust_web.bat")
 Copy-Item -LiteralPath $EnvEx -Destination (Join-Path $StageDir ".env.example")
 Copy-Item -LiteralPath $Readme -Destination (Join-Path $StageDir "README_WEB.md")
+Copy-Item -LiteralPath $McpGuide -Destination (Join-Path $StageDir "MCP_GUIDE.md")
 
 # Copy separate standalone installer to dist\ alongside the ZIP
 Copy-Item -LiteralPath $Installer -Destination (Join-Path $DistDir "install_h3rust_web.bat")

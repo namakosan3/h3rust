@@ -393,7 +393,7 @@ finally:
     w.close()  # QUIT -> cudaDeviceReset() で VRAM 0 MiB まで完全解放
 ```
 
-> **単発コマンドしか叩けないハーネスの場合**：`h3rust-web.exe` をローカル起動しておき、HTTP API（`POST /api/projects/{pid}/generate` に `"keep_model": true` で FIFO キュー投入、`GET /api/queue` で進捗確認、`POST /api/jobs/{jid}/cancel` や `POST /api/queue/clear` でキャンセル、解放時は `POST /api/worker/unload`）を呼ぶことで同等のモデル常駐・自動解放を利用できます。詳細は [web_studio/README_WEB.md](web_studio/README_WEB.md) を参照してください。
+> **MCP クライアント／HTTP から利用する場合**：`h3rust-web.exe` を起動すると、**Streamable HTTP MCP（`http://127.0.0.1:7860/mcp`）** および HTTP REST API の両方から GPU 別独立キュー・モデル維持／明示解放・カット／履歴管理・連続レンダリングを利用できます。詳細は [web_studio/MCP_GUIDE.md](web_studio/MCP_GUIDE.md) および [web_studio/README_WEB.md](web_studio/README_WEB.md) を参照してください。
 
 ---
 

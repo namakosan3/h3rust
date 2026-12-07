@@ -1,0 +1,3017 @@
+use crate::engine::{
+    ModelInventory, align_h3_frames, detect_gpus, normalize_gpu_key, resolve_generation_plan,
+    system_prompt_presets_json,
+};
+use crate::enhancer::{self, EnhanceContext, EnhancerConfig};
+use crate::http::{
+    HttpRequest, SseStream, send_empty_with_headers, send_json_with_headers,
+};
+use crate::json::{self, JsonValue};
+use crate::media;
+use crate::store::{
+    CutLinkSource, CutRecord, ProjectData, ProjectStore, TakeAssets, TakeRecord, make_unique_id,
+    mime_from_ext, now_unix_secs, sanitize_id,
+};
+use crate::{AppState, build_take_from_body, load_vision_images_for_enhance, submit_generation_job};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_INLINE_BASE64_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB safety cap
+
+const MCP_INSTRUCTIONS: &str = "\
+h3rust Studio MCP Server — Video & audio generation workflow.\n\
+Standard workflow:\n\
+1. Runtime: call list_gpus and configure_runtime to choose gpu_pci_bus and keep_model. \
+To verify prompt enhancement availability, call get_enhancer_status.\n\
+2. Project & Cut: call list_projects / create_project / select_project, then list_cuts / create_cut / select_cut / update_cut / delete_cut.\n\
+3. Settings & Materials: call list_presets if needed, then configure_cut (resolution, duration, prompts, auto_enhance, auto/manual parameters) \
+and set_cut_materials (first_key including extract_prev_cut_last, last_key including extract_next_cut_first, ref_images, ref_videos, audio).\n\
+4. Generation & Queue: call generate_video with mode='queue' (enqueues to the target GPU's FIFO queue) or mode='sync' (waits for completion with progress updates). \
+Each GPU runs its own independent queue concurrently. Use get_queue to inspect running, queued, and completed jobs, and cancel_generation to cancel jobs.\n\
+5. Model Memory Control: when keep_model=false, GPU memory is released after each generation. \
+When keep_model=true, the model stays loaded until you explicitly set keep_model=false or unload_now=true in configure_runtime. \
+A GPU cannot be unloaded while it has running or queued jobs; cancel that GPU's queue first.\n\
+6. History & Downloads: call list_takes to inspect parameters and outputs, select_take to restore/adopt a take on its cut (GPU selection is preserved), \
+delete_takes to remove non-protected takes, and download_media to save videos, keyframes, reference images/videos, audio, or sequence renders to a local path or get HTTP download URLs.\n\
+7. Sequence Rendering: call render_sequence with start_cut and end_cut to concatenate adopted cuts (missing cut numbers are skipped; linked cuts are auto-trimmed), \
+and list_renders / download_media / delete_render to manage results.";
+
+#[derive(Debug, Clone)]
+pub struct McpSession {
+    pub selected_gpu_pci_bus: Option<String>,
+    pub keep_model_by_gpu: HashMap<String, bool>,
+    pub default_keep_model: bool,
+    pub selected_project_id: Option<String>,
+    pub selected_cut_id: Option<String>,
+}
+
+impl McpSession {
+    fn new() -> Self {
+        Self {
+            selected_gpu_pci_bus: None,
+            keep_model_by_gpu: HashMap::new(),
+            default_keep_model: false,
+            selected_project_id: None,
+            selected_cut_id: None,
+        }
+    }
+
+    fn keep_model_for(&self, gpu_key: &str) -> bool {
+        self.keep_model_by_gpu
+            .get(gpu_key)
+            .copied()
+            .unwrap_or(self.default_keep_model)
+    }
+}
+
+pub struct McpState {
+    sessions: Mutex<HashMap<String, McpSession>>,
+    default_session: Mutex<McpSession>,
+}
+
+impl McpState {
+    pub fn new() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            default_session: Mutex::new(McpSession::new()),
+        }
+    }
+
+    fn create_session(&self) -> String {
+        let sid = make_unique_id("mcp");
+        let mut map = self.sessions.lock().unwrap();
+        map.insert(sid.clone(), McpSession::new());
+        sid
+    }
+
+    fn has_session(&self, sid: &str) -> bool {
+        if sid == "default" {
+            return true;
+        }
+        self.sessions.lock().unwrap().contains_key(sid)
+    }
+
+    fn remove_session(&self, sid: &str) -> bool {
+        self.sessions.lock().unwrap().remove(sid).is_some()
+    }
+
+    fn get_session_clone(&self, sid: Option<&str>) -> McpSession {
+        if let Some(id) = sid {
+            if let Some(s) = self.sessions.lock().unwrap().get(id) {
+                return s.clone();
+            }
+        }
+        self.default_session.lock().unwrap().clone()
+    }
+
+    fn update_session<F: FnOnce(&mut McpSession)>(&self, sid: Option<&str>, f: F) -> McpSession {
+        if let Some(id) = sid {
+            let mut map = self.sessions.lock().unwrap();
+            if let Some(s) = map.get_mut(id) {
+                f(s);
+                return s.clone();
+            }
+        }
+        let mut def = self.default_session.lock().unwrap();
+        f(&mut def);
+        def.clone()
+    }
+}
+
+fn cors_headers<'a>(session_id: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
+    let mut h = vec![
+        ("Access-Control-Allow-Origin", "*"),
+        ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
+        (
+            "Access-Control-Allow-Headers",
+            "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+        ),
+        ("Access-Control-Expose-Headers", "Mcp-Session-Id"),
+    ];
+    if let Some(sid) = session_id {
+        h.push(("Mcp-Session-Id", sid));
+    }
+    h
+}
+
+fn jsonrpc_ok(id: JsonValue, result: JsonValue) -> JsonValue {
+    let mut m = JsonValue::obj();
+    m.insert("jsonrpc".into(), JsonValue::Str("2.0".to_string()));
+    m.insert("id".into(), id);
+    m.insert("result".into(), result);
+    JsonValue::from_obj(m)
+}
+
+fn jsonrpc_err(id: JsonValue, code: i64, message: &str) -> JsonValue {
+    let mut em = JsonValue::obj();
+    em.insert("code".into(), JsonValue::Number(code as f64));
+    em.insert("message".into(), JsonValue::Str(message.to_string()));
+    let mut m = JsonValue::obj();
+    m.insert("jsonrpc".into(), JsonValue::Str("2.0".to_string()));
+    m.insert("id".into(), id);
+    m.insert("error".into(), JsonValue::from_obj(em));
+    JsonValue::from_obj(m)
+}
+
+fn tool_result(payload: JsonValue, is_error: bool) -> JsonValue {
+    let text = payload.to_json_string();
+    let mut item = JsonValue::obj();
+    item.insert("type".into(), JsonValue::Str("text".to_string()));
+    item.insert("text".into(), JsonValue::Str(text));
+
+    let mut m = JsonValue::obj();
+    m.insert("content".into(), JsonValue::Array(vec![JsonValue::from_obj(item)]));
+    m.insert("structuredContent".into(), payload);
+    m.insert("isError".into(), JsonValue::Bool(is_error));
+    JsonValue::from_obj(m)
+}
+
+fn tool_err(msg: impl Into<String>) -> JsonValue {
+    let mut m = JsonValue::obj();
+    m.insert("error".into(), JsonValue::Str(msg.into()));
+    tool_result(JsonValue::from_obj(m), true)
+}
+
+fn base_http_url(state: &AppState) -> String {
+    let host = if state.cfg.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        state.cfg.host.as_str()
+    };
+    format!("http://{}:{}", host, state.cfg.port)
+}
+
+pub fn handle_mcp_request(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) {
+    let req_sid = req
+        .headers
+        .get("mcp-session-id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    match req.method.as_str() {
+        "OPTIONS" => {
+            let hdrs = cors_headers(req_sid);
+            send_empty_with_headers(stream, 204, "No Content", &hdrs);
+            return;
+        }
+        "DELETE" => {
+            if let Some(sid) = req_sid {
+                state.mcp.remove_session(sid);
+            }
+            let hdrs = cors_headers(None);
+            send_empty_with_headers(stream, 204, "No Content", &hdrs);
+            return;
+        }
+        "GET" => {
+            let accepts_sse = req
+                .headers
+                .get("accept")
+                .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
+            if !accepts_sse {
+                let mut info = JsonValue::obj();
+                info.insert("name".into(), JsonValue::Str("h3rust-studio".to_string()));
+                info.insert("protocol".into(), JsonValue::Str(MCP_PROTOCOL_VERSION.to_string()));
+                info.insert("endpoint".into(), JsonValue::Str(format!("{}/mcp", base_http_url(state))));
+                let hdrs = cors_headers(req_sid);
+                send_json_with_headers(stream, 200, &JsonValue::from_obj(info), &hdrs);
+                return;
+            }
+            let hdrs = cors_headers(req_sid);
+            let Ok(mut sse) = SseStream::begin(stream, &hdrs) else {
+                return;
+            };
+            if sse.send_comment("connected").is_err() {
+                return;
+            }
+            let mut last_ping = Instant::now();
+            loop {
+                thread::sleep(Duration::from_millis(500));
+                if let Some(sid) = req_sid {
+                    if !state.mcp.has_session(sid) {
+                        break;
+                    }
+                }
+                if last_ping.elapsed() >= Duration::from_secs(15) {
+                    if sse.send_comment("ping").is_err() {
+                        break;
+                    }
+                    last_ping = Instant::now();
+                }
+            }
+            sse.finish();
+            return;
+        }
+        "POST" => {}
+        _ => {
+            let hdrs = cors_headers(req_sid);
+            send_empty_with_headers(stream, 405, "Method Not Allowed", &hdrs);
+            return;
+        }
+    }
+
+    let body_str = match std::str::from_utf8(&req.body) {
+        Ok(s) => s,
+        Err(_) => {
+            let hdrs = cors_headers(req_sid);
+            send_json_with_headers(
+                stream,
+                400,
+                &jsonrpc_err(JsonValue::Null, -32700, "Invalid UTF-8 request body"),
+                &hdrs,
+            );
+            return;
+        }
+    };
+    let rpc = match json::parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            let hdrs = cors_headers(req_sid);
+            send_json_with_headers(
+                stream,
+                400,
+                &jsonrpc_err(JsonValue::Null, -32700, &format!("Parse error: {}", e)),
+                &hdrs,
+            );
+            return;
+        }
+    };
+
+    let method = match rpc.get_str("method") {
+        Some(m) => m.to_string(),
+        None => {
+            let hdrs = cors_headers(req_sid);
+            send_json_with_headers(
+                stream,
+                400,
+                &jsonrpc_err(JsonValue::Null, -32600, "Missing JSON-RPC method"),
+                &hdrs,
+            );
+            return;
+        }
+    };
+
+    let id_opt = rpc.get("id").cloned();
+    // Notification (no id) -> 202 Accepted
+    let Some(id) = id_opt else {
+        let hdrs = cors_headers(req_sid);
+        send_empty_with_headers(stream, 202, "Accepted", &hdrs);
+        return;
+    };
+
+    let params = rpc
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
+    let accepts_sse = req
+        .headers
+        .get("accept")
+        .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
+
+    // Determine/allocate session ID
+    let mut active_sid: Option<String> = req_sid.map(String::from);
+    if method == "initialize" {
+        let sid = state.mcp.create_session();
+        active_sid = Some(sid);
+    }
+
+    let sid_ref = active_sid.as_deref();
+    let hdrs = cors_headers(sid_ref);
+
+    // Special streaming path: tools/call with sync generation over SSE
+    if method == "tools/call" && accepts_sse {
+        let tool_name = params.get_str("name").unwrap_or("");
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
+        let progress_token = params
+            .get("_meta")
+            .and_then(|m| m.get("progressToken"))
+            .cloned();
+
+        let Ok(mut sse) = SseStream::begin(stream, &hdrs) else {
+            return;
+        };
+        let resp = if tool_name == "generate_video" && args.get_str("mode").unwrap_or("queue") == "sync" {
+            let res = tool_generate_video_inner(
+                state,
+                sid_ref,
+                &args,
+                Some((&mut sse, progress_token.as_ref())),
+            );
+            jsonrpc_ok(id, res)
+        } else {
+            let res = dispatch_tool(state, sid_ref, tool_name, &args);
+            jsonrpc_ok(id, res)
+        };
+        let _ = sse.send_event(Some("message"), &resp.to_json_string());
+        sse.finish();
+        return;
+    }
+
+    let response = match method.as_str() {
+        "initialize" => {
+            let client_ver = params
+                .get_str("protocolVersion")
+                .unwrap_or(MCP_PROTOCOL_VERSION);
+            let negotiated = match client_ver {
+                "2025-06-18" | "2025-03-26" | "2024-11-05" => client_ver,
+                _ => MCP_PROTOCOL_VERSION,
+            };
+            let mut tools_cap = JsonValue::obj();
+            tools_cap.insert("listChanged".into(), JsonValue::Bool(false));
+            let mut caps = JsonValue::obj();
+            caps.insert("tools".into(), JsonValue::from_obj(tools_cap));
+
+            let mut srv = JsonValue::obj();
+            srv.insert("name".into(), JsonValue::Str("h3rust-studio".to_string()));
+            srv.insert("version".into(), JsonValue::Str("1.0.0".to_string()));
+
+            let mut res = JsonValue::obj();
+            res.insert("protocolVersion".into(), JsonValue::Str(negotiated.to_string()));
+            res.insert("capabilities".into(), JsonValue::from_obj(caps));
+            res.insert("serverInfo".into(), JsonValue::from_obj(srv));
+            res.insert("instructions".into(), JsonValue::Str(MCP_INSTRUCTIONS.to_string()));
+            jsonrpc_ok(id, JsonValue::from_obj(res))
+        }
+        "ping" => jsonrpc_ok(id, JsonValue::Object(BTreeMap::new())),
+        "tools/list" => {
+            let mut res = JsonValue::obj();
+            res.insert("tools".into(), tools_manifest());
+            jsonrpc_ok(id, JsonValue::from_obj(res))
+        }
+        "tools/call" => {
+            let tool_name = params.get_str("name").unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
+            let res = dispatch_tool(state, sid_ref, tool_name, &args);
+            jsonrpc_ok(id, res)
+        }
+        _ => jsonrpc_err(id, -32601, &format!("Method not found: {}", method)),
+    };
+
+    if accepts_sse {
+        if let Ok(mut sse) = SseStream::begin(stream, &hdrs) {
+            let _ = sse.send_event(Some("message"), &response.to_json_string());
+            sse.finish();
+        }
+    } else {
+        send_json_with_headers(stream, 200, &response, &hdrs);
+    }
+}
+
+fn dispatch_tool(state: &AppState, sid: Option<&str>, name: &str, args: &JsonValue) -> JsonValue {
+    match name {
+        "list_gpus" => tool_list_gpus(state, sid),
+        "configure_runtime" => tool_configure_runtime(state, sid, args),
+        "get_enhancer_status" => tool_get_enhancer_status(state, args),
+        "enhance_prompt" => tool_enhance_prompt(state, sid, args),
+        "list_projects" => tool_list_projects(state, sid),
+        "create_project" => tool_create_project(state, sid, args),
+        "select_project" => tool_select_project(state, sid, args),
+        "delete_project" => tool_delete_project(state, sid, args),
+        "list_cuts" => tool_list_cuts(state, sid, args),
+        "create_cut" => tool_create_cut(state, sid, args),
+        "select_cut" => tool_select_cut(state, sid, args),
+        "update_cut" => tool_update_cut(state, sid, args),
+        "delete_cut" => tool_delete_cut(state, sid, args),
+        "list_presets" => tool_list_presets(state),
+        "configure_cut" => tool_configure_cut(state, sid, args),
+        "set_cut_materials" => tool_set_cut_materials(state, sid, args),
+        "generate_video" => tool_generate_video_inner(state, sid, args, None),
+        "get_queue" => tool_get_queue(state, args),
+        "cancel_generation" => tool_cancel_generation(state, args),
+        "list_takes" => tool_list_takes(state, sid, args),
+        "select_take" => tool_select_take(state, sid, args),
+        "delete_takes" => tool_delete_takes(state, sid, args),
+        "download_media" => tool_download_media(state, sid, args),
+        "render_sequence" => tool_render_sequence(state, sid, args),
+        "list_renders" => tool_list_renders(state, sid, args),
+        "delete_render" => tool_delete_render(state, sid, args),
+        _ => tool_err(format!("Unknown tool: {}", name)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resolution helpers (active project, cut, GPU, settings)
+// ---------------------------------------------------------------------------
+
+fn resolve_project_id(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Result<String, String> {
+    if let Some(pid) = args.get_str("project_id").filter(|s| !s.trim().is_empty()) {
+        return Ok(pid.trim().to_string());
+    }
+    let sess = state.mcp.get_session_clone(sid);
+    if let Some(pid) = sess.selected_project_id {
+        return Ok(pid);
+    }
+    let st = state.store.lock().unwrap();
+    let list = st.list_projects()?;
+    if let Some(first) = list.first() {
+        let pid = first.id.clone();
+        drop(st);
+        state.mcp.update_session(sid, |s| {
+            s.selected_project_id = Some(pid.clone());
+        });
+        return Ok(pid);
+    }
+    Err("No project exists. Create one with create_project first.".to_string())
+}
+
+fn resolve_cut_index(proj: &ProjectData, sess: &McpSession, args: &JsonValue) -> Result<usize, String> {
+    if let Some(cid) = args.get_str("cut_id").filter(|s| !s.trim().is_empty()) {
+        return proj
+            .cuts
+            .iter()
+            .position(|c| c.id == cid)
+            .ok_or_else(|| format!("Cut not found: {}", cid));
+    }
+    if let Some(num) = args.get_i64("cut_number") {
+        let n = num as i32;
+        return proj
+            .cuts
+            .iter()
+            .position(|c| c.number == n)
+            .ok_or_else(|| format!("Cut #{} not found", n));
+    }
+    if let Some(ref cid) = sess.selected_cut_id {
+        if let Some(idx) = proj.cuts.iter().position(|c| &c.id == cid) {
+            return Ok(idx);
+        }
+    }
+    if let Some(ref cid) = proj.last_selected_cut_id {
+        if let Some(idx) = proj.cuts.iter().position(|c| &c.id == cid) {
+            return Ok(idx);
+        }
+    }
+    if !proj.cuts.is_empty() {
+        return Ok(0);
+    }
+    Err("No cut exists in this project. Create one with create_cut first.".to_string())
+}
+
+fn default_cut_settings_json(proj: &ProjectData) -> BTreeMap<String, JsonValue> {
+    let mut mp = JsonValue::obj();
+    mp.insert("model".into(), JsonValue::Str("auto".into()));
+    mp.insert("lora".into(), JsonValue::Str("auto".into()));
+    mp.insert("lora_strength".into(), JsonValue::Number(1.0));
+    mp.insert("lora_mode".into(), JsonValue::Str("comfy".into()));
+    mp.insert("preset".into(), JsonValue::Str("express3".into()));
+    mp.insert("steps".into(), JsonValue::Number(4.0));
+    mp.insert("sampler".into(), JsonValue::Str("euler".into()));
+    mp.insert("scheduler".into(), JsonValue::Str("simple".into()));
+    mp.insert("attn".into(), JsonValue::Str("dense-fp8-hq".into()));
+    mp.insert("previz_scale".into(), JsonValue::Number(0.5));
+    mp.insert("offload_layers".into(), JsonValue::Number(-1.0));
+    mp.insert("sigmas".into(), JsonValue::Str(String::new()));
+    mp.insert("video_vae_int8".into(), JsonValue::Bool(true));
+    mp.insert("fl2va_mode".into(), JsonValue::Bool(false));
+
+    let mut m = JsonValue::obj();
+    m.insert("width".into(), JsonValue::Number(proj.default_width as f64));
+    m.insert("height".into(), JsonValue::Number(proj.default_height as f64));
+    m.insert(
+        "res_preset".into(),
+        JsonValue::Str(format!("{}x{}", proj.default_width, proj.default_height)),
+    );
+    m.insert("duration_mode".into(), JsonValue::Str("frames".into()));
+    m.insert("frames".into(), JsonValue::Number(124.0));
+    m.insert(
+        "duration_sec".into(),
+        JsonValue::Number(((124.0 / proj.default_fps.max(1) as f64) * 100.0).round() / 100.0),
+    );
+    m.insert("fps".into(), JsonValue::Number(proj.default_fps as f64));
+    m.insert("seed".into(), JsonValue::Number(3101.0));
+    m.insert("cfg".into(), JsonValue::Number(1.0));
+    m.insert("system_prompt_id".into(), JsonValue::Str("none".into()));
+    m.insert("system_prompt".into(), JsonValue::Str(String::new()));
+    m.insert("prompt".into(), JsonValue::Str(String::new()));
+    m.insert("negative_prompt".into(), JsonValue::Str(String::new()));
+    m.insert("auto_enhance".into(), JsonValue::Bool(false));
+    m.insert("enhance_style".into(), JsonValue::Str("h3_enhance".into()));
+    m.insert("enhanced_prompt".into(), JsonValue::Null);
+    m.insert("enhanced_negative_prompt".into(), JsonValue::Null);
+    m.insert("param_mode".into(), JsonValue::Str("auto".into()));
+    m.insert("priority".into(), JsonValue::Str("speed".into()));
+    m.insert("audio_mode".into(), JsonValue::Str("auto".into()));
+    m.insert("manual_params".into(), JsonValue::from_obj(mp));
+    m.insert("assets".into(), TakeAssets::default().to_json());
+    m.insert("link_source".into(), JsonValue::Null);
+    m.insert("last_key_link_source".into(), JsonValue::Null);
+    m
+}
+
+fn cut_settings_map(proj: &ProjectData, cut: &CutRecord) -> BTreeMap<String, JsonValue> {
+    let mut base = default_cut_settings_json(proj);
+    if let Some(JsonValue::Object(ref existing)) = cut.settings {
+        for (k, v) in existing {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    base
+}
+
+fn settings_from_take_json(take: &TakeRecord) -> JsonValue {
+    let mut sm = JsonValue::obj();
+    sm.insert("width".into(), JsonValue::Number(take.width as f64));
+    sm.insert("height".into(), JsonValue::Number(take.height as f64));
+    sm.insert(
+        "res_preset".into(),
+        JsonValue::Str(format!("{}x{}", take.width, take.height)),
+    );
+    sm.insert("duration_mode".into(), JsonValue::Str(take.duration_mode.clone()));
+    sm.insert("frames".into(), JsonValue::Number(take.frames as f64));
+    sm.insert("duration_sec".into(), JsonValue::Number(take.duration_sec));
+    sm.insert("fps".into(), JsonValue::Number(take.fps as f64));
+    sm.insert("seed".into(), JsonValue::Number(take.seed as f64));
+    sm.insert("cfg".into(), JsonValue::Number(take.cfg));
+    sm.insert("system_prompt_id".into(), JsonValue::Str(take.system_prompt_id.clone()));
+    sm.insert("system_prompt".into(), JsonValue::Str(take.system_prompt.clone()));
+    sm.insert("prompt".into(), JsonValue::Str(take.prompt.clone()));
+    sm.insert("negative_prompt".into(), JsonValue::Str(take.negative_prompt.clone()));
+    sm.insert(
+        "auto_enhance".into(),
+        JsonValue::Bool(take.auto_enhance.unwrap_or(take.enhanced_prompt.is_some())),
+    );
+    sm.insert(
+        "enhance_style".into(),
+        JsonValue::Str(
+            take.enhance_style
+                .clone()
+                .unwrap_or_else(|| "h3_enhance".to_string()),
+        ),
+    );
+    sm.insert(
+        "enhanced_prompt".into(),
+        take.enhanced_prompt
+            .clone()
+            .map(JsonValue::Str)
+            .unwrap_or(JsonValue::Null),
+    );
+    sm.insert(
+        "enhanced_negative_prompt".into(),
+        take.enhanced_negative_prompt
+            .clone()
+            .map(JsonValue::Str)
+            .unwrap_or(JsonValue::Null),
+    );
+    sm.insert("param_mode".into(), JsonValue::Str(take.param_mode.clone()));
+    sm.insert("priority".into(), JsonValue::Str(take.priority.clone()));
+    sm.insert("audio_mode".into(), JsonValue::Str(take.audio_mode.clone()));
+    sm.insert("manual_params".into(), take.manual_params.clone());
+    sm.insert("assets".into(), take.assets.to_json());
+    sm.insert(
+        "link_source".into(),
+        take.link_source
+            .as_ref()
+            .map(CutLinkSource::to_json)
+            .unwrap_or(JsonValue::Null),
+    );
+    sm.insert(
+        "last_key_link_source".into(),
+        take.last_key_link_source
+            .as_ref()
+            .map(CutLinkSource::to_json)
+            .unwrap_or(JsonValue::Null),
+    );
+    JsonValue::from_obj(sm)
+}
+
+fn system_prompt_text_by_id(id: &str) -> Option<String> {
+    if let JsonValue::Array(arr) = system_prompt_presets_json() {
+        for item in arr {
+            if item.get_str("id") == Some(id) {
+                return item.get_str("text").map(String::from);
+            }
+        }
+    }
+    None
+}
+
+fn preview_plan_for_settings(
+    state: &AppState,
+    st: &ProjectStore,
+    proj: &ProjectData,
+    cut: &CutRecord,
+    settings: &JsonValue,
+) -> Option<JsonValue> {
+    let inv = ModelInventory::scan(&state.cfg);
+    let take = build_take_from_body(settings, cut);
+    let plan = resolve_generation_plan(
+        &state.cfg,
+        &inv,
+        proj,
+        st,
+        &take,
+        Path::new("prompt.txt"),
+        Path::new("output"),
+        Path::new("cancel.flag"),
+    )
+    .ok()?;
+    let mut m = JsonValue::obj();
+    m.insert("model".into(), JsonValue::Str(plan.model));
+    m.insert("lora".into(), JsonValue::Str(plan.lora));
+    m.insert("fl2va_mode".into(), JsonValue::Bool(plan.fl2va_mode));
+    m.insert("aligned_frames".into(), JsonValue::Number(take.aligned_frames as f64));
+    m.insert(
+        "aligned_sec".into(),
+        JsonValue::Number(((take.aligned_frames as f64 / take.fps.max(1) as f64) * 100.0).round() / 100.0),
+    );
+    m.insert("summary".into(), JsonValue::Str(plan.summary));
+    m.insert("manual_params".into(), plan.manual_params);
+    m.insert(
+        "warning".into(),
+        plan.warning.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+    );
+    Some(JsonValue::from_obj(m))
+}
+
+fn resolve_active_gpu(state: &AppState, sess: &McpSession, explicit: Option<&str>) -> (String, String) {
+    let gpus = detect_gpus(&state.cfg);
+    let chosen = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+        .or_else(|| sess.selected_gpu_pci_bus.clone())
+        .or_else(|| {
+            gpus.iter()
+                .find(|g| g.free_gib >= 14.0 && (g.util_pct == Some(0) || g.util_pct.is_none()))
+                .or_else(|| gpus.first())
+                .map(|g| g.pci_bus.to_ascii_uppercase())
+        })
+        .unwrap_or_default();
+    let name = gpus
+        .iter()
+        .find(|g| g.pci_bus.eq_ignore_ascii_case(&chosen))
+        .map(|g| g.name.clone())
+        .unwrap_or_default();
+    (chosen, name)
+}
+
+fn enrich_take_json(base_url: &str, proj: &ProjectData, take: &TakeRecord) -> JsonValue {
+    let mut obj = match take.to_json() {
+        JsonValue::Object(m) => m,
+        _ => JsonValue::obj(),
+    };
+    let is_adopted = proj
+        .cuts
+        .iter()
+        .any(|c| c.id == take.cut_id && c.active_take_id.as_deref() == Some(take.id.as_str()));
+    obj.insert("is_adopted".into(), JsonValue::Bool(is_adopted));
+
+    let mut urls = JsonValue::obj();
+    if let Some(ref f) = take.video_preview {
+        urls.insert(
+            "video_preview".into(),
+            JsonValue::Str(format!("{}/api/projects/{}/outputs/{}", base_url, proj.id, f)),
+        );
+    }
+    if let Some(ref f) = take.video_master {
+        urls.insert(
+            "video_master".into(),
+            JsonValue::Str(format!("{}/api/projects/{}/outputs/{}", base_url, proj.id, f)),
+        );
+    }
+    if let Some(ref f) = take.audio_wav {
+        urls.insert(
+            "audio_wav".into(),
+            JsonValue::Str(format!("{}/api/projects/{}/outputs/{}", base_url, proj.id, f)),
+        );
+    }
+    if let Some(ref f) = take.thumb {
+        urls.insert(
+            "thumb".into(),
+            JsonValue::Str(format!("{}/api/projects/{}/outputs/{}", base_url, proj.id, f)),
+        );
+    }
+    obj.insert("download_urls".into(), JsonValue::from_obj(urls));
+
+    // Attach asset metadata & URLs for materials referenced by this take
+    let mut mat_arr = Vec::new();
+    let mut push_mat = |role: &str, aid: &str| {
+        if let Some(am) = proj.assets.get(aid) {
+            let mut am_j = match am.to_json() {
+                JsonValue::Object(x) => x,
+                _ => JsonValue::obj(),
+            };
+            am_j.insert("role".into(), JsonValue::Str(role.to_string()));
+            am_j.insert(
+                "download_url".into(),
+                JsonValue::Str(format!("{}/api/projects/{}/assets/{}", base_url, proj.id, aid)),
+            );
+            mat_arr.push(JsonValue::from_obj(am_j));
+        }
+    };
+    if let Some(ref aid) = take.assets.first_key {
+        push_mat("first_key", aid);
+    }
+    if let Some(ref aid) = take.assets.last_key {
+        push_mat("last_key", aid);
+    }
+    for (i, aid) in take.assets.ref_images.iter().enumerate() {
+        push_mat(&format!("ref_image_{}", i + 1), aid);
+    }
+    for (i, aid) in take.assets.ref_videos.iter().enumerate() {
+        push_mat(&format!("ref_video_{}", i + 1), aid);
+    }
+    if let Some(ref aid) = take.assets.audio {
+        push_mat("audio", aid);
+    }
+    obj.insert("materials_detail".into(), JsonValue::Array(mat_arr));
+
+    JsonValue::from_obj(obj)
+}
+
+// ---------------------------------------------------------------------------
+// Tool implementations
+// ---------------------------------------------------------------------------
+
+fn tool_list_gpus(state: &AppState, sid: Option<&str>) -> JsonValue {
+    let gpus = detect_gpus(&state.cfg);
+    let sess = state.mcp.get_session_clone(sid);
+    let (sel_bus, _) = resolve_active_gpu(state, &sess, None);
+
+    let mut gpu_arr = Vec::new();
+    for g in &gpus {
+        let mut gm = JsonValue::obj();
+        let key = normalize_gpu_key(&g.pci_bus);
+        gm.insert("device_id".into(), JsonValue::Number(g.device_id as f64));
+        gm.insert("pci_bus".into(), JsonValue::Str(g.pci_bus.clone()));
+        gm.insert("name".into(), JsonValue::Str(g.name.clone()));
+        gm.insert("free_gib".into(), JsonValue::Number(g.free_gib));
+        gm.insert("total_gib".into(), JsonValue::Number(g.total_gib));
+        gm.insert("selected".into(), JsonValue::Bool(key == normalize_gpu_key(&sel_bus)));
+        gm.insert("keep_model".into(), JsonValue::Bool(sess.keep_model_for(&key)));
+        gm.insert(
+            "has_active_jobs".into(),
+            JsonValue::Bool(state.jobs.has_active_jobs_on_gpu(&key)),
+        );
+        gm.insert("worker".into(), state.jobs.worker_status_for_gpu_json(&key));
+        gpu_arr.push(JsonValue::from_obj(gm));
+    }
+
+    let mut m = JsonValue::obj();
+    m.insert("gpus".into(), JsonValue::Array(gpu_arr));
+    m.insert(
+        "selected_gpu_pci_bus".into(),
+        if sel_bus.is_empty() {
+            JsonValue::Null
+        } else {
+            JsonValue::Str(sel_bus.clone())
+        },
+    );
+    m.insert(
+        "keep_model".into(),
+        JsonValue::Bool(sess.keep_model_for(&normalize_gpu_key(&sel_bus))),
+    );
+    m.insert("workers".into(), state.jobs.workers_status_json());
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_configure_runtime(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let requested_bus = args
+        .get_str("gpu_pci_bus")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+
+    if let Some(ref bus) = requested_bus {
+        let gpus = detect_gpus(&state.cfg);
+        if !gpus.is_empty() && !gpus.iter().any(|g| g.pci_bus.eq_ignore_ascii_case(bus)) {
+            return tool_err(format!("Unknown gpu_pci_bus: {}", bus));
+        }
+        state.mcp.update_session(sid, |s| {
+            s.selected_gpu_pci_bus = Some(bus.clone());
+        });
+    }
+
+    let sess = state.mcp.get_session_clone(sid);
+    let (target_bus, _) = resolve_active_gpu(state, &sess, requested_bus.as_deref());
+    let target_key = normalize_gpu_key(&target_bus);
+
+    let mut unloaded_gpus: Vec<String> = Vec::new();
+    let unload_all = args.get_bool("unload_all").unwrap_or(false);
+    let unload_now = args.get_bool("unload_now").unwrap_or(false);
+
+    if let Some(keep) = args.get_bool("keep_model") {
+        if !keep {
+            if state.jobs.has_active_jobs_on_gpu(&target_key) {
+                return tool_err(format!(
+                    "Cannot disable keep_model on GPU PCI {} while jobs are running or queued. Cancel that GPU's queue first.",
+                    target_key
+                ));
+            }
+            match state.jobs.unload_worker(Some(&target_key)) {
+                Ok((_, gpus)) => unloaded_gpus.extend(gpus),
+                Err(e) => return tool_err(e),
+            }
+        }
+        state.mcp.update_session(sid, |s| {
+            s.keep_model_by_gpu.insert(target_key.clone(), keep);
+            s.default_keep_model = keep;
+        });
+    }
+
+    if unload_all {
+        match state.jobs.unload_worker(None) {
+            Ok((_, gpus)) => unloaded_gpus.extend(gpus),
+            Err(e) => return tool_err(e),
+        }
+    } else if unload_now {
+        match state.jobs.unload_worker(Some(&target_key)) {
+            Ok((_, gpus)) => unloaded_gpus.extend(gpus),
+            Err(e) => return tool_err(e),
+        }
+    }
+
+    let updated = state.mcp.get_session_clone(sid);
+    let mut m = JsonValue::obj();
+    m.insert("ok".into(), JsonValue::Bool(true));
+    m.insert(
+        "selected_gpu_pci_bus".into(),
+        if target_bus.is_empty() {
+            JsonValue::Null
+        } else {
+            JsonValue::Str(target_bus)
+        },
+    );
+    m.insert(
+        "keep_model".into(),
+        JsonValue::Bool(updated.keep_model_for(&target_key)),
+    );
+    m.insert(
+        "unloaded_gpus".into(),
+        JsonValue::Array(unloaded_gpus.into_iter().map(JsonValue::Str).collect()),
+    );
+    m.insert("worker".into(), state.jobs.worker_status_for_gpu_json(&target_key));
+    m.insert("workers".into(), state.jobs.workers_status_json());
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_get_enhancer_status(state: &AppState, args: &JsonValue) -> JsonValue {
+    let check_conn = args.get_bool("check_connection").unwrap_or(true);
+    let ecfg = EnhancerConfig::load(&state.cfg);
+    let mut m = JsonValue::obj();
+    m.insert("configured".into(), JsonValue::Bool(ecfg.configured));
+    m.insert("enabled_by_default".into(), JsonValue::Bool(ecfg.enabled_by_default));
+    m.insert("provider".into(), JsonValue::Str(ecfg.provider.clone()));
+    m.insert("api_url".into(), JsonValue::Str(ecfg.api_url.clone()));
+    m.insert("model".into(), JsonValue::Str(ecfg.model.clone()));
+    m.insert("default_style".into(), JsonValue::Str(ecfg.default_style.clone()));
+    m.insert("send_vision".into(), JsonValue::Bool(ecfg.send_vision));
+    m.insert("enable_thinking".into(), JsonValue::Bool(ecfg.enable_thinking));
+    m.insert("max_tokens".into(), JsonValue::Number(ecfg.max_tokens as f64));
+    m.insert("timeout_sec".into(), JsonValue::Number(ecfg.timeout_sec as f64));
+
+    if !check_conn {
+        m.insert("connected".into(), JsonValue::Null);
+        m.insert("available_models".into(), JsonValue::Array(Vec::new()));
+        m.insert("error".into(), JsonValue::Null);
+        return tool_result(JsonValue::from_obj(m), false);
+    }
+
+    if !ecfg.configured && ecfg.api_url.trim().is_empty() {
+        m.insert("connected".into(), JsonValue::Bool(false));
+        m.insert("available_models".into(), JsonValue::Array(Vec::new()));
+        m.insert("error".into(), JsonValue::Str("Enhancer is not configured".to_string()));
+        return tool_result(JsonValue::from_obj(m), false);
+    }
+
+    if (ecfg.provider == "gemini" || ecfg.provider == "anthropic") && ecfg.api_key.trim().is_empty() {
+        m.insert("connected".into(), JsonValue::Bool(false));
+        m.insert("available_models".into(), JsonValue::Array(Vec::new()));
+        m.insert("error".into(), JsonValue::Str("API key is not configured".to_string()));
+        return tool_result(JsonValue::from_obj(m), false);
+    }
+
+    match enhancer::probe_models(&ecfg) {
+        Ok(models) => {
+            m.insert("connected".into(), JsonValue::Bool(true));
+            m.insert(
+                "available_models".into(),
+                JsonValue::Array(models.into_iter().map(JsonValue::Str).collect()),
+            );
+            m.insert("error".into(), JsonValue::Null);
+        }
+        Err(e) => {
+            m.insert("connected".into(), JsonValue::Bool(false));
+            m.insert("available_models".into(), JsonValue::Array(Vec::new()));
+            m.insert("error".into(), JsonValue::Str(e));
+        }
+    }
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_enhance_prompt(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let ecfg = EnhancerConfig::load(&state.cfg);
+    let pid_opt = resolve_project_id(state, sid, args).ok();
+    let sess = state.mcp.get_session_clone(sid);
+
+    let (prompt, neg_prompt, sys_prompt, fps, aligned_frames, assets, audio_mode, style, cut_ref) = {
+        let mut p_txt = args.get_str("prompt").unwrap_or("").to_string();
+        let mut n_txt = args.get_str("negative_prompt").unwrap_or("").to_string();
+        let mut s_txt = args.get_str("system_prompt").unwrap_or("").to_string();
+        let mut fps_v: usize = 24;
+        let mut aligned_v: usize = 124;
+        let mut assets_v = TakeAssets::default();
+        let mut amode_v = "auto".to_string();
+        let mut style_v = args
+            .get_str("enhance_style")
+            .unwrap_or(&ecfg.default_style)
+            .to_string();
+        let mut cut_ref: Option<(String, String)> = None;
+
+        if let Some(ref pid) = pid_opt {
+            let st = state.store.lock().unwrap();
+            if let Ok(proj) = st.load_project(pid) {
+                if let Ok(cidx) = resolve_cut_index(&proj, &sess, args) {
+                    let cut = &proj.cuts[cidx];
+                    let sm = JsonValue::from_obj(cut_settings_map(&proj, cut));
+                    if p_txt.is_empty() {
+                        p_txt = sm.get_str("prompt").unwrap_or("").to_string();
+                    }
+                    if n_txt.is_empty() {
+                        n_txt = sm.get_str("negative_prompt").unwrap_or("").to_string();
+                    }
+                    if s_txt.is_empty() {
+                        s_txt = sm.get_str("system_prompt").unwrap_or("").to_string();
+                    }
+                    fps_v = (sm.get_u64("fps").unwrap_or(24) as usize).clamp(8, 60);
+                    let dmode = sm.get_str("duration_mode").unwrap_or("frames");
+                    let rf = if dmode == "seconds" {
+                        (sm.get_f64("duration_sec").unwrap_or(5.0) * fps_v as f64)
+                            .round()
+                            .max(5.0) as usize
+                    } else {
+                        sm.get_u64("frames").unwrap_or(124) as usize
+                    };
+                    aligned_v = align_h3_frames(rf).min(362);
+                    assets_v = sm.get("assets").map(TakeAssets::from_json).unwrap_or_default();
+                    amode_v = sm.get_str("audio_mode").unwrap_or("auto").to_string();
+                    if args.get_str("enhance_style").is_none() {
+                        if let Some(st_s) = sm.get_str("enhance_style") {
+                            style_v = st_s.to_string();
+                        }
+                    }
+                    cut_ref = Some((pid.clone(), cut.id.clone()));
+                }
+            }
+        }
+        (p_txt, n_txt, s_txt, fps_v, aligned_v, assets_v, amode_v, style_v, cut_ref)
+    };
+
+    if prompt.trim().is_empty() {
+        return tool_err("Prompt is empty.");
+    }
+
+    let vision_images = if ecfg.send_vision {
+        if let Some((ref pid, _)) = cut_ref {
+            let st = state.store.lock().unwrap();
+            st.load_project(pid)
+                .ok()
+                .map(|proj| load_vision_images_for_enhance(&st, &proj, &assets))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let ectx = EnhanceContext {
+        prompt,
+        system_prompt: sys_prompt,
+        negative_prompt: neg_prompt,
+        style,
+        duration_sec: aligned_frames as f64 / fps.max(1) as f64,
+        fps,
+        has_first_key: assets.first_key.is_some(),
+        has_last_key: assets.last_key.is_some(),
+        ref_image_count: assets.ref_images.len(),
+        ref_video_count: assets.ref_videos.len(),
+        has_audio: assets.audio.is_some(),
+        is_silence: audio_mode == "silence",
+        vision_images,
+    };
+
+    match enhancer::enhance_prompt(&ecfg, &ectx) {
+        Ok(res) => {
+            if args.get_bool("apply_to_cut").unwrap_or(false) {
+                if let Some((ref pid, ref cid)) = cut_ref {
+                    let st = state.store.lock().unwrap();
+                    if let Ok(mut proj) = st.load_project(pid) {
+                        if let Some(idx) = proj.cuts.iter().position(|c| &c.id == cid) {
+                            let mut sm = cut_settings_map(&proj, &proj.cuts[idx]);
+                            sm.insert(
+                                "enhanced_prompt".into(),
+                                JsonValue::Str(res.enhanced_prompt.clone()),
+                            );
+                            sm.insert(
+                                "enhanced_negative_prompt".into(),
+                                res.enhanced_negative
+                                    .clone()
+                                    .map(JsonValue::Str)
+                                    .unwrap_or(JsonValue::Null),
+                            );
+                            proj.cuts[idx].settings = Some(JsonValue::from_obj(sm));
+                            let _ = st.save_project(&proj);
+                        }
+                    }
+                }
+            }
+            let mut m = JsonValue::obj();
+            m.insert("enhanced_prompt".into(), JsonValue::Str(res.enhanced_prompt));
+            m.insert(
+                "enhanced_negative".into(),
+                res.enhanced_negative
+                    .map(JsonValue::Str)
+                    .unwrap_or(JsonValue::Null),
+            );
+            m.insert("model_used".into(), JsonValue::Str(res.model_used));
+            tool_result(JsonValue::from_obj(m), false)
+        }
+        Err(e) => tool_err(e),
+    }
+}
+
+fn tool_list_projects(state: &AppState, sid: Option<&str>) -> JsonValue {
+    let sess = state.mcp.get_session_clone(sid);
+    let st = state.store.lock().unwrap();
+    let list = match st.list_projects() {
+        Ok(l) => l,
+        Err(e) => return tool_err(e),
+    };
+    let mut arr = Vec::new();
+    for p in list {
+        let mut obj = match p.summary_json() {
+            JsonValue::Object(x) => x,
+            _ => JsonValue::obj(),
+        };
+        obj.insert(
+            "selected".into(),
+            JsonValue::Bool(sess.selected_project_id.as_deref() == Some(p.id.as_str())),
+        );
+        arr.push(JsonValue::from_obj(obj));
+    }
+    let mut m = JsonValue::obj();
+    m.insert("projects".into(), JsonValue::Array(arr));
+    m.insert(
+        "selected_project_id".into(),
+        sess.selected_project_id
+            .map(JsonValue::Str)
+            .unwrap_or(JsonValue::Null),
+    );
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_create_project(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let name = args.get_str("name").unwrap_or("New Project").trim().to_string();
+    let w = (args.get_u64("default_width").unwrap_or(1280) as usize).clamp(256, 1920);
+    let h = (args.get_u64("default_height").unwrap_or(704) as usize).clamp(256, 1920);
+    let fps = (args.get_u64("default_fps").unwrap_or(24) as usize).clamp(8, 60);
+    let select = args.get_bool("select").unwrap_or(true);
+
+    let proj = {
+        let st = state.store.lock().unwrap();
+        match st.create_project(&name, w, h, fps) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        }
+    };
+    if select {
+        let first_cut = proj.cuts.first().map(|c| c.id.clone());
+        state.mcp.update_session(sid, |s| {
+            s.selected_project_id = Some(proj.id.clone());
+            s.selected_cut_id = first_cut;
+        });
+    }
+    let mut m = JsonValue::obj();
+    m.insert("project".into(), proj.summary_json());
+    m.insert(
+        "cuts".into(),
+        JsonValue::Array(proj.cuts.iter().map(CutRecord::to_json).collect()),
+    );
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_select_project(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let Some(pid) = args.get_str("project_id").filter(|s| !s.trim().is_empty()) else {
+        return tool_err("project_id is required");
+    };
+    let proj = {
+        let st = state.store.lock().unwrap();
+        match st.load_project(pid) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        }
+    };
+    let active_cut_id = proj
+        .last_selected_cut_id
+        .clone()
+        .or_else(|| proj.cuts.first().map(|c| c.id.clone()));
+    state.mcp.update_session(sid, |s| {
+        s.selected_project_id = Some(proj.id.clone());
+        s.selected_cut_id = active_cut_id.clone();
+    });
+    let mut m = JsonValue::obj();
+    m.insert("project".into(), proj.summary_json());
+    m.insert(
+        "selected_cut_id".into(),
+        active_cut_id.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+    );
+    m.insert(
+        "cuts".into(),
+        JsonValue::Array(proj.cuts.iter().map(CutRecord::to_json).collect()),
+    );
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_delete_project(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let Some(pid) = args.get_str("project_id").filter(|s| !s.trim().is_empty()) else {
+        return tool_err("project_id is required");
+    };
+    let st = state.store.lock().unwrap();
+    if let Err(e) = st.delete_project(pid) {
+        return tool_err(e);
+    }
+    drop(st);
+    state.mcp.update_session(sid, |s| {
+        if s.selected_project_id.as_deref() == Some(pid) {
+            s.selected_project_id = None;
+            s.selected_cut_id = None;
+        }
+    });
+    let mut m = JsonValue::obj();
+    m.insert("ok".into(), JsonValue::Bool(true));
+    m.insert("deleted_project_id".into(), JsonValue::Str(pid.to_string()));
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_list_cuts(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let sess = state.mcp.get_session_clone(sid);
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    proj.cuts.sort_by_key(|c| c.number);
+    let mut arr = Vec::new();
+    for c in &proj.cuts {
+        let mut obj = match c.to_json() {
+            JsonValue::Object(x) => x,
+            _ => JsonValue::obj(),
+        };
+        let done_count = proj
+            .takes
+            .iter()
+            .filter(|t| t.cut_id == c.id && t.status == "done")
+            .count();
+        obj.insert("completed_take_count".into(), JsonValue::Number(done_count as f64));
+        obj.insert(
+            "selected".into(),
+            JsonValue::Bool(sess.selected_cut_id.as_deref() == Some(c.id.as_str())),
+        );
+        arr.push(JsonValue::from_obj(obj));
+    }
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(pid));
+    m.insert(
+        "selected_cut_id".into(),
+        sess.selected_cut_id
+            .map(JsonValue::Str)
+            .unwrap_or(JsonValue::Null),
+    );
+    m.insert("cuts".into(), JsonValue::Array(arr));
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_create_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let select = args.get_bool("select").unwrap_or(true);
+    let cut = {
+        let st = state.store.lock().unwrap();
+        let mut proj = match st.load_project(&pid) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        };
+        let next_num = proj.cuts.iter().map(|c| c.number).max().map(|m| m + 1).unwrap_or(0);
+        let number = args.get_i64("number").map(|n| n as i32).unwrap_or(next_num);
+        let name = args
+            .get_str("name")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| format!("Cut {}", number));
+        let cut = CutRecord {
+            id: make_unique_id("cut"),
+            number,
+            name,
+            active_take_id: None,
+            link_source: None,
+            settings: Some(JsonValue::from_obj(default_cut_settings_json(&proj))),
+            created_at: now_unix_secs(),
+        };
+        proj.cuts.push(cut.clone());
+        proj.cuts.sort_by_key(|c| c.number);
+        if select {
+            proj.last_selected_cut_id = Some(cut.id.clone());
+        }
+        if let Err(e) = st.save_project(&proj) {
+            return tool_err(e);
+        }
+        cut
+    };
+    if select {
+        state.mcp.update_session(sid, |s| {
+            s.selected_project_id = Some(pid.clone());
+            s.selected_cut_id = Some(cut.id.clone());
+        });
+    }
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(pid));
+    m.insert("cut".into(), cut.to_json());
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_select_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let sess = state.mcp.get_session_clone(sid);
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let idx = match resolve_cut_index(&proj, &sess, args) {
+        Ok(i) => i,
+        Err(e) => return tool_err(e),
+    };
+    let cut = proj.cuts[idx].clone();
+    proj.last_selected_cut_id = Some(cut.id.clone());
+    let _ = st.save_project(&proj);
+    let sm = JsonValue::from_obj(cut_settings_map(&proj, &cut));
+    let plan = preview_plan_for_settings(state, &st, &proj, &cut, &sm);
+    let base_url = base_http_url(state);
+    let active_take = cut
+        .active_take_id
+        .as_deref()
+        .and_then(|aid| proj.takes.iter().find(|t| t.id == aid))
+        .map(|t| enrich_take_json(&base_url, &proj, t));
+    drop(st);
+
+    state.mcp.update_session(sid, |s| {
+        s.selected_project_id = Some(pid.clone());
+        s.selected_cut_id = Some(cut.id.clone());
+    });
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(pid));
+    m.insert("cut".into(), cut.to_json());
+    m.insert("settings".into(), sm);
+    m.insert("resolved_plan".into(), plan.unwrap_or(JsonValue::Null));
+    m.insert("active_take".into(), active_take.unwrap_or(JsonValue::Null));
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_update_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let sess = state.mcp.get_session_clone(sid);
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let idx = match resolve_cut_index(&proj, &sess, args) {
+        Ok(i) => i,
+        Err(e) => return tool_err(e),
+    };
+    if let Some(n) = args.get_i64("number") {
+        proj.cuts[idx].number = n as i32;
+    }
+    if let Some(name) = args.get_str("name") {
+        proj.cuts[idx].name = if name.trim().is_empty() {
+            format!("Cut {}", proj.cuts[idx].number)
+        } else {
+            name.trim().to_string()
+        };
+    }
+    let updated = proj.cuts[idx].clone();
+    for t in &mut proj.takes {
+        if t.cut_id == updated.id {
+            t.cut_number = updated.number;
+            t.cut_name = updated.name.clone();
+        }
+    }
+    proj.cuts.sort_by_key(|c| c.number);
+    if let Err(e) = st.save_project(&proj) {
+        return tool_err(e);
+    }
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(pid));
+    m.insert("cut".into(), updated.to_json());
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_delete_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let sess = state.mcp.get_session_clone(sid);
+    let deleted_id = {
+        let st = state.store.lock().unwrap();
+        let mut proj = match st.load_project(&pid) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        };
+        let idx = match resolve_cut_index(&proj, &sess, args) {
+            Ok(i) => i,
+            Err(e) => return tool_err(e),
+        };
+        let cid = proj.cuts[idx].id.clone();
+        proj.cuts.remove(idx);
+        if proj.last_selected_cut_id.as_deref() == Some(cid.as_str()) {
+            proj.last_selected_cut_id = proj.cuts.first().map(|c| c.id.clone());
+        }
+        if let Err(e) = st.save_project(&proj) {
+            return tool_err(e);
+        }
+        cid
+    };
+    state.mcp.update_session(sid, |s| {
+        if s.selected_cut_id.as_deref() == Some(deleted_id.as_str()) {
+            s.selected_cut_id = None;
+        }
+    });
+    let mut m = JsonValue::obj();
+    m.insert("ok".into(), JsonValue::Bool(true));
+    m.insert("deleted_cut_id".into(), JsonValue::Str(deleted_id));
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_list_presets(state: &AppState) -> JsonValue {
+    let inv = ModelInventory::scan(&state.cfg);
+    let mut profiles = Vec::new();
+    for (id, desc) in [
+        ("fastest", "Express3 (3 steps) / sparse FP8 / INT8-VAE"),
+        ("speed", "Express3 (3 steps) / dense FP8 / INT8-VAE (default)"),
+        ("balanced", "Previz or FL2VA: Express3 (3 steps); ref-image-only: Turbo4 (4 steps) / FP8-HQ / INT8-VAE"),
+        ("quality", "Previz: Express3 scale 0.75; ref-image-only: Turbo4 (4 steps) / FP8-HQ / FP16-VAE; FL2VA: Turbo8/Turbo4 / FP16-VAE"),
+    ] {
+        let mut pm = JsonValue::obj();
+        pm.insert("id".into(), JsonValue::Str(id.into()));
+        pm.insert("description".into(), JsonValue::Str(desc.into()));
+        profiles.push(JsonValue::from_obj(pm));
+    }
+
+    let mut m = JsonValue::obj();
+    m.insert("system_prompts".into(), system_prompt_presets_json());
+    m.insert("auto_profiles".into(), JsonValue::Array(profiles));
+    m.insert("models".into(), inv.to_json());
+    m.insert(
+        "enhance_styles".into(),
+        JsonValue::Array(vec![
+            JsonValue::Str("h3_enhance".into()),
+            JsonValue::Str("h3_structured".into()),
+            JsonValue::Str("translate_faithful".into()),
+        ]),
+    );
+    m.insert(
+        "audio_modes".into(),
+        JsonValue::Array(vec![
+            JsonValue::Str("auto".into()),
+            JsonValue::Str("dialogue".into()),
+            JsonValue::Str("lock".into()),
+            JsonValue::Str("silence".into()),
+        ]),
+    );
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_configure_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let sess = state.mcp.get_session_clone(sid);
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let idx = match resolve_cut_index(&proj, &sess, args) {
+        Ok(i) => i,
+        Err(e) => return tool_err(e),
+    };
+    let mut sm = cut_settings_map(&proj, &proj.cuts[idx]);
+
+    if let Some(w) = args.get_u64("width") {
+        let w = ((w as usize) / 32 * 32).clamp(256, 1920);
+        sm.insert("width".into(), JsonValue::Number(w as f64));
+    }
+    if let Some(h) = args.get_u64("height") {
+        let h = ((h as usize) / 32 * 32).clamp(256, 1920);
+        sm.insert("height".into(), JsonValue::Number(h as f64));
+    }
+    if args.get("width").is_some() || args.get("height").is_some() {
+        let w = sm.get("width").and_then(JsonValue::as_u64).unwrap_or(1280);
+        let h = sm.get("height").and_then(JsonValue::as_u64).unwrap_or(704);
+        sm.insert("res_preset".into(), JsonValue::Str(format!("{}x{}", w, h)));
+    }
+    if let Some(dm) = args.get_str("duration_mode") {
+        sm.insert("duration_mode".into(), JsonValue::Str(dm.to_string()));
+    }
+    if let Some(f) = args.get_u64("frames") {
+        sm.insert("frames".into(), JsonValue::Number((f.clamp(5, 362)) as f64));
+        if args.get_str("duration_mode").is_none() {
+            sm.insert("duration_mode".into(), JsonValue::Str("frames".into()));
+        }
+    }
+    if let Some(sec) = args.get_f64("duration_sec") {
+        sm.insert("duration_sec".into(), JsonValue::Number(sec.clamp(0.2, 20.0)));
+        if args.get_str("duration_mode").is_none() {
+            sm.insert("duration_mode".into(), JsonValue::Str("seconds".into()));
+        }
+    }
+    if let Some(fps) = args.get_u64("fps") {
+        sm.insert("fps".into(), JsonValue::Number((fps.clamp(8, 60)) as f64));
+    }
+    if let Some(seed) = args.get_u64("seed") {
+        sm.insert("seed".into(), JsonValue::Number(seed as f64));
+    }
+    if let Some(cfg) = args.get_f64("cfg") {
+        sm.insert("cfg".into(), JsonValue::Number(cfg.clamp(1.0, 15.0)));
+    }
+    if let Some(sp_id) = args.get_str("system_prompt_id") {
+        sm.insert("system_prompt_id".into(), JsonValue::Str(sp_id.to_string()));
+        if args.get("system_prompt").is_none() {
+            if let Some(txt) = system_prompt_text_by_id(sp_id) {
+                sm.insert("system_prompt".into(), JsonValue::Str(txt));
+            }
+        }
+    }
+    if let Some(sp) = args.get_str("system_prompt") {
+        sm.insert("system_prompt".into(), JsonValue::Str(sp.to_string()));
+    }
+    let mut prompt_changed = false;
+    if let Some(p) = args.get_str("prompt") {
+        sm.insert("prompt".into(), JsonValue::Str(p.to_string()));
+        prompt_changed = true;
+    }
+    if let Some(np) = args.get_str("negative_prompt") {
+        sm.insert("negative_prompt".into(), JsonValue::Str(np.to_string()));
+        prompt_changed = true;
+    }
+    if prompt_changed && args.get("enhanced_prompt").is_none() {
+        sm.insert("enhanced_prompt".into(), JsonValue::Null);
+        sm.insert("enhanced_negative_prompt".into(), JsonValue::Null);
+    }
+    if let Some(ae) = args.get_bool("auto_enhance") {
+        sm.insert("auto_enhance".into(), JsonValue::Bool(ae));
+    }
+    if let Some(es) = args.get_str("enhance_style") {
+        sm.insert("enhance_style".into(), JsonValue::Str(es.to_string()));
+    }
+    if let Some(ep) = args.get("enhanced_prompt") {
+        sm.insert("enhanced_prompt".into(), ep.clone());
+    }
+    if let Some(enp) = args.get("enhanced_negative_prompt") {
+        sm.insert("enhanced_negative_prompt".into(), enp.clone());
+    }
+    if let Some(am) = args.get_str("audio_mode") {
+        sm.insert("audio_mode".into(), JsonValue::Str(am.to_string()));
+    }
+    if let Some(pr) = args.get_str("priority") {
+        sm.insert("priority".into(), JsonValue::Str(pr.to_string()));
+    }
+
+    // Optionally seed manual_params from auto resolution before applying manual overrides
+    let next_pmode = args.get_str("param_mode");
+    let seed_from_auto = args.get_bool("seed_manual_from_auto").unwrap_or(false)
+        || (next_pmode == Some("manual")
+            && sm.get("param_mode").and_then(JsonValue::as_str).unwrap_or("auto") == "auto");
+    if seed_from_auto {
+        let mut auto_probe = sm.clone();
+        auto_probe.insert("param_mode".into(), JsonValue::Str("auto".into()));
+        let auto_val = JsonValue::from_obj(auto_probe);
+        if let Some(plan_j) = preview_plan_for_settings(state, &st, &proj, &proj.cuts[idx], &auto_val) {
+            if let Some(auto_mp) = plan_j.get("manual_params") {
+                sm.insert("manual_params".into(), auto_mp.clone());
+            }
+        }
+    }
+    if let Some(pm) = next_pmode {
+        sm.insert("param_mode".into(), JsonValue::Str(pm.to_string()));
+    }
+    if let Some(JsonValue::Object(mp_patch)) = args.get("manual_params") {
+        let mut cur_mp = match sm.get("manual_params") {
+            Some(JsonValue::Object(o)) => o.clone(),
+            _ => JsonValue::obj(),
+        };
+        for (k, v) in mp_patch {
+            cur_mp.insert(k.clone(), v.clone());
+        }
+        sm.insert("manual_params".into(), JsonValue::from_obj(cur_mp));
+    }
+
+    let settings_val = JsonValue::from_obj(sm);
+    proj.cuts[idx].settings = Some(settings_val.clone());
+    let cut_clone = proj.cuts[idx].clone();
+    if let Err(e) = st.save_project(&proj) {
+        return tool_err(e);
+    }
+    let plan = preview_plan_for_settings(state, &st, &proj, &cut_clone, &settings_val);
+
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(pid));
+    m.insert("cut".into(), cut_clone.to_json());
+    m.insert("settings".into(), settings_val);
+    m.insert("resolved_plan".into(), plan.unwrap_or(JsonValue::Null));
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn ingest_material_items(
+    st: &ProjectStore,
+    proj: &mut ProjectData,
+    kind: &str,
+    args: &JsonValue,
+) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    if let Some(aid) = args.get_str("asset_id").filter(|s| !s.trim().is_empty()) {
+        if !proj.assets.contains_key(aid) {
+            return Err(format!("asset_id not found: {}", aid));
+        }
+        ids.push(aid.to_string());
+    }
+    if let Some(arr) = args.get("asset_ids").and_then(JsonValue::as_array) {
+        for v in arr {
+            if let Some(aid) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                if !proj.assets.contains_key(aid) {
+                    return Err(format!("asset_id not found: {}", aid));
+                }
+                ids.push(aid.to_string());
+            }
+        }
+    }
+    let mut paths: Vec<String> = Vec::new();
+    if let Some(fp) = args.get_str("file_path").filter(|s| !s.trim().is_empty()) {
+        paths.push(fp.to_string());
+    }
+    if let Some(arr) = args.get("file_paths").and_then(JsonValue::as_array) {
+        for v in arr {
+            if let Some(fp) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                paths.push(fp.to_string());
+            }
+        }
+    }
+    for fp in paths {
+        let p = Path::new(&fp);
+        let bytes = fs::read(p).map_err(|e| format!("Failed to read file {}: {}", fp, e))?;
+        let fname = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload.bin");
+        let (meta, _) = st.store_asset(proj, kind, fname, &bytes)?;
+        ids.push(meta.id);
+    }
+    if let Some(b64) = args.get_str("data_base64").filter(|s| !s.trim().is_empty()) {
+        let bytes = enhancer::base64_decode(b64)?;
+        let fname = args.get_str("filename").unwrap_or("upload.bin");
+        let (meta, _) = st.store_asset(proj, kind, fname, &bytes)?;
+        ids.push(meta.id);
+    }
+    Ok(ids)
+}
+
+fn find_latest_done_take_for_cut(proj: &ProjectData, cut: &CutRecord) -> Option<TakeRecord> {
+    if let Some(ref aid) = cut.active_take_id {
+        if let Some(t) = proj
+            .takes
+            .iter()
+            .find(|t| &t.id == aid && t.status == "done" && (t.video_preview.is_some() || t.video_master.is_some()))
+        {
+            return Some(t.clone());
+        }
+    }
+    proj.takes
+        .iter()
+        .rev()
+        .find(|t| {
+            (t.cut_id == cut.id || t.cut_number == cut.number)
+                && t.status == "done"
+                && (t.video_preview.is_some() || t.video_master.is_some())
+        })
+        .cloned()
+}
+
+fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let Some(slot) = args.get_str("slot") else {
+        return tool_err("slot is required (first_key | last_key | ref_images | ref_videos | audio)");
+    };
+    let action = args.get_str("action").unwrap_or("set");
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let sess = state.mcp.get_session_clone(sid);
+
+    // Handle frame extraction actions outside the store lock during ffmpeg execution
+    if matches!(
+        action,
+        "extract_prev_cut_last" | "extract_next_cut_first" | "extract_from_take"
+    ) {
+        if slot != "first_key" && slot != "last_key" {
+            return tool_err("Frame extraction actions are only supported for first_key or last_key");
+        }
+        let (src_video, source_cut_id, source_cut_number, source_take_id, extract_mode) = {
+            let st = state.store.lock().unwrap();
+            let proj = match st.load_project(&pid) {
+                Ok(p) => p,
+                Err(e) => return tool_err(e),
+            };
+            let cidx = match resolve_cut_index(&proj, &sess, args) {
+                Ok(i) => i,
+                Err(e) => return tool_err(e),
+            };
+            let cur_cut = &proj.cuts[cidx];
+            let target_take = match action {
+                "extract_prev_cut_last" => {
+                    let mut prev_cuts: Vec<&CutRecord> = proj
+                        .cuts
+                        .iter()
+                        .filter(|c| c.number < cur_cut.number)
+                        .collect();
+                    prev_cuts.sort_by_key(|c| std::cmp::Reverse(c.number));
+                    let found = prev_cuts
+                        .into_iter()
+                        .find_map(|c| find_latest_done_take_for_cut(&proj, c));
+                    match found {
+                        Some(t) => t,
+                        None => return tool_err("No completed take found in any previous cut"),
+                    }
+                }
+                "extract_next_cut_first" => {
+                    let mut next_cuts: Vec<&CutRecord> = proj
+                        .cuts
+                        .iter()
+                        .filter(|c| c.number > cur_cut.number)
+                        .collect();
+                    next_cuts.sort_by_key(|c| c.number);
+                    let found = next_cuts
+                        .into_iter()
+                        .find_map(|c| find_latest_done_take_for_cut(&proj, c));
+                    match found {
+                        Some(t) => t,
+                        None => return tool_err("No completed take found in any following cut"),
+                    }
+                }
+                _ => {
+                    let Some(tid) = args.get_str("source_take_id").filter(|s| !s.trim().is_empty()) else {
+                        return tool_err("source_take_id is required for action='extract_from_take'");
+                    };
+                    match proj.takes.iter().find(|t| t.id == tid) {
+                        Some(t) => t.clone(),
+                        None => return tool_err(format!("Take not found: {}", tid)),
+                    }
+                }
+            };
+            let odir = match st.outputs_dir(&proj.id) {
+                Ok(d) => d,
+                Err(e) => return tool_err(e),
+            };
+            let vp = target_take
+                .video_master
+                .as_ref()
+                .map(|n| odir.join(n))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    target_take
+                        .video_preview
+                        .as_ref()
+                        .map(|n| odir.join(n))
+                        .filter(|p| p.is_file())
+                });
+            let Some(vpath) = vp else {
+                return tool_err("Source take video file not found");
+            };
+            let emode = match action {
+                "extract_prev_cut_last" => "last".to_string(),
+                "extract_next_cut_first" => "first".to_string(),
+                _ => args.get_str("extract_mode").unwrap_or("last").to_string(),
+            };
+            (
+                vpath,
+                target_take.cut_id.clone(),
+                target_take.cut_number,
+                target_take.id.clone(),
+                emode,
+            )
+        };
+
+        let extracted = match media::extract_frame_png(
+            &state.cfg,
+            &src_video,
+            &extract_mode,
+            args.get_f64("time_sec"),
+            args.get_u64("frame_idx"),
+        ) {
+            Ok(x) => x,
+            Err(e) => return tool_err(e),
+        };
+        let orig_name = if extract_mode == "first" {
+            format!("cut{}_first.png", source_cut_number)
+        } else if extracted.is_last_frame {
+            format!("cut{}_last.png", source_cut_number)
+        } else {
+            format!("cut{}_{:.2}s.png", source_cut_number, extracted.point_sec)
+        };
+
+        let st = state.store.lock().unwrap();
+        let mut proj = match st.load_project(&pid) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        };
+        let cidx = match resolve_cut_index(&proj, &sess, args) {
+            Ok(i) => i,
+            Err(e) => return tool_err(e),
+        };
+        let (asset, _) = match st.store_asset(&mut proj, "extracted_frame", &orig_name, &extracted.png_bytes) {
+            Ok(a) => a,
+            Err(e) => return tool_err(e),
+        };
+        let link = CutLinkSource {
+            source_cut_id,
+            source_cut_number,
+            source_take_id,
+            point_sec: extracted.point_sec,
+            point_frame: extracted.point_frame,
+            is_last_frame: extracted.is_last_frame,
+        };
+        let mut sm = cut_settings_map(&proj, &proj.cuts[cidx]);
+        let mut assets = sm.get("assets").map(TakeAssets::from_json).unwrap_or_default();
+        if slot == "first_key" {
+            assets.first_key = Some(asset.id.clone());
+            sm.insert("link_source".into(), link.to_json());
+            proj.cuts[cidx].link_source = Some(link.clone());
+        } else {
+            assets.last_key = Some(asset.id.clone());
+            sm.insert("last_key_link_source".into(), link.to_json());
+        }
+        sm.insert("assets".into(), assets.to_json());
+        sm.insert("enhanced_prompt".into(), JsonValue::Null);
+        let settings_val = JsonValue::from_obj(sm);
+        proj.cuts[cidx].settings = Some(settings_val.clone());
+        let cut_clone = proj.cuts[cidx].clone();
+        if let Err(e) = st.save_project(&proj) {
+            return tool_err(e);
+        }
+        let plan = preview_plan_for_settings(state, &st, &proj, &cut_clone, &settings_val);
+        let mut m = JsonValue::obj();
+        m.insert("asset".into(), asset.to_json());
+        m.insert("link_source".into(), link.to_json());
+        m.insert("assets".into(), assets.to_json());
+        m.insert("resolved_plan".into(), plan.unwrap_or(JsonValue::Null));
+        return tool_result(JsonValue::from_obj(m), false);
+    }
+
+    let kind = match slot {
+        "first_key" | "last_key" => "keyframe",
+        "ref_images" => "ref_image",
+        "ref_videos" => "ref_video",
+        "audio" => "audio",
+        _ => return tool_err(format!("Unsupported slot: {}", slot)),
+    };
+
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let cidx = match resolve_cut_index(&proj, &sess, args) {
+        Ok(i) => i,
+        Err(e) => return tool_err(e),
+    };
+    let mut sm = cut_settings_map(&proj, &proj.cuts[cidx]);
+    let mut assets = sm.get("assets").map(TakeAssets::from_json).unwrap_or_default();
+
+    if action == "clear" {
+        match slot {
+            "first_key" => {
+                assets.first_key = None;
+                sm.insert("link_source".into(), JsonValue::Null);
+                proj.cuts[cidx].link_source = None;
+            }
+            "last_key" => {
+                assets.last_key = None;
+                sm.insert("last_key_link_source".into(), JsonValue::Null);
+            }
+            "ref_images" => assets.ref_images.clear(),
+            "ref_videos" => assets.ref_videos.clear(),
+            "audio" => assets.audio = None,
+            _ => {}
+        }
+    } else {
+        let new_ids = match ingest_material_items(&st, &mut proj, kind, args) {
+            Ok(v) => v,
+            Err(e) => return tool_err(e),
+        };
+        if new_ids.is_empty() && !(slot == "audio" && args.get_str("audio_mode").is_some()) {
+            return tool_err("Provide file_path, file_paths, asset_id, asset_ids, or data_base64");
+        }
+        match slot {
+            "first_key" => {
+                if let Some(id) = new_ids.into_iter().next() {
+                    assets.first_key = Some(id);
+                    sm.insert("link_source".into(), JsonValue::Null);
+                    proj.cuts[cidx].link_source = None;
+                }
+            }
+            "last_key" => {
+                if let Some(id) = new_ids.into_iter().next() {
+                    assets.last_key = Some(id);
+                    sm.insert("last_key_link_source".into(), JsonValue::Null);
+                }
+            }
+            "ref_images" => {
+                if action != "add" {
+                    assets.ref_images.clear();
+                }
+                for id in new_ids {
+                    if assets.ref_images.len() < 9 {
+                        assets.ref_images.push(id);
+                    }
+                }
+            }
+            "ref_videos" => {
+                if action != "add" {
+                    assets.ref_videos.clear();
+                }
+                for id in new_ids {
+                    if assets.ref_videos.len() < 3 {
+                        assets.ref_videos.push(id);
+                    }
+                }
+            }
+            "audio" => {
+                if let Some(id) = new_ids.into_iter().next() {
+                    assets.audio = Some(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if slot == "audio" {
+        if let Some(am) = args.get_str("audio_mode") {
+            sm.insert("audio_mode".into(), JsonValue::Str(am.to_string()));
+        }
+    }
+    sm.insert("assets".into(), assets.to_json());
+    sm.insert("enhanced_prompt".into(), JsonValue::Null);
+    let settings_val = JsonValue::from_obj(sm);
+    proj.cuts[cidx].settings = Some(settings_val.clone());
+    let cut_clone = proj.cuts[cidx].clone();
+    if let Err(e) = st.save_project(&proj) {
+        return tool_err(e);
+    }
+    let plan = preview_plan_for_settings(state, &st, &proj, &cut_clone, &settings_val);
+
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(pid));
+    m.insert("cut_id".into(), JsonValue::Str(cut_clone.id));
+    m.insert("assets".into(), assets.to_json());
+    m.insert("resolved_plan".into(), plan.unwrap_or(JsonValue::Null));
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_generate_video_inner(
+    state: &AppState,
+    sid: Option<&str>,
+    args: &JsonValue,
+    mut sse_ctx: Option<(&mut SseStream<'_>, Option<&JsonValue>)>,
+) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let sess = state.mcp.get_session_clone(sid);
+    let (gpu_bus, gpu_name) = resolve_active_gpu(state, &sess, args.get_str("gpu_pci_bus"));
+    let gpu_key = normalize_gpu_key(&gpu_bus);
+    let keep_model = args
+        .get_bool("keep_model")
+        .unwrap_or_else(|| sess.keep_model_for(&gpu_key));
+    let mode = args.get_str("mode").unwrap_or("queue");
+
+    // Build generation request payload from the cut's persisted settings + inline overrides
+    let payload = {
+        let st = state.store.lock().unwrap();
+        let proj = match st.load_project(&pid) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        };
+        let cidx = match resolve_cut_index(&proj, &sess, args) {
+            Ok(i) => i,
+            Err(e) => return tool_err(e),
+        };
+        let cut = &proj.cuts[cidx];
+        let mut sm = cut_settings_map(&proj, cut);
+        sm.insert("cut_id".into(), JsonValue::Str(cut.id.clone()));
+        sm.insert("cut_number".into(), JsonValue::Number(cut.number as f64));
+        sm.insert("cut_name".into(), JsonValue::Str(cut.name.clone()));
+        sm.insert("gpu_pci_bus".into(), JsonValue::Str(gpu_bus.clone()));
+        sm.insert("gpu_name".into(), JsonValue::Str(gpu_name));
+        sm.insert("keep_model".into(), JsonValue::Bool(keep_model));
+
+        // Inline overrides if provided
+        if let Some(p) = args.get_str("prompt") {
+            sm.insert("prompt".into(), JsonValue::Str(p.to_string()));
+            sm.insert("enhanced_prompt".into(), JsonValue::Null);
+        }
+        if let Some(np) = args.get_str("negative_prompt") {
+            sm.insert("negative_prompt".into(), JsonValue::Str(np.to_string()));
+            sm.insert("enhanced_negative_prompt".into(), JsonValue::Null);
+        }
+        if let Some(seed) = args.get_u64("seed") {
+            sm.insert("seed".into(), JsonValue::Number(seed as f64));
+        }
+        if let Some(cfg) = args.get_f64("cfg") {
+            sm.insert("cfg".into(), JsonValue::Number(cfg.clamp(1.0, 15.0)));
+        }
+        if let Some(pr) = args.get_str("priority") {
+            sm.insert("priority".into(), JsonValue::Str(pr.to_string()));
+        }
+        if let Some(ae) = args.get_bool("auto_enhance") {
+            sm.insert("auto_enhance".into(), JsonValue::Bool(ae));
+        }
+        if let Some(es) = args.get_str("enhance_style") {
+            sm.insert("enhance_style".into(), JsonValue::Str(es.to_string()));
+        }
+        JsonValue::from_obj(sm)
+    };
+
+    let (job_id, take_id, cut_id, queued, queue_position, plan_summary, plan_warning) =
+        match submit_generation_job(state, &pid, &payload) {
+            Ok(x) => x,
+            Err((_, e)) => return tool_err(e),
+        };
+
+    if mode != "sync" {
+        let mut m = JsonValue::obj();
+        m.insert("mode".into(), JsonValue::Str("queue".into()));
+        m.insert("project_id".into(), JsonValue::Str(pid));
+        m.insert("cut_id".into(), JsonValue::Str(cut_id));
+        m.insert("job_id".into(), JsonValue::Str(job_id));
+        m.insert("take_id".into(), JsonValue::Str(take_id));
+        m.insert("gpu_pci_bus".into(), JsonValue::Str(gpu_key));
+        m.insert("keep_model".into(), JsonValue::Bool(keep_model));
+        m.insert("queued".into(), JsonValue::Bool(queued));
+        m.insert("queue_position".into(), JsonValue::Number(queue_position as f64));
+        m.insert("summary".into(), JsonValue::Str(plan_summary));
+        m.insert(
+            "warning".into(),
+            plan_warning.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        return tool_result(JsonValue::from_obj(m), false);
+    }
+
+    // Synchronous wait mode with live SSE progress notifications
+    let timeout = Duration::from_secs(args.get_u64("timeout_sec").unwrap_or(1800).clamp(10, 7200));
+    let t_start = Instant::now();
+    let mut last_pct: u32 = 999;
+    let mut last_phase = String::new();
+    let mut last_ping = Instant::now();
+
+    loop {
+        if let Some((status, phase, pct, elapsed, err)) = state.jobs.get_job_progress(&job_id) {
+            if let Some((ref mut sse, token_opt)) = sse_ctx {
+                if pct != last_pct || phase != last_phase {
+                    last_pct = pct;
+                    last_phase = phase.clone();
+                    let notif = if let Some(tok) = token_opt {
+                        let mut pm = JsonValue::obj();
+                        pm.insert("progressToken".into(), tok.clone());
+                        pm.insert("progress".into(), JsonValue::Number(pct as f64));
+                        pm.insert("total".into(), JsonValue::Number(100.0));
+                        pm.insert(
+                            "message".into(),
+                            JsonValue::Str(format!("[PCI {}] {} ({:.1}s)", gpu_key, phase, elapsed)),
+                        );
+                        let mut n = JsonValue::obj();
+                        n.insert("jsonrpc".into(), JsonValue::Str("2.0".into()));
+                        n.insert("method".into(), JsonValue::Str("notifications/progress".into()));
+                        n.insert("params".into(), JsonValue::from_obj(pm));
+                        JsonValue::from_obj(n)
+                    } else {
+                        let mut pm = JsonValue::obj();
+                        pm.insert("level".into(), JsonValue::Str("info".into()));
+                        pm.insert(
+                            "data".into(),
+                            JsonValue::Str(format!("[PCI {}] {}% {} ({:.1}s)", gpu_key, pct, phase, elapsed)),
+                        );
+                        let mut n = JsonValue::obj();
+                        n.insert("jsonrpc".into(), JsonValue::Str("2.0".into()));
+                        n.insert("method".into(), JsonValue::Str("notifications/message".into()));
+                        n.insert("params".into(), JsonValue::from_obj(pm));
+                        JsonValue::from_obj(n)
+                    };
+                    let _ = sse.send_event(Some("message"), &notif.to_json_string());
+                    last_ping = Instant::now();
+                } else if last_ping.elapsed() >= Duration::from_secs(15) {
+                    let _ = sse.send_comment("keepalive");
+                    last_ping = Instant::now();
+                }
+            }
+
+            if status != "running" && status != "queued" {
+                let st = state.store.lock().unwrap();
+                let take_json = st.load_project(&pid).ok().and_then(|proj| {
+                    let base = base_http_url(state);
+                    proj.takes
+                        .iter()
+                        .find(|t| t.id == take_id)
+                        .map(|t| enrich_take_json(&base, &proj, t))
+                });
+                let mut m = JsonValue::obj();
+                m.insert("mode".into(), JsonValue::Str("sync".into()));
+                m.insert("project_id".into(), JsonValue::Str(pid));
+                m.insert("cut_id".into(), JsonValue::Str(cut_id));
+                m.insert("job_id".into(), JsonValue::Str(job_id));
+                m.insert("take_id".into(), JsonValue::Str(take_id));
+                m.insert("gpu_pci_bus".into(), JsonValue::Str(gpu_key));
+                m.insert("status".into(), JsonValue::Str(status.clone()));
+                m.insert("elapsed_sec".into(), JsonValue::Number((elapsed * 10.0).round() / 10.0));
+                m.insert("error".into(), err.map(JsonValue::Str).unwrap_or(JsonValue::Null));
+                m.insert("take".into(), take_json.unwrap_or(JsonValue::Null));
+                return tool_result(JsonValue::from_obj(m), status != "done");
+            }
+        } else {
+            return tool_err(format!("Job disappeared: {}", job_id));
+        }
+
+        if t_start.elapsed() >= timeout {
+            return tool_err(format!(
+                "Timed out waiting for job {} after {}s (job continues in background; check with get_queue)",
+                job_id,
+                timeout.as_secs()
+            ));
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
+}
+
+fn tool_get_queue(state: &AppState, args: &JsonValue) -> JsonValue {
+    if let Some(jid) = args.get_str("job_id").filter(|s| !s.trim().is_empty()) {
+        if let Some(job) = state.jobs.get_job_json(jid) {
+            let mut m = JsonValue::obj();
+            m.insert("job".into(), job);
+            m.insert("queue".into(), state.jobs.queue_snapshot_json());
+            return tool_result(JsonValue::from_obj(m), false);
+        } else {
+            return tool_err(format!("Job not found: {}", jid));
+        }
+    }
+    let snap = state.jobs.queue_snapshot_json();
+    if let Some(bus) = args.get_str("gpu_pci_bus").filter(|s| !s.trim().is_empty()) {
+        let key = normalize_gpu_key(bus);
+        let lane = snap
+            .get("lanes")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|l| l.get_str("gpu_pci_bus").map(normalize_gpu_key).as_deref() == Some(key.as_str()))
+                    .cloned()
+            });
+        let recent_filtered: Vec<JsonValue> = snap
+            .get("recent")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|r| r.get_str("gpu_pci_bus").map(normalize_gpu_key).as_deref() == Some(key.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut m = JsonValue::obj();
+        m.insert("gpu_pci_bus".into(), JsonValue::Str(key.clone()));
+        m.insert("lane".into(), lane.unwrap_or(JsonValue::Null));
+        m.insert("recent".into(), JsonValue::Array(recent_filtered));
+        m.insert("worker".into(), state.jobs.worker_status_for_gpu_json(&key));
+        return tool_result(JsonValue::from_obj(m), false);
+    }
+    tool_result(snap, false)
+}
+
+fn tool_cancel_generation(state: &AppState, args: &JsonValue) -> JsonValue {
+    if args.get_bool("clear_waiting").unwrap_or(false) {
+        let gpu_bus = args.get_str("gpu_pci_bus").filter(|s| !s.trim().is_empty());
+        let cleared = state.jobs.cancel_all_queued(&state.store, gpu_bus);
+        let mut m = JsonValue::obj();
+        m.insert("ok".into(), JsonValue::Bool(true));
+        m.insert("cleared".into(), JsonValue::Number(cleared as f64));
+        m.insert("queue".into(), state.jobs.queue_snapshot_json());
+        return tool_result(JsonValue::from_obj(m), false);
+    }
+    let Some(jid) = args.get_str("job_id").filter(|s| !s.trim().is_empty()) else {
+        return tool_err("Specify job_id or set clear_waiting=true");
+    };
+    match state.jobs.cancel_job(jid, &state.store) {
+        Ok(immediate) => {
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("job_id".into(), JsonValue::Str(jid.to_string()));
+            m.insert("immediate".into(), JsonValue::Bool(immediate));
+            m.insert("queue".into(), state.jobs.queue_snapshot_json());
+            tool_result(JsonValue::from_obj(m), false)
+        }
+        Err(e) => tool_err(e),
+    }
+}
+
+fn tool_list_takes(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let st = state.store.lock().unwrap();
+    let proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let filter_cut_id = args.get_str("cut_id").filter(|s| !s.trim().is_empty());
+    let filter_cut_num = args.get_i64("cut_number").map(|n| n as i32);
+    let filter_status = args.get_str("status").filter(|s| !s.trim().is_empty());
+    let limit = (args.get_u64("limit").unwrap_or(50) as usize).clamp(1, 200);
+    let base_url = base_http_url(state);
+
+    let mut arr = Vec::new();
+    for t in proj.takes.iter().rev() {
+        if let Some(cid) = filter_cut_id {
+            if t.cut_id != cid {
+                continue;
+            }
+        }
+        if let Some(cnum) = filter_cut_num {
+            if t.cut_number != cnum {
+                continue;
+            }
+        }
+        if let Some(st_f) = filter_status {
+            if t.status != st_f {
+                continue;
+            }
+        }
+        arr.push(enrich_take_json(&base_url, &proj, t));
+        if arr.len() >= limit {
+            break;
+        }
+    }
+
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(pid));
+    m.insert("count".into(), JsonValue::Number(arr.len() as f64));
+    m.insert("takes".into(), JsonValue::Array(arr));
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_select_take(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let Some(tid) = args.get_str("take_id").filter(|s| !s.trim().is_empty()) else {
+        return tool_err("take_id is required");
+    };
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let adopt = args.get_bool("adopt").unwrap_or(true);
+    let base_url = base_http_url(state);
+
+    let (cut_clone, take_json, settings_val) = {
+        let st = state.store.lock().unwrap();
+        let mut proj = match st.load_project(&pid) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        };
+        let Some(take) = proj.takes.iter().find(|t| t.id == tid).cloned() else {
+            return tool_err(format!("Take not found: {}", tid));
+        };
+        let settings_val = settings_from_take_json(&take);
+        let cidx = if let Some(i) = proj.cuts.iter().position(|c| c.id == take.cut_id) {
+            i
+        } else if let Some(i) = proj.cuts.iter().position(|c| c.number == take.cut_number) {
+            i
+        } else {
+            return tool_err("Cut for this take no longer exists");
+        };
+        proj.cuts[cidx].settings = Some(settings_val.clone());
+        proj.cuts[cidx].link_source = take.link_source.clone();
+        if adopt && take.status == "done" {
+            proj.cuts[cidx].active_take_id = Some(take.id.clone());
+        }
+        proj.last_selected_cut_id = Some(proj.cuts[cidx].id.clone());
+        let cut_clone = proj.cuts[cidx].clone();
+        if let Err(e) = st.save_project(&proj) {
+            return tool_err(e);
+        }
+        let tj = enrich_take_json(&base_url, &proj, &take);
+        (cut_clone, tj, settings_val)
+    };
+
+    // Note: intentionally preserves selected GPU in session
+    state.mcp.update_session(sid, |s| {
+        s.selected_project_id = Some(pid.clone());
+        s.selected_cut_id = Some(cut_clone.id.clone());
+    });
+
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(pid));
+    m.insert("cut".into(), cut_clone.to_json());
+    m.insert("take".into(), take_json);
+    m.insert("restored_settings".into(), settings_val);
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_delete_takes(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let ids: Vec<String> = args
+        .get("take_ids")
+        .and_then(JsonValue::as_array)
+        .map(|a| a.iter().filter_map(JsonValue::as_str).map(String::from).collect())
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return tool_err("take_ids array is required");
+    }
+    let live_active = state.jobs.active_take_ids();
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    match st.delete_takes(&mut proj, &ids, &live_active) {
+        Ok((deleted, skipped_protected)) => {
+            let mut m = JsonValue::obj();
+            m.insert("deleted".into(), JsonValue::Number(deleted as f64));
+            m.insert(
+                "skipped_protected".into(),
+                JsonValue::Number(skipped_protected as f64),
+            );
+            tool_result(JsonValue::from_obj(m), false)
+        }
+        Err(e) => tool_err(e),
+    }
+}
+
+fn copy_to_destination(src: &Path, default_filename: &str, save_to: &str) -> Result<PathBuf, String> {
+    let dest_in = PathBuf::from(save_to);
+    let dest = if dest_in.is_dir() || save_to.ends_with('\\') || save_to.ends_with('/') {
+        fs::create_dir_all(&dest_in).map_err(|e| format!("create_dir_all: {}", e))?;
+        dest_in.join(default_filename)
+    } else {
+        if let Some(parent) = dest_in.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {}", e))?;
+            }
+        }
+        dest_in
+    };
+    fs::copy(src, &dest).map_err(|e| format!("copy to {}: {}", dest.display(), e))?;
+    Ok(dest)
+}
+
+fn tool_download_media(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let Some(target) = args.get_str("target") else {
+        return tool_err("target is required (take_video_preview | take_video_master | take_audio | take_thumb | asset | render)");
+    };
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let base_url = base_http_url(state);
+
+    let (src_path, filename, download_url) = {
+        let st = state.store.lock().unwrap();
+        let proj = match st.load_project(&pid) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        };
+        match target {
+            "take_video_preview" | "take_video_master" | "take_audio" | "take_thumb" => {
+                let Some(tid) = args.get_str("take_id").filter(|s| !s.trim().is_empty()) else {
+                    return tool_err("take_id is required");
+                };
+                let Some(take) = proj.takes.iter().find(|t| t.id == tid) else {
+                    return tool_err(format!("Take not found: {}", tid));
+                };
+                let fname_opt = match target {
+                    "take_video_preview" => take.video_preview.as_deref(),
+                    "take_video_master" => take.video_master.as_deref(),
+                    "take_audio" => take.audio_wav.as_deref(),
+                    _ => take.thumb.as_deref(),
+                };
+                let Some(fname) = fname_opt else {
+                    return tool_err(format!("{} is not available on take {}", target, tid));
+                };
+                let odir = match st.outputs_dir(&proj.id) {
+                    Ok(d) => d,
+                    Err(e) => return tool_err(e),
+                };
+                let p = odir.join(fname);
+                let url = format!("{}/api/projects/{}/outputs/{}?download=1", base_url, proj.id, fname);
+                (p, fname.to_string(), url)
+            }
+            "asset" => {
+                let Some(aid) = args.get_str("asset_id").filter(|s| !s.trim().is_empty()) else {
+                    return tool_err("asset_id is required");
+                };
+                let (p, meta) = match st.asset_file_path(&proj, aid) {
+                    Ok(x) => x,
+                    Err(e) => return tool_err(e),
+                };
+                let url = format!("{}/api/projects/{}/assets/{}?download=1", base_url, proj.id, aid);
+                (p, meta.orig_name, url)
+            }
+            "render" => {
+                let Some(rid) = args.get_str("render_id").filter(|s| !s.trim().is_empty()) else {
+                    return tool_err("render_id is required");
+                };
+                let Some(rec) = proj.renders.iter().find(|r| r.id == rid) else {
+                    return tool_err(format!("Render not found: {}", rid));
+                };
+                let rdir = match st.renders_dir(&proj.id) {
+                    Ok(d) => d,
+                    Err(e) => return tool_err(e),
+                };
+                let p = rdir.join(&rec.file_name);
+                let url = format!(
+                    "{}/api/projects/{}/renders/{}?download=1",
+                    base_url, proj.id, rec.file_name
+                );
+                (p, rec.file_name.clone(), url)
+            }
+            _ => return tool_err(format!("Unknown target: {}", target)),
+        }
+    };
+
+    if !src_path.is_file() {
+        return tool_err(format!("File not found on disk: {}", src_path.display()));
+    }
+    let size_bytes = fs::metadata(&src_path).map(|m| m.len()).unwrap_or(0);
+    let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+    let mime = mime_from_ext(ext);
+
+    let saved_to = if let Some(dest) = args.get_str("save_to").filter(|s| !s.trim().is_empty()) {
+        match copy_to_destination(&src_path, &filename, dest) {
+            Ok(p) => Some(p.to_string_lossy().to_string()),
+            Err(e) => return tool_err(e),
+        }
+    } else {
+        None
+    };
+
+    let mut m = JsonValue::obj();
+    m.insert("filename".into(), JsonValue::Str(filename));
+    m.insert("mime_type".into(), JsonValue::Str(mime.to_string()));
+    m.insert("size_bytes".into(), JsonValue::Number(size_bytes as f64));
+    m.insert(
+        "file_path".into(),
+        JsonValue::Str(src_path.to_string_lossy().to_string()),
+    );
+    m.insert(
+        "saved_to".into(),
+        saved_to.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+    );
+    m.insert("download_url".into(), JsonValue::Str(download_url));
+
+    if args.get_bool("include_base64").unwrap_or(false) {
+        if size_bytes > MAX_INLINE_BASE64_BYTES {
+            return tool_err(format!(
+                "File size ({} bytes) exceeds inline base64 limit ({} bytes). Use save_to or download_url instead.",
+                size_bytes, MAX_INLINE_BASE64_BYTES
+            ));
+        }
+        match fs::read(&src_path) {
+            Ok(bytes) => {
+                m.insert("data_base64".into(), JsonValue::Str(enhancer::base64_encode(&bytes)));
+            }
+            Err(e) => return tool_err(format!("Failed to read file: {}", e)),
+        }
+    }
+
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_render_sequence(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let start_cut = args.get_i64("start_cut").unwrap_or(0) as i32;
+    let end_cut = args.get_i64("end_cut").unwrap_or(9999) as i32;
+    let name = args.get_str("name").unwrap_or("");
+    let mut out_overrides: HashMap<String, f64> = HashMap::new();
+    if let Some(obj) = args.get("out_overrides").and_then(JsonValue::as_object) {
+        for (k, v) in obj {
+            if let Some(sec) = v.as_f64() {
+                if sec > 0.05 {
+                    out_overrides.insert(k.clone(), sec);
+                }
+            }
+        }
+    }
+
+    let (rec, file_path) = {
+        let st = state.store.lock().unwrap();
+        let mut proj = match st.load_project(&pid) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        };
+        let rec = match media::render_cut_sequence(
+            &state.cfg,
+            &st,
+            &mut proj,
+            start_cut,
+            end_cut,
+            name,
+            &out_overrides,
+        ) {
+            Ok(r) => r,
+            Err(e) => return tool_err(e),
+        };
+        let rdir = match st.renders_dir(&proj.id) {
+            Ok(d) => d,
+            Err(e) => return tool_err(e),
+        };
+        let fp = rdir.join(&rec.file_name);
+        (rec, fp)
+    };
+
+    let saved_to = if let Some(dest) = args.get_str("save_to").filter(|s| !s.trim().is_empty()) {
+        match copy_to_destination(&file_path, &rec.file_name, dest) {
+            Ok(p) => Some(p.to_string_lossy().to_string()),
+            Err(e) => return tool_err(e),
+        }
+    } else {
+        None
+    };
+
+    let base_url = base_http_url(state);
+    let url = format!(
+        "{}/api/projects/{}/renders/{}?download=1",
+        base_url, pid, rec.file_name
+    );
+    let mut m = JsonValue::obj();
+    m.insert("render".into(), rec.to_json());
+    m.insert(
+        "file_path".into(),
+        JsonValue::Str(file_path.to_string_lossy().to_string()),
+    );
+    m.insert(
+        "saved_to".into(),
+        saved_to.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+    );
+    m.insert("download_url".into(), JsonValue::Str(url));
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_list_renders(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let st = state.store.lock().unwrap();
+    let proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let rdir = match st.renders_dir(&proj.id) {
+        Ok(d) => d,
+        Err(e) => return tool_err(e),
+    };
+    let base_url = base_http_url(state);
+    let mut arr = Vec::new();
+    for r in proj.renders.iter().rev() {
+        let mut obj = match r.to_json() {
+            JsonValue::Object(x) => x,
+            _ => JsonValue::obj(),
+        };
+        obj.insert(
+            "file_path".into(),
+            JsonValue::Str(rdir.join(&r.file_name).to_string_lossy().to_string()),
+        );
+        obj.insert(
+            "download_url".into(),
+            JsonValue::Str(format!(
+                "{}/api/projects/{}/renders/{}?download=1",
+                base_url, proj.id, r.file_name
+            )),
+        );
+        arr.push(JsonValue::from_obj(obj));
+    }
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(pid));
+    m.insert("renders".into(), JsonValue::Array(arr));
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_delete_render(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let Some(rid) = args.get_str("render_id").filter(|s| !s.trim().is_empty()) else {
+        return tool_err("render_id is required");
+    };
+    if sanitize_id(rid).is_err() {
+        return tool_err("Invalid render_id");
+    }
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let rdir = match st.renders_dir(&proj.id) {
+        Ok(d) => d,
+        Err(e) => return tool_err(e),
+    };
+    let before = proj.renders.len();
+    proj.renders.retain(|r| {
+        if r.id == rid {
+            let _ = fs::remove_file(rdir.join(&r.file_name));
+            false
+        } else {
+            true
+        }
+    });
+    if proj.renders.len() == before {
+        return tool_err(format!("Render not found: {}", rid));
+    }
+    if let Err(e) = st.save_project(&proj) {
+        return tool_err(e);
+    }
+    let mut m = JsonValue::obj();
+    m.insert("ok".into(), JsonValue::Bool(true));
+    m.insert("deleted_render_id".into(), JsonValue::Str(rid.to_string()));
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+// ---------------------------------------------------------------------------
+// Clean, concise, usage-only MCP tool manifest (zero internal architecture info)
+// ---------------------------------------------------------------------------
+
+fn prop(ty: &str, desc: &str) -> JsonValue {
+    let mut m = JsonValue::obj();
+    m.insert("type".into(), JsonValue::Str(ty.into()));
+    m.insert("description".into(), JsonValue::Str(desc.into()));
+    JsonValue::from_obj(m)
+}
+
+fn prop_enum(vals: &[&str], desc: &str) -> JsonValue {
+    let mut m = JsonValue::obj();
+    m.insert("type".into(), JsonValue::Str("string".into()));
+    m.insert(
+        "enum".into(),
+        JsonValue::Array(vals.iter().map(|s| JsonValue::Str((*s).into())).collect()),
+    );
+    m.insert("description".into(), JsonValue::Str(desc.into()));
+    JsonValue::from_obj(m)
+}
+
+fn prop_str_array(desc: &str) -> JsonValue {
+    let mut items = JsonValue::obj();
+    items.insert("type".into(), JsonValue::Str("string".into()));
+    let mut m = JsonValue::obj();
+    m.insert("type".into(), JsonValue::Str("array".into()));
+    m.insert("items".into(), JsonValue::from_obj(items));
+    m.insert("description".into(), JsonValue::Str(desc.into()));
+    JsonValue::from_obj(m)
+}
+
+fn tool_def(
+    name: &str,
+    description: &str,
+    properties: Vec<(&str, JsonValue)>,
+    required: &[&str],
+) -> JsonValue {
+    let mut props = JsonValue::obj();
+    for (k, v) in properties {
+        props.insert(k.into(), v);
+    }
+    let mut schema = JsonValue::obj();
+    schema.insert("type".into(), JsonValue::Str("object".into()));
+    schema.insert("properties".into(), JsonValue::from_obj(props));
+    if !required.is_empty() {
+        schema.insert(
+            "required".into(),
+            JsonValue::Array(required.iter().map(|s| JsonValue::Str((*s).into())).collect()),
+        );
+    }
+    let mut t = JsonValue::obj();
+    t.insert("name".into(), JsonValue::Str(name.into()));
+    t.insert("description".into(), JsonValue::Str(description.into()));
+    t.insert("inputSchema".into(), JsonValue::from_obj(schema));
+    JsonValue::from_obj(t)
+}
+
+pub fn tools_manifest() -> JsonValue {
+    let manual_params_schema = {
+        let mut mp = JsonValue::obj();
+        mp.insert("model".into(), prop("string", "Model name ('auto', 'ref2va', 'ref2va-w6a8', 'fl2va', 'fl2va-w6a8', or filename)."));
+        mp.insert("lora".into(), prop("string", "LoRA filename, 'auto', or 'none'."));
+        mp.insert("lora_strength".into(), prop("number", "LoRA strength (default 1.0)."));
+        mp.insert("lora_mode".into(), prop_enum(&["comfy", "bypass", "merge"], "LoRA application mode."));
+        mp.insert("preset".into(), prop_enum(&["express3", "turbo4", "turbo8", "custom"], "Step preset."));
+        mp.insert("steps".into(), prop("integer", "Step count when preset='custom'."));
+        mp.insert("sampler".into(), prop_enum(&["euler", "res_multistep"], "Sampler algorithm."));
+        mp.insert("scheduler".into(), prop_enum(&["simple", "beta", "normal"], "Noise scheduler."));
+        mp.insert("attn".into(), prop_enum(&["dense-fp8-hq", "dense-fp8", "sparse", "exact"], "Attention mode."));
+        mp.insert("previz_scale".into(), prop("number", "Reference video scale (0.5, 0.75, or 1.0)."));
+        mp.insert("offload_layers".into(), prop("integer", "CPU offload layers (-1 for automatic)."));
+        mp.insert("sigmas".into(), prop("string", "Comma-separated custom sigma schedule (optional)."));
+        mp.insert("video_vae_int8".into(), prop("boolean", "Use fast INT8 Video VAE decoding."));
+        mp.insert("fl2va_mode".into(), prop("boolean", "Enable FL2VA keyframe conditioning mode."));
+        let mut m = JsonValue::obj();
+        m.insert("type".into(), JsonValue::Str("object".into()));
+        m.insert("description".into(), JsonValue::Str("Manual parameters used when param_mode='manual'.".into()));
+        m.insert("properties".into(), JsonValue::from_obj(mp));
+        JsonValue::from_obj(m)
+    };
+
+    JsonValue::Array(vec![
+        tool_def(
+            "list_gpus",
+            "List available GPUs with free VRAM, active GPU selection, keep_model flags, and loaded model status.",
+            vec![],
+            &[],
+        ),
+        tool_def(
+            "configure_runtime",
+            "Select the active GPU, enable/disable keep_model, or explicitly unload loaded model memory. Switching GPUs does not unload other GPUs; unloading a GPU fails while that GPU has running or queued jobs.",
+            vec![
+                ("gpu_pci_bus", prop("string", "Target GPU PCI bus ID (e.g. '07', '04', 'AF').")),
+                ("keep_model", prop("boolean", "Keep model loaded after generation (true) or release memory after each run and immediately unload now (false).")),
+                ("unload_now", prop("boolean", "Immediately unload the target GPU's loaded model.")),
+                ("unload_all", prop("boolean", "Unload all idle GPUs that have no active or queued jobs.")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "get_enhancer_status",
+            "Check whether the prompt enhancer is configured and reachable, along with its model and settings.",
+            vec![
+                ("check_connection", prop("boolean", "Actively test connectivity to the enhancer endpoint (default true).")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "enhance_prompt",
+            "Enhance or translate a prompt (and optional negative prompt) using the configured prompt enhancer.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("cut_id", prop("string", "Cut ID for context/materials (defaults to selected cut).")),
+                ("prompt", prop("string", "Input prompt text (defaults to cut's prompt).")),
+                ("negative_prompt", prop("string", "Optional negative prompt text.")),
+                ("system_prompt", prop("string", "Optional system prompt text.")),
+                ("enhance_style", prop_enum(&["h3_enhance", "h3_structured", "translate_faithful"], "Enhancement template.")),
+                ("apply_to_cut", prop("boolean", "Save enhanced result onto the target cut (default false).")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "list_projects",
+            "List all projects and indicate which project is currently selected.",
+            vec![],
+            &[],
+        ),
+        tool_def(
+            "create_project",
+            "Create a new project with default resolution and FPS.",
+            vec![
+                ("name", prop("string", "Project name.")),
+                ("default_width", prop("integer", "Default video width (default 1280).")),
+                ("default_height", prop("integer", "Default video height (default 704).")),
+                ("default_fps", prop("integer", "Default FPS (default 24).")),
+                ("select", prop("boolean", "Select the newly created project (default true).")),
+            ],
+            &["name"],
+        ),
+        tool_def(
+            "select_project",
+            "Select an active project by ID and return its cuts.",
+            vec![("project_id", prop("string", "Project ID to select."))],
+            &["project_id"],
+        ),
+        tool_def(
+            "delete_project",
+            "Delete a project and all of its stored files.",
+            vec![("project_id", prop("string", "Project ID to delete."))],
+            &["project_id"],
+        ),
+        tool_def(
+            "list_cuts",
+            "List cuts in a project ordered by cut number.",
+            vec![("project_id", prop("string", "Project ID (defaults to selected project)."))],
+            &[],
+        ),
+        tool_def(
+            "create_cut",
+            "Create a new cut in the project.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("number", prop("integer", "Cut number (defaults to max + 1).")),
+                ("name", prop("string", "Cut display name.")),
+                ("select", prop("boolean", "Select the newly created cut (default true).")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "select_cut",
+            "Select an active cut by cut_id or cut_number and return its current settings and adopted take.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("cut_id", prop("string", "Cut ID.")),
+                ("cut_number", prop("integer", "Cut number (alternative to cut_id).")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "update_cut",
+            "Update a cut's number and/or name.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("cut_id", prop("string", "Cut ID (defaults to selected cut).")),
+                ("cut_number", prop("integer", "Existing cut number if cut_id is omitted.")),
+                ("number", prop("integer", "New cut number.")),
+                ("name", prop("string", "New cut name.")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "delete_cut",
+            "Remove a cut from the cut list (existing history takes remain preserved).",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("cut_id", prop("string", "Cut ID (defaults to selected cut).")),
+                ("cut_number", prop("integer", "Cut number (alternative to cut_id).")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "list_presets",
+            "List available system prompt presets, auto parameter profiles, installed models, LoRAs, and audio/enhance modes.",
+            vec![],
+            &[],
+        ),
+        tool_def(
+            "configure_cut",
+            "Update generation settings on a cut: resolution, duration, prompts, enhancer options, sampling, and auto/manual parameter controls. Returns the resolved execution plan.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("cut_id", prop("string", "Cut ID (defaults to selected cut).")),
+                ("cut_number", prop("integer", "Cut number (alternative to cut_id).")),
+                ("width", prop("integer", "Video width in pixels (multiple of 32, 256..1920).")),
+                ("height", prop("integer", "Video height in pixels (multiple of 32, 256..1920).")),
+                ("duration_mode", prop_enum(&["frames", "seconds"], "Specify duration by frames or seconds.")),
+                ("frames", prop("integer", "Frame count (5..362; aligned automatically to H3 grid).")),
+                ("duration_sec", prop("number", "Duration in seconds (0.2..20.0).")),
+                ("fps", prop("integer", "Frames per second (8..60).")),
+                ("seed", prop("integer", "Random seed.")),
+                ("cfg", prop("number", "CFG scale (1.0 for Turbo; >1.0 enables negative prompt).")),
+                ("system_prompt_id", prop("string", "System prompt preset ID from list_presets.")),
+                ("system_prompt", prop("string", "Custom system prompt text.")),
+                ("prompt", prop("string", "Main scene/action/audio prompt.")),
+                ("negative_prompt", prop("string", "Negative prompt (effective when cfg > 1.0).")),
+                ("auto_enhance", prop("boolean", "Automatically enhance prompt at generation time (default false).")),
+                ("enhance_style", prop_enum(&["h3_enhance", "h3_structured", "translate_faithful"], "Prompt enhancement style.")),
+                ("enhanced_prompt", prop("string", "Pre-enhanced English prompt override (or null to clear).")),
+                ("enhanced_negative_prompt", prop("string", "Pre-enhanced English negative prompt override (or null to clear).")),
+                ("audio_mode", prop_enum(&["auto", "dialogue", "lock", "silence"], "Audio generation/conditioning mode.")),
+                ("param_mode", prop_enum(&["auto", "manual"], "Automatic profile mode or manual detailed parameters.")),
+                ("priority", prop_enum(&["fastest", "speed", "balanced", "quality"], "Automatic profile when param_mode='auto'.")),
+                ("seed_manual_from_auto", prop("boolean", "Initialize manual_params from the current auto profile before applying manual_params overrides.")),
+                ("manual_params", manual_params_schema),
+            ],
+            &[],
+        ),
+        tool_def(
+            "set_cut_materials",
+            "Assign, append, extract, or clear cut materials: first_key (including previous cut's last frame), last_key (including next cut's first frame), ref_images (up to 9), ref_videos (up to 3), and audio.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("cut_id", prop("string", "Cut ID (defaults to selected cut).")),
+                ("cut_number", prop("integer", "Cut number (alternative to cut_id).")),
+                ("slot", prop_enum(&["first_key", "last_key", "ref_images", "ref_videos", "audio"], "Target material slot.")),
+                ("action", prop_enum(&["set", "add", "clear", "extract_prev_cut_last", "extract_next_cut_first", "extract_from_take"], "Operation to perform (default 'set').")),
+                ("file_path", prop("string", "Local file path to attach.")),
+                ("file_paths", prop_str_array("Multiple local file paths (for ref_images / ref_videos).")),
+                ("asset_id", prop("string", "Existing project asset ID to reuse.")),
+                ("asset_ids", prop_str_array("Multiple existing project asset IDs to reuse.")),
+                ("data_base64", prop("string", "Base64-encoded file content (optional alternative to file_path).")),
+                ("filename", prop("string", "Filename with extension when using data_base64.")),
+                ("source_take_id", prop("string", "Source take ID when action='extract_from_take'.")),
+                ("extract_mode", prop_enum(&["first", "last", "time", "frame"], "Frame extraction position for action='extract_from_take'.")),
+                ("time_sec", prop("number", "Timestamp in seconds when extract_mode='time'.")),
+                ("frame_idx", prop("integer", "0-based frame index when extract_mode='frame'.")),
+                ("audio_mode", prop_enum(&["auto", "dialogue", "lock", "silence"], "Optional audio mode update when slot='audio'.")),
+            ],
+            &["slot"],
+        ),
+        tool_def(
+            "generate_video",
+            "Generate a video for a cut on the selected (or specified) GPU. Use mode='queue' to enqueue immediately on that GPU's queue, or mode='sync' to wait until completion with streaming progress updates.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("cut_id", prop("string", "Cut ID (defaults to selected cut).")),
+                ("cut_number", prop("integer", "Cut number (alternative to cut_id).")),
+                ("mode", prop_enum(&["queue", "sync"], "Execution mode: 'queue' (return immediately) or 'sync' (wait until done). Default 'queue'.")),
+                ("gpu_pci_bus", prop("string", "Override GPU PCI bus ID for this job.")),
+                ("keep_model", prop("boolean", "Override keep_model for this job.")),
+                ("auto_enhance", prop("boolean", "Override auto_enhance for this job.")),
+                ("enhance_style", prop_enum(&["h3_enhance", "h3_structured", "translate_faithful"], "Override prompt enhancement style.")),
+                ("seed", prop("integer", "Override seed for this job.")),
+                ("cfg", prop("number", "Override CFG scale for this job.")),
+                ("priority", prop_enum(&["fastest", "speed", "balanced", "quality"], "Override auto priority for this job.")),
+                ("prompt", prop("string", "Override prompt for this job.")),
+                ("negative_prompt", prop("string", "Override negative prompt for this job.")),
+                ("timeout_sec", prop("integer", "Max wait seconds when mode='sync' (default 1800).")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "get_queue",
+            "Get per-GPU queue status (running jobs, waiting jobs, recent completion reports, and loaded models), or detailed logs for a specific job_id.",
+            vec![
+                ("gpu_pci_bus", prop("string", "Filter results to a single GPU PCI bus ID.")),
+                ("job_id", prop("string", "Inspect detailed status and logs for a specific job ID.")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "cancel_generation",
+            "Cancel a running or queued generation job by job_id, or clear all waiting jobs (optionally scoped to one GPU).",
+            vec![
+                ("job_id", prop("string", "Job ID to cancel.")),
+                ("clear_waiting", prop("boolean", "Cancel all waiting jobs instead of a single job_id.")),
+                ("gpu_pci_bus", prop("string", "Limit clear_waiting to a single GPU PCI bus ID.")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "list_takes",
+            "List generation history takes with full parameter settings, prompts, GPU info, material references, and download URLs.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("cut_id", prop("string", "Filter by cut ID.")),
+                ("cut_number", prop("integer", "Filter by cut number.")),
+                ("status", prop_enum(&["done", "running", "queued", "failed", "cancelled"], "Filter by take status.")),
+                ("limit", prop("integer", "Maximum items to return (default 50, max 200).")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "select_take",
+            "Select a take from history: switch to its cut, restore all of its generation settings and materials (keeping current GPU selection), and optionally adopt it for sequence rendering.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("take_id", prop("string", "Take ID to select.")),
+                ("adopt", prop("boolean", "Adopt this take as the cut's active take when status='done' (default true).")),
+            ],
+            &["take_id"],
+        ),
+        tool_def(
+            "delete_takes",
+            "Delete history takes by ID. Adopted, running, and queued takes are protected and skipped.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("take_ids", prop_str_array("List of take IDs to delete.")),
+            ],
+            &["take_ids"],
+        ),
+        tool_def(
+            "download_media",
+            "Download a generated video (preview/master), audio, thumbnail, cut material asset (keyframe/reference image/reference video/audio), or rendered sequence video. Copies to save_to when specified and always returns file_path and download_url.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("target", prop_enum(&["take_video_preview", "take_video_master", "take_audio", "take_thumb", "asset", "render"], "Media type to download.")),
+                ("take_id", prop("string", "Take ID (required for take_* targets).")),
+                ("asset_id", prop("string", "Asset ID (required when target='asset').")),
+                ("render_id", prop("string", "Render ID (required when target='render').")),
+                ("save_to", prop("string", "Local destination file path or directory to copy the file into.")),
+                ("include_base64", prop("boolean", "Include Base64 content in the response (files <= 10 MiB only; default false).")),
+            ],
+            &["target"],
+        ),
+        tool_def(
+            "render_sequence",
+            "Concatenate adopted takes from start_cut through end_cut into one continuous video (missing cut numbers are skipped; linked cuts are auto-trimmed at their join point).",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("start_cut", prop("integer", "Starting cut number (inclusive).")),
+                ("end_cut", prop("integer", "Ending cut number (inclusive).")),
+                ("name", prop("string", "Output sequence name (optional).")),
+                ("out_overrides", prop("object", "Optional map of cut_id -> trim duration in seconds.")),
+                ("save_to", prop("string", "Optional local path or directory to copy the rendered MP4 into.")),
+            ],
+            &["start_cut", "end_cut"],
+        ),
+        tool_def(
+            "list_renders",
+            "List completed sequence renders with durations, segment details, file paths, and download URLs.",
+            vec![("project_id", prop("string", "Project ID (defaults to selected project)."))],
+            &[],
+        ),
+        tool_def(
+            "delete_render",
+            "Delete a rendered sequence video by render_id.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("render_id", prop("string", "Render ID to delete.")),
+            ],
+            &["render_id"],
+        ),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_is_nonempty_and_unique() {
+        let m = tools_manifest();
+        let arr = m.as_array().expect("tools array");
+        assert!(arr.len() >= 25);
+        let mut seen = std::collections::HashSet::new();
+        for t in arr {
+            let name = t.get_str("name").expect("tool name");
+            assert!(seen.insert(name.to_string()), "duplicate tool name: {}", name);
+            assert!(t.get_str("description").is_some_and(|d| !d.is_empty()));
+            assert!(t.get("inputSchema").is_some());
+        }
+    }
+
+    #[test]
+    fn base64_roundtrip() {
+        let orig = b"h3rust-mcp-streamable-http-test-\x00\xff\x7f";
+        let enc = enhancer::base64_encode(orig);
+        let dec = enhancer::base64_decode(&enc).expect("decode");
+        assert_eq!(dec, orig);
+    }
+}
