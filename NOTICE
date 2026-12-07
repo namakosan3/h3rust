@@ -1,0 +1,25 @@
+h3rust
+Copyright 2026 namakosan3@gmail.com
+
+This product includes software developed by namakosan3@gmail.com,
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+========================================================================
+Media Assets Exclusion (images/)
+========================================================================
+The character artwork, comparison frames, GIF animations, promotional
+cards, and video clips in the `images/` directory (depicting original
+characters and scenes from *Tears of the Doll* / 『人形の涙』) are
+Copyright 2026 namakosan3@gmail.com. All Rights Reserved.
+
+They are NOT covered by the Apache License 2.0 and may not be
+redistributed, modified, or used commercially without explicit written
+permission from the author.
+
+========================================================================
+Third-Party Components & Model Weights
+========================================================================
+- NVIDIA CUTLASS (third_party/cutlass): licensed under the BSD 3-Clause
+  License (Copyright NVIDIA Corporation).
+- MiniMax H3 model weights are NOT included in this repository and remain
+  subject to their respective upstream licenses and regional restrictions.

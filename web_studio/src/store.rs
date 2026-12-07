@@ -1,0 +1,804 @@
+use crate::json::{self, JsonValue};
+use crate::sha256;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn make_unique_id(prefix: &str) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}_{:x}_{}", prefix, ts, seq)
+}
+
+pub fn sanitize_id(s: &str) -> Result<String, String> {
+    let clean: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean.is_empty() || clean != s {
+        return Err("invalid identifier".to_string());
+    }
+    Ok(clean)
+}
+
+pub fn sanitize_ext(filename: &str, fallback: &str) -> String {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or(fallback)
+        .to_ascii_lowercase();
+    let clean: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+pub fn mime_from_ext(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "json" => "application/json; charset=utf-8",
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "application/javascript; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Link metadata recording that a cut / take started from an extracted frame of another take.
+#[derive(Debug, Clone)]
+pub struct CutLinkSource {
+    pub source_cut_id: String,
+    pub source_cut_number: i32,
+    pub source_take_id: String,
+    pub point_sec: f64,
+    pub point_frame: u64,
+    pub is_last_frame: bool,
+}
+
+impl CutLinkSource {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("source_cut_id".into(), JsonValue::Str(self.source_cut_id.clone()));
+        m.insert("source_cut_number".into(), JsonValue::Number(self.source_cut_number as f64));
+        m.insert("source_take_id".into(), JsonValue::Str(self.source_take_id.clone()));
+        m.insert("point_sec".into(), JsonValue::Number(self.point_sec));
+        m.insert("point_frame".into(), JsonValue::Number(self.point_frame as f64));
+        m.insert("is_last_frame".into(), JsonValue::Bool(self.is_last_frame));
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self {
+            source_cut_id: obj.get("source_cut_id")?.as_str()?.to_string(),
+            source_cut_number: obj.get("source_cut_number").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            source_take_id: obj.get("source_take_id")?.as_str()?.to_string(),
+            point_sec: obj.get("point_sec").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            point_frame: obj.get("point_frame").and_then(|x| x.as_u64()).unwrap_or(0),
+            is_last_frame: obj.get("is_last_frame").and_then(|x| x.as_bool()).unwrap_or(true),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AssetMeta {
+    pub id: String, // sha256 hex
+    pub kind: String, // ref_image | ref_video | keyframe | audio | extracted_frame
+    pub orig_name: String,
+    pub ext: String,
+    pub size: u64,
+    pub created_at: u64,
+}
+
+impl AssetMeta {
+    pub fn file_name(&self) -> String {
+        format!("{}.{}", self.id, self.ext)
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("id".into(), JsonValue::Str(self.id.clone()));
+        m.insert("kind".into(), JsonValue::Str(self.kind.clone()));
+        m.insert("orig_name".into(), JsonValue::Str(self.orig_name.clone()));
+        m.insert("ext".into(), JsonValue::Str(self.ext.clone()));
+        m.insert("size".into(), JsonValue::Number(self.size as f64));
+        m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        Some(Self {
+            id: v.get_str("id")?.to_string(),
+            kind: v.get_str("kind").unwrap_or("file").to_string(),
+            orig_name: v.get_str("orig_name").unwrap_or("file").to_string(),
+            ext: v.get_str("ext").unwrap_or("bin").to_string(),
+            size: v.get_u64("size").unwrap_or(0),
+            created_at: v.get_u64("created_at").unwrap_or(0),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TakeAssets {
+    pub ref_images: Vec<String>,
+    pub ref_videos: Vec<String>,
+    pub first_key: Option<String>,
+    pub last_key: Option<String>,
+    pub audio: Option<String>,
+    pub ref_audios: Vec<String>,
+}
+
+impl TakeAssets {
+    pub fn collect_ids(&self, out: &mut HashSet<String>) {
+        for id in &self.ref_images {
+            out.insert(id.clone());
+        }
+        for id in &self.ref_videos {
+            out.insert(id.clone());
+        }
+        if let Some(id) = &self.first_key {
+            out.insert(id.clone());
+        }
+        if let Some(id) = &self.last_key {
+            out.insert(id.clone());
+        }
+        if let Some(id) = &self.audio {
+            out.insert(id.clone());
+        }
+        for id in &self.ref_audios {
+            out.insert(id.clone());
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert(
+            "ref_images".into(),
+            JsonValue::Array(self.ref_images.iter().cloned().map(JsonValue::Str).collect()),
+        );
+        m.insert(
+            "ref_videos".into(),
+            JsonValue::Array(self.ref_videos.iter().cloned().map(JsonValue::Str).collect()),
+        );
+        m.insert(
+            "first_key".into(),
+            self.first_key.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "last_key".into(),
+            self.last_key.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "audio".into(),
+            self.audio.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "ref_audios".into(),
+            JsonValue::Array(self.ref_audios.iter().cloned().map(JsonValue::Str).collect()),
+        );
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Self {
+        let str_arr = |k: &str| -> Vec<String> {
+            v.get(k)
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().filter_map(JsonValue::as_str).map(String::from).collect())
+                .unwrap_or_default()
+        };
+        let opt_str = |k: &str| -> Option<String> {
+            v.get_str(k).filter(|s| !s.is_empty()).map(String::from)
+        };
+        Self {
+            ref_images: str_arr("ref_images"),
+            ref_videos: str_arr("ref_videos"),
+            first_key: opt_str("first_key"),
+            last_key: opt_str("last_key"),
+            audio: opt_str("audio"),
+            ref_audios: str_arr("ref_audios"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CutRecord {
+    pub id: String,
+    pub number: i32,
+    pub name: String,
+    pub active_take_id: Option<String>,
+    pub link_source: Option<CutLinkSource>,
+    pub created_at: u64,
+}
+
+impl CutRecord {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("id".into(), JsonValue::Str(self.id.clone()));
+        m.insert("number".into(), JsonValue::Number(self.number as f64));
+        m.insert("name".into(), JsonValue::Str(self.name.clone()));
+        m.insert(
+            "active_take_id".into(),
+            self.active_take_id.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "link_source".into(),
+            self.link_source
+                .as_ref()
+                .map(CutLinkSource::to_json)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        Some(Self {
+            id: v.get_str("id")?.to_string(),
+            number: v.get_i64("number").unwrap_or(0) as i32,
+            name: v.get_str("name").unwrap_or("").to_string(),
+            active_take_id: v.get_str("active_take_id").map(String::from),
+            link_source: v.get("link_source").and_then(CutLinkSource::from_json),
+            created_at: v.get_u64("created_at").unwrap_or(0),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TakeRecord {
+    pub id: String,
+    pub cut_id: String,
+    pub cut_number: i32,
+    pub cut_name: String,
+    pub created_at: u64,
+    pub elapsed_sec: f64,
+    pub status: String, // running | done | failed | cancelled
+    pub error: Option<String>,
+    pub gpu_pci_bus: String,
+    pub width: usize,
+    pub height: usize,
+    pub frames: usize,
+    pub aligned_frames: usize,
+    pub fps: usize,
+    pub duration_mode: String, // frames | seconds
+    pub duration_sec: f64,
+    pub seed: u64,
+    pub cfg: f64,
+    pub system_prompt_id: String,
+    pub system_prompt: String,
+    pub prompt: String,
+    pub enhanced_prompt: Option<String>,
+    pub negative_prompt: String,
+    pub param_mode: String, // auto | manual
+    pub priority: String,   // speed | balanced | quality
+    pub manual_params: JsonValue,
+    pub audio_mode: String, // auto | dialogue | lock | silence
+    pub resolved_model: String,
+    pub resolved_lora: String,
+    pub resolved_args: Vec<String>,
+    pub assets: TakeAssets,
+    pub link_source: Option<CutLinkSource>,
+    pub video_preview: Option<String>,
+    pub video_master: Option<String>,
+    pub audio_wav: Option<String>,
+    pub thumb: Option<String>,
+}
+
+impl TakeRecord {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("id".into(), JsonValue::Str(self.id.clone()));
+        m.insert("cut_id".into(), JsonValue::Str(self.cut_id.clone()));
+        m.insert("cut_number".into(), JsonValue::Number(self.cut_number as f64));
+        m.insert("cut_name".into(), JsonValue::Str(self.cut_name.clone()));
+        m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
+        m.insert("elapsed_sec".into(), JsonValue::Number(self.elapsed_sec));
+        m.insert("status".into(), JsonValue::Str(self.status.clone()));
+        m.insert(
+            "error".into(),
+            self.error.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert("gpu_pci_bus".into(), JsonValue::Str(self.gpu_pci_bus.clone()));
+        m.insert("width".into(), JsonValue::Number(self.width as f64));
+        m.insert("height".into(), JsonValue::Number(self.height as f64));
+        m.insert("frames".into(), JsonValue::Number(self.frames as f64));
+        m.insert("aligned_frames".into(), JsonValue::Number(self.aligned_frames as f64));
+        m.insert("fps".into(), JsonValue::Number(self.fps as f64));
+        m.insert("duration_mode".into(), JsonValue::Str(self.duration_mode.clone()));
+        m.insert("duration_sec".into(), JsonValue::Number(self.duration_sec));
+        m.insert("seed".into(), JsonValue::Number(self.seed as f64));
+        m.insert("cfg".into(), JsonValue::Number(self.cfg));
+        m.insert("system_prompt_id".into(), JsonValue::Str(self.system_prompt_id.clone()));
+        m.insert("system_prompt".into(), JsonValue::Str(self.system_prompt.clone()));
+        m.insert("prompt".into(), JsonValue::Str(self.prompt.clone()));
+        m.insert(
+            "enhanced_prompt".into(),
+            self.enhanced_prompt.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert("negative_prompt".into(), JsonValue::Str(self.negative_prompt.clone()));
+        m.insert("param_mode".into(), JsonValue::Str(self.param_mode.clone()));
+        m.insert("priority".into(), JsonValue::Str(self.priority.clone()));
+        m.insert("manual_params".into(), self.manual_params.clone());
+        m.insert("audio_mode".into(), JsonValue::Str(self.audio_mode.clone()));
+        m.insert("resolved_model".into(), JsonValue::Str(self.resolved_model.clone()));
+        m.insert("resolved_lora".into(), JsonValue::Str(self.resolved_lora.clone()));
+        m.insert(
+            "resolved_args".into(),
+            JsonValue::Array(self.resolved_args.iter().cloned().map(JsonValue::Str).collect()),
+        );
+        m.insert("assets".into(), self.assets.to_json());
+        m.insert(
+            "link_source".into(),
+            self.link_source
+                .as_ref()
+                .map(CutLinkSource::to_json)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "video_preview".into(),
+            self.video_preview.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "video_master".into(),
+            self.video_master.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "audio_wav".into(),
+            self.audio_wav.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "thumb".into(),
+            self.thumb.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let resolved_args = v
+            .get("resolved_args")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(JsonValue::as_str).map(String::from).collect())
+            .unwrap_or_default();
+        Some(Self {
+            id: v.get_str("id")?.to_string(),
+            cut_id: v.get_str("cut_id").unwrap_or("").to_string(),
+            cut_number: v.get_i64("cut_number").unwrap_or(0) as i32,
+            cut_name: v.get_str("cut_name").unwrap_or("").to_string(),
+            created_at: v.get_u64("created_at").unwrap_or(0),
+            elapsed_sec: v.get_f64("elapsed_sec").unwrap_or(0.0),
+            status: v.get_str("status").unwrap_or("done").to_string(),
+            error: v.get_str("error").map(String::from),
+            gpu_pci_bus: v.get_str("gpu_pci_bus").unwrap_or("").to_string(),
+            width: v.get_u64("width").unwrap_or(1280) as usize,
+            height: v.get_u64("height").unwrap_or(704) as usize,
+            frames: v.get_u64("frames").unwrap_or(124) as usize,
+            aligned_frames: v.get_u64("aligned_frames").unwrap_or(124) as usize,
+            fps: v.get_u64("fps").unwrap_or(24) as usize,
+            duration_mode: v.get_str("duration_mode").unwrap_or("frames").to_string(),
+            duration_sec: v.get_f64("duration_sec").unwrap_or(5.0),
+            seed: v.get_u64("seed").unwrap_or(42),
+            cfg: v.get_f64("cfg").unwrap_or(1.0),
+            system_prompt_id: v.get_str("system_prompt_id").unwrap_or("none").to_string(),
+            system_prompt: v.get_str("system_prompt").unwrap_or("").to_string(),
+            prompt: v.get_str("prompt").unwrap_or("").to_string(),
+            enhanced_prompt: v.get_str("enhanced_prompt").map(String::from),
+            negative_prompt: v.get_str("negative_prompt").unwrap_or("").to_string(),
+            param_mode: v.get_str("param_mode").unwrap_or("auto").to_string(),
+            priority: v.get_str("priority").unwrap_or("balanced").to_string(),
+            manual_params: v
+                .get("manual_params")
+                .cloned()
+                .unwrap_or_else(|| JsonValue::Object(BTreeMap::new())),
+            audio_mode: v.get_str("audio_mode").unwrap_or("auto").to_string(),
+            resolved_model: v.get_str("resolved_model").unwrap_or("ref2va").to_string(),
+            resolved_lora: v.get_str("resolved_lora").unwrap_or("").to_string(),
+            resolved_args,
+            assets: v
+                .get("assets")
+                .map(TakeAssets::from_json)
+                .unwrap_or_default(),
+            link_source: v.get("link_source").and_then(CutLinkSource::from_json),
+            video_preview: v.get_str("video_preview").map(String::from),
+            video_master: v.get_str("video_master").map(String::from),
+            audio_wav: v.get_str("audio_wav").map(String::from),
+            thumb: v.get_str("thumb").map(String::from),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderRecord {
+    pub id: String,
+    pub name: String,
+    pub created_at: u64,
+    pub start_cut: i32,
+    pub end_cut: i32,
+    pub file_name: String,
+    pub duration_sec: f64,
+    pub segments: JsonValue,
+}
+
+impl RenderRecord {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("id".into(), JsonValue::Str(self.id.clone()));
+        m.insert("name".into(), JsonValue::Str(self.name.clone()));
+        m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
+        m.insert("start_cut".into(), JsonValue::Number(self.start_cut as f64));
+        m.insert("end_cut".into(), JsonValue::Number(self.end_cut as f64));
+        m.insert("file_name".into(), JsonValue::Str(self.file_name.clone()));
+        m.insert("duration_sec".into(), JsonValue::Number(self.duration_sec));
+        m.insert("segments".into(), self.segments.clone());
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        Some(Self {
+            id: v.get_str("id")?.to_string(),
+            name: v.get_str("name").unwrap_or("sequence").to_string(),
+            created_at: v.get_u64("created_at").unwrap_or(0),
+            start_cut: v.get_i64("start_cut").unwrap_or(0) as i32,
+            end_cut: v.get_i64("end_cut").unwrap_or(0) as i32,
+            file_name: v.get_str("file_name")?.to_string(),
+            duration_sec: v.get_f64("duration_sec").unwrap_or(0.0),
+            segments: v
+                .get("segments")
+                .cloned()
+                .unwrap_or_else(|| JsonValue::Array(Vec::new())),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectData {
+    pub id: String,
+    pub name: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub default_width: usize,
+    pub default_height: usize,
+    pub default_fps: usize,
+    pub assets: BTreeMap<String, AssetMeta>,
+    pub cuts: Vec<CutRecord>,
+    pub takes: Vec<TakeRecord>,
+    pub renders: Vec<RenderRecord>,
+}
+
+impl ProjectData {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("id".into(), JsonValue::Str(self.id.clone()));
+        m.insert("name".into(), JsonValue::Str(self.name.clone()));
+        m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
+        m.insert("updated_at".into(), JsonValue::Number(self.updated_at as f64));
+        m.insert("default_width".into(), JsonValue::Number(self.default_width as f64));
+        m.insert("default_height".into(), JsonValue::Number(self.default_height as f64));
+        m.insert("default_fps".into(), JsonValue::Number(self.default_fps as f64));
+
+        let mut amap = JsonValue::obj();
+        for (k, v) in &self.assets {
+            amap.insert(k.clone(), v.to_json());
+        }
+        m.insert("assets".into(), JsonValue::from_obj(amap));
+        m.insert(
+            "cuts".into(),
+            JsonValue::Array(self.cuts.iter().map(CutRecord::to_json).collect()),
+        );
+        m.insert(
+            "takes".into(),
+            JsonValue::Array(self.takes.iter().map(TakeRecord::to_json).collect()),
+        );
+        m.insert(
+            "renders".into(),
+            JsonValue::Array(self.renders.iter().map(RenderRecord::to_json).collect()),
+        );
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let mut assets = BTreeMap::new();
+        if let Some(obj) = v.get("assets").and_then(JsonValue::as_object) {
+            for (k, av) in obj {
+                if let Some(am) = AssetMeta::from_json(av) {
+                    assets.insert(k.clone(), am);
+                }
+            }
+        }
+        let cuts = v
+            .get("cuts")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(CutRecord::from_json).collect())
+            .unwrap_or_default();
+        let takes = v
+            .get("takes")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(TakeRecord::from_json).collect())
+            .unwrap_or_default();
+        let renders = v
+            .get("renders")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(RenderRecord::from_json).collect())
+            .unwrap_or_default();
+        Some(Self {
+            id: v.get_str("id")?.to_string(),
+            name: v.get_str("name").unwrap_or("Untitled").to_string(),
+            created_at: v.get_u64("created_at").unwrap_or(0),
+            updated_at: v.get_u64("updated_at").unwrap_or(0),
+            default_width: v.get_u64("default_width").unwrap_or(1280) as usize,
+            default_height: v.get_u64("default_height").unwrap_or(704) as usize,
+            default_fps: v.get_u64("default_fps").unwrap_or(24) as usize,
+            assets,
+            cuts,
+            takes,
+            renders,
+        })
+    }
+
+    pub fn summary_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("id".into(), JsonValue::Str(self.id.clone()));
+        m.insert("name".into(), JsonValue::Str(self.name.clone()));
+        m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
+        m.insert("updated_at".into(), JsonValue::Number(self.updated_at as f64));
+        m.insert("default_width".into(), JsonValue::Number(self.default_width as f64));
+        m.insert("default_height".into(), JsonValue::Number(self.default_height as f64));
+        m.insert("default_fps".into(), JsonValue::Number(self.default_fps as f64));
+        m.insert("cut_count".into(), JsonValue::Number(self.cuts.len() as f64));
+        m.insert("take_count".into(), JsonValue::Number(self.takes.len() as f64));
+        m.insert("render_count".into(), JsonValue::Number(self.renders.len() as f64));
+        JsonValue::from_obj(m)
+    }
+}
+
+pub struct ProjectStore {
+    pub root_dir: PathBuf,
+}
+
+impl ProjectStore {
+    pub fn new(data_dir: &Path) -> Result<Self, String> {
+        let root_dir = data_dir.join("projects");
+        fs::create_dir_all(&root_dir).map_err(|e| format!("create projects dir: {}", e))?;
+        Ok(Self { root_dir })
+    }
+
+    pub fn project_dir(&self, project_id: &str) -> Result<PathBuf, String> {
+        let id = sanitize_id(project_id)?;
+        Ok(self.root_dir.join(id))
+    }
+
+    pub fn assets_dir(&self, project_id: &str) -> Result<PathBuf, String> {
+        Ok(self.project_dir(project_id)?.join("assets"))
+    }
+
+    pub fn outputs_dir(&self, project_id: &str) -> Result<PathBuf, String> {
+        Ok(self.project_dir(project_id)?.join("outputs"))
+    }
+
+    pub fn renders_dir(&self, project_id: &str) -> Result<PathBuf, String> {
+        Ok(self.project_dir(project_id)?.join("renders"))
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<ProjectData>, String> {
+        let mut list = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.root_dir) else {
+            return Ok(list);
+        };
+        for entry in entries.flatten() {
+            let p = entry.path().join("project.json");
+            if p.is_file() {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if let Ok(v) = json::parse_json(&raw) {
+                        if let Some(proj) = ProjectData::from_json(&v) {
+                            list.push(proj);
+                        }
+                    }
+                }
+            }
+        }
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(list)
+    }
+
+    pub fn create_project(
+        &self,
+        name: &str,
+        width: usize,
+        height: usize,
+        fps: usize,
+    ) -> Result<ProjectData, String> {
+        let id = make_unique_id("proj");
+        let dir = self.project_dir(&id)?;
+        fs::create_dir_all(dir.join("assets")).map_err(|e| format!("mkdir assets: {}", e))?;
+        fs::create_dir_all(dir.join("outputs")).map_err(|e| format!("mkdir outputs: {}", e))?;
+        fs::create_dir_all(dir.join("renders")).map_err(|e| format!("mkdir renders: {}", e))?;
+        let now = now_unix_secs();
+        let proj = ProjectData {
+            id,
+            name: if name.trim().is_empty() {
+                "新規プロジェクト".to_string()
+            } else {
+                name.trim().to_string()
+            },
+            created_at: now,
+            updated_at: now,
+            default_width: width,
+            default_height: height,
+            default_fps: fps,
+            assets: BTreeMap::new(),
+            cuts: vec![CutRecord {
+                id: make_unique_id("cut"),
+                number: 0,
+                name: "Cut 0".to_string(),
+                active_take_id: None,
+                link_source: None,
+                created_at: now,
+            }],
+            takes: Vec::new(),
+            renders: Vec::new(),
+        };
+        self.save_project(&proj)?;
+        Ok(proj)
+    }
+
+    pub fn load_project(&self, project_id: &str) -> Result<ProjectData, String> {
+        let dir = self.project_dir(project_id)?;
+        let p = dir.join("project.json");
+        let raw = fs::read_to_string(&p).map_err(|e| format!("project not found: {}", e))?;
+        let v = json::parse_json(&raw)?;
+        ProjectData::from_json(&v).ok_or_else(|| "corrupt project.json".to_string())
+    }
+
+    pub fn save_project(&self, proj: &ProjectData) -> Result<(), String> {
+        let dir = self.project_dir(&proj.id)?;
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir project: {}", e))?;
+        let mut p = proj.clone();
+        p.updated_at = now_unix_secs();
+        let tmp = dir.join("project.json.tmp");
+        let dst = dir.join("project.json");
+        fs::write(&tmp, p.to_json().to_pretty_string())
+            .map_err(|e| format!("write project.json.tmp: {}", e))?;
+        fs::rename(&tmp, &dst).map_err(|e| format!("commit project.json: {}", e))?;
+        Ok(())
+    }
+
+    pub fn delete_project(&self, project_id: &str) -> Result<(), String> {
+        let dir = self.project_dir(project_id)?;
+        if dir.is_dir() {
+            fs::remove_dir_all(&dir).map_err(|e| format!("delete project: {}", e))?;
+        }
+        Ok(())
+    }
+
+    /// Store bytes content-addressed by SHA-256 (returns existing asset if identical bytes already exist).
+    pub fn store_asset(
+        &self,
+        proj: &mut ProjectData,
+        kind: &str,
+        orig_name: &str,
+        bytes: &[u8],
+    ) -> Result<(AssetMeta, bool), String> {
+        let hash = sha256::sha256_hex(bytes);
+        let adir = self.assets_dir(&proj.id)?;
+        fs::create_dir_all(&adir).map_err(|e| format!("mkdir assets: {}", e))?;
+        if let Some(existing) = proj.assets.get(&hash).cloned() {
+            let p = adir.join(existing.file_name());
+            if p.is_file() {
+                return Ok((existing, true));
+            }
+        }
+        let default_ext = match kind {
+            "ref_video" => "mp4",
+            "audio" => "wav",
+            _ => "png",
+        };
+        let ext = sanitize_ext(orig_name, default_ext);
+        let meta = AssetMeta {
+            id: hash.clone(),
+            kind: kind.to_string(),
+            orig_name: orig_name.to_string(),
+            ext,
+            size: bytes.len() as u64,
+            created_at: now_unix_secs(),
+        };
+        let dst = adir.join(meta.file_name());
+        if !dst.is_file() {
+            fs::write(&dst, bytes).map_err(|e| format!("write asset: {}", e))?;
+        }
+        proj.assets.insert(hash, meta.clone());
+        self.save_project(proj)?;
+        Ok((meta, false))
+    }
+
+    pub fn asset_file_path(&self, proj: &ProjectData, asset_id: &str) -> Result<(PathBuf, AssetMeta), String> {
+        let meta = proj
+            .assets
+            .get(asset_id)
+            .cloned()
+            .ok_or_else(|| format!("asset not found: {}", asset_id))?;
+        let p = self.assets_dir(&proj.id)?.join(meta.file_name());
+        Ok((p, meta))
+    }
+
+    /// Delete selected takes and garbage-collect assets no longer referenced by any remaining take.
+    pub fn delete_takes(&self, proj: &mut ProjectData, take_ids: &[String]) -> Result<usize, String> {
+        let del_set: HashSet<&str> = take_ids.iter().map(|s| s.as_str()).collect();
+        let odir = self.outputs_dir(&proj.id)?;
+        let before = proj.takes.len();
+        let mut removed = Vec::new();
+        proj.takes.retain(|t| {
+            if del_set.contains(t.id.as_str()) {
+                removed.push(t.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for t in &removed {
+            for f in [&t.video_preview, &t.video_master, &t.audio_wav, &t.thumb] {
+                if let Some(name) = f {
+                    let _ = fs::remove_file(odir.join(name));
+                }
+            }
+        }
+        // Repair cut active_take_id if deleted
+        for cut in &mut proj.cuts {
+            if let Some(ref aid) = cut.active_take_id {
+                if del_set.contains(aid.as_str()) {
+                    cut.active_take_id = proj
+                        .takes
+                        .iter()
+                        .rev()
+                        .find(|t| t.cut_id == cut.id && t.status == "done")
+                        .map(|t| t.id.clone());
+                }
+            }
+        }
+        // Garbage-collect assets that are no longer referenced by any remaining take
+        // (Only GC if takes were removed; keep newly uploaded assets that were never used in deleted takes!)
+        let mut deleted_asset_candidates = HashSet::new();
+        for t in &removed {
+            t.assets.collect_ids(&mut deleted_asset_candidates);
+        }
+        let mut still_referenced = HashSet::new();
+        for t in &proj.takes {
+            t.assets.collect_ids(&mut still_referenced);
+        }
+        let adir = self.assets_dir(&proj.id)?;
+        for cand in deleted_asset_candidates {
+            if !still_referenced.contains(&cand) {
+                if let Some(meta) = proj.assets.remove(&cand) {
+                    let _ = fs::remove_file(adir.join(meta.file_name()));
+                }
+            }
+        }
+        self.save_project(proj)?;
+        Ok(before - proj.takes.len())
+    }
+}

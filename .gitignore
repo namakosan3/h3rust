@@ -1,0 +1,26 @@
+# Rust / CUDA build artifacts
+/target/
+/target_dev/
+/web_studio/target/
+/dist/
+/studio_data/
+.env
+
+# Temporary backup / WIP files
+*.bak
+*.bak_*
+*.claude_wip_*
+_claude_wip_*
+*~
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Generated media / test artifacts
+/output/
+/generated_images/
+*.mp4
+!images/*.mp4
+*.wav
+*.bin

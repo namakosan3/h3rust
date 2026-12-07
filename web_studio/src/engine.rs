@@ -1,0 +1,1160 @@
+use crate::config::AppConfig;
+use crate::json::JsonValue;
+use crate::store::{ProjectData, ProjectStore, TakeRecord};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct GpuInfo {
+    pub device_id: i32,
+    pub name: String,
+    pub pci_bus: String, // e.g. "04"
+    pub sm: String,
+    pub free_gib: f64,
+    pub total_gib: f64,
+    pub util_pct: Option<u32>,
+}
+
+impl GpuInfo {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("device_id".into(), JsonValue::Number(self.device_id as f64));
+        m.insert("name".into(), JsonValue::Str(self.name.clone()));
+        m.insert("pci_bus".into(), JsonValue::Str(self.pci_bus.clone()));
+        m.insert("sm".into(), JsonValue::Str(self.sm.clone()));
+        m.insert("free_gib".into(), JsonValue::Number((self.free_gib * 100.0).round() / 100.0));
+        m.insert("total_gib".into(), JsonValue::Number((self.total_gib * 100.0).round() / 100.0));
+        m.insert(
+            "util_pct".into(),
+            self.util_pct.map(|u| JsonValue::Number(u as f64)).unwrap_or(JsonValue::Null),
+        );
+        JsonValue::from_obj(m)
+    }
+}
+
+pub fn detect_gpus(cfg: &AppConfig) -> Vec<GpuInfo> {
+    // Query live utilization & VRAM via nvidia-smi keyed by uppercase 2-char PCI bus
+    let mut smi_map: HashMap<String, (f64, f64, u32)> = HashMap::new();
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=pci.bus_id,memory.free,memory.total,utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+                if parts.len() >= 4 {
+                    // pci.bus_id looks like "00000000:04:00.0"
+                    let segs: Vec<&str> = parts[0].split(':').collect();
+                    if segs.len() >= 2 {
+                        let bus = segs[1].to_ascii_uppercase();
+                        let free_mib = parts[1].parse::<f64>().unwrap_or(0.0);
+                        let tot_mib = parts[2].parse::<f64>().unwrap_or(0.0);
+                        let util = parts[3].parse::<u32>().unwrap_or(0);
+                        smi_map.insert(bus, (free_mib / 1024.0, tot_mib / 1024.0, util));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut gpus = Vec::new();
+    if cfg.h3rust_exe.is_file() {
+        if let Ok(out) = Command::new(&cfg.h3rust_exe).arg("info").output() {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                for line in txt.lines() {
+                    let t = line.trim();
+                    if !t.starts_with("[GPU ") {
+                        continue;
+                    }
+                    // [GPU 2] NVIDIA GeForce RTX 5090 | PCI 04:00 | SM 12.0 | 170 SMs | VRAM 30.26 / 31.84 GiB
+                    let Some(rb) = t.find(']') else { continue };
+                    let dev_id = t[5..rb].trim().parse::<i32>().unwrap_or(0);
+                    let rest = t[rb + 1..].trim();
+                    let parts: Vec<&str> = rest.split('|').map(|s| s.trim()).collect();
+                    let name = parts.first().copied().unwrap_or("CUDA GPU").to_string();
+                    let mut pci_bus = String::new();
+                    let mut sm = String::new();
+                    let mut free_gib = 0.0f64;
+                    let mut total_gib = 0.0f64;
+                    for p in parts.iter().skip(1) {
+                        if let Some(v) = p.strip_prefix("PCI ") {
+                            pci_bus = v.split(':').next().unwrap_or(v).trim().to_ascii_uppercase();
+                        } else if let Some(v) = p.strip_prefix("SM ") {
+                            sm = v.trim().to_string();
+                        } else if let Some(v) = p.strip_prefix("VRAM ") {
+                            let clean = v.trim_end_matches("GiB").trim();
+                            if let Some((f, tot)) = clean.split_once('/') {
+                                free_gib = f.trim().parse().unwrap_or(0.0);
+                                total_gib = tot.trim().parse().unwrap_or(0.0);
+                            }
+                        }
+                    }
+                    let util_pct = smi_map.get(&pci_bus).map(|&(f, tot, u)| {
+                        if total_gib <= 0.1 {
+                            free_gib = f;
+                            total_gib = tot;
+                        }
+                        u
+                    });
+                    gpus.push(GpuInfo {
+                        device_id: dev_id,
+                        name,
+                        pci_bus,
+                        sm,
+                        free_gib,
+                        total_gib,
+                        util_pct,
+                    });
+                }
+            }
+        }
+    }
+
+    // Fallback to nvidia-smi if h3rust.exe is not found yet
+    if gpus.is_empty() {
+        if let Ok(out) = Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=index,name,pci.bus_id,memory.free,memory.total,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                for line in txt.lines() {
+                    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+                    if parts.len() >= 6 {
+                        let segs: Vec<&str> = parts[2].split(':').collect();
+                        let bus = segs.get(1).copied().unwrap_or("00").to_ascii_uppercase();
+                        gpus.push(GpuInfo {
+                            device_id: parts[0].parse().unwrap_or(0),
+                            name: parts[1].to_string(),
+                            pci_bus: bus,
+                            sm: "-".to_string(),
+                            free_gib: parts[3].parse::<f64>().unwrap_or(0.0) / 1024.0,
+                            total_gib: parts[4].parse::<f64>().unwrap_or(0.0) / 1024.0,
+                            util_pct: parts[5].parse().ok(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    gpus
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelInventory {
+    pub models_dir: Option<String>,
+    pub has_ref2va_int8: bool,
+    pub has_ref2va_w6a8: bool,
+    pub has_fl2va_int8: bool,
+    pub has_fl2va_w6a8: bool,
+    pub diffusion_files: Vec<String>,
+    pub lora_files: Vec<String>,
+    pub ref2v_turbo_4step: Option<String>,
+    pub fl2v_turbo_4step: Option<String>,
+    pub fl2v_turbo_8step: Option<String>,
+}
+
+impl ModelInventory {
+    pub fn scan(cfg: &AppConfig) -> Self {
+        let mut inv = Self {
+            models_dir: cfg.models_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+            has_ref2va_int8: false,
+            has_ref2va_w6a8: false,
+            has_fl2va_int8: false,
+            has_fl2va_w6a8: false,
+            diffusion_files: Vec::new(),
+            lora_files: Vec::new(),
+            ref2v_turbo_4step: None,
+            fl2v_turbo_4step: None,
+            fl2v_turbo_8step: None,
+        };
+        let Some(ref mdir) = cfg.models_dir else {
+            return inv;
+        };
+        if let Ok(rd) = fs::read_dir(mdir.join("diffusion_models")) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("safetensors") {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let low = name.to_ascii_lowercase();
+                    if low == "minimax_h3_ref2va_pruned_int8_convrot.safetensors" {
+                        inv.has_ref2va_int8 = true;
+                    } else if low == "minimax_h3_ref2va_pruned_w6a8.safetensors" {
+                        inv.has_ref2va_w6a8 = true;
+                    } else if low == "minimax_h3_fl2va_pruned_int8_convrot.safetensors" {
+                        inv.has_fl2va_int8 = true;
+                    } else if low == "minimax_h3_fl2va_pruned_w6a8.safetensors" {
+                        inv.has_fl2va_w6a8 = true;
+                    }
+                    inv.diffusion_files.push(name);
+                }
+            }
+        }
+        inv.diffusion_files.sort();
+        if let Ok(rd) = fs::read_dir(mdir.join("loras")) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("safetensors") {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let full = p.to_string_lossy().to_string();
+                    let low = name.to_ascii_lowercase();
+                    if low.contains("ref2v_turbo_4step") {
+                        inv.ref2v_turbo_4step = Some(full);
+                    } else if low.contains("fl2v_turbo_4step") {
+                        inv.fl2v_turbo_4step = Some(full);
+                    } else if low.contains("fl2v_turbo_8step") {
+                        inv.fl2v_turbo_8step = Some(full);
+                    }
+                    inv.lora_files.push(name);
+                }
+            }
+        }
+        inv.lora_files.sort();
+        inv
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert(
+            "models_dir".into(),
+            self.models_dir.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert("has_ref2va_int8".into(), JsonValue::Bool(self.has_ref2va_int8));
+        m.insert("has_ref2va_w6a8".into(), JsonValue::Bool(self.has_ref2va_w6a8));
+        m.insert("has_fl2va_int8".into(), JsonValue::Bool(self.has_fl2va_int8));
+        m.insert("has_fl2va_w6a8".into(), JsonValue::Bool(self.has_fl2va_w6a8));
+        m.insert(
+            "diffusion_files".into(),
+            JsonValue::Array(self.diffusion_files.iter().cloned().map(JsonValue::Str).collect()),
+        );
+        m.insert(
+            "lora_files".into(),
+            JsonValue::Array(self.lora_files.iter().cloned().map(JsonValue::Str).collect()),
+        );
+        m.insert(
+            "ref2v_turbo_4step".into(),
+            self.ref2v_turbo_4step.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "fl2v_turbo_4step".into(),
+            self.fl2v_turbo_4step.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "fl2v_turbo_8step".into(),
+            self.fl2v_turbo_8step.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        JsonValue::from_obj(m)
+    }
+}
+
+pub fn system_prompt_presets_json() -> JsonValue {
+    let presets = [
+        (
+            "none",
+            "なし（プロンプトのみ）",
+            "",
+        ),
+        (
+            "anime_tv",
+            "日本TVアニメ（セル画・高品質）",
+            "One single continuous TV-anime shot in Japanese anime cel style. Crisp thin clean line art, flat shadow cel shading, rich painted backgrounds, consistent character design, face, hair, and clothing throughout the entire shot. No cuts, no subtitles, no text overlays.",
+        ),
+        (
+            "anime_dialogue",
+            "アニメ会話・演技重視（カメラ安定）",
+            "One continuous Japanese TV-anime shot with a steady camera and natural character acting. Expressive eyes, subtle breathing, accurate lip sync and natural pauses, soft hair and fabric movement. Keep lighting, color palette, and character identity strictly consistent.",
+        ),
+        (
+            "anime_action",
+            "アニメアクション・カメラワーク重視",
+            "Dynamic Japanese anime shot with smooth cinematic camera motion, clear spatial continuity, crisp key-animation weight, natural motion blur only on fast limbs, consistent character proportions and background perspective. No jump cuts.",
+        ),
+        (
+            "cinematic_live",
+            "実写シネマティック（映画調・自然光）",
+            "Cinematic live-action film shot on 35mm lens, natural lighting, realistic skin texture and micro-expressions, shallow depth of field, smooth stabilized camera movement, physically accurate cloth and hair motion, coherent ambient soundscape. No cuts, no watermarks.",
+        ),
+        (
+            "cg_3d",
+            "3DCG / ゲームシネマティック",
+            "High-end 3D CG cinematic shot with physically based rendering, volumetric lighting, detailed textures, smooth keyframe-accurate character animation, stable camera framing, coherent environmental audio.",
+        ),
+        (
+            "painterly",
+            "イラスト・絵画調（ファンタジー）",
+            "Atmospheric painterly illustration brought to life in one continuous shot. Soft brushwork textures, warm dramatic lighting, gentle environmental motion such as drifting dust, wind, and light rays, preserving exact color harmony.",
+        ),
+    ];
+    JsonValue::Array(
+        presets
+            .iter()
+            .map(|(id, label, text)| {
+                let mut m = JsonValue::obj();
+                m.insert("id".into(), JsonValue::Str((*id).to_string()));
+                m.insert("label".into(), JsonValue::Str((*label).to_string()));
+                m.insert("text".into(), JsonValue::Str((*text).to_string()));
+                JsonValue::from_obj(m)
+            })
+            .collect(),
+    )
+}
+
+/// Align frame count to MiniMax H3 temporal grid (17k + 5), matching `pipeline::temporal_shape`.
+pub fn align_h3_frames(raw_frames: usize) -> usize {
+    if raw_frames <= 5 {
+        5
+    } else {
+        ((raw_frames - 5 + 16) / 17) * 17 + 5
+    }
+}
+
+pub struct ResolvedPlan {
+    pub model: String,
+    pub lora: String,
+    pub fl2va_mode: bool,
+    pub args: Vec<String>,
+    pub summary: String,
+    pub warning: Option<String>,
+}
+
+/// Resolve CLI arguments for `h3rust.exe generate` from a TakeRecord + ModelInventory.
+pub fn resolve_generation_plan(
+    cfg: &AppConfig,
+    inv: &ModelInventory,
+    proj: &ProjectData,
+    store: &ProjectStore,
+    take: &TakeRecord,
+    prompt_file_path: &Path,
+    out_prefix: &Path,
+    cancel_file: &Path,
+) -> Result<ResolvedPlan, String> {
+    let has_ref_videos = !take.assets.ref_videos.is_empty();
+    let has_ref_images = !take.assets.ref_images.is_empty();
+    let has_ref_audios = !take.assets.ref_audios.is_empty();
+    let has_any_ref = has_ref_videos || has_ref_images || has_ref_audios;
+    let has_keys = take.assets.first_key.is_some() || take.assets.last_key.is_some();
+    let use_cfg = take.cfg > 1.001;
+
+    let mut warning: Option<String> = None;
+    let is_manual = take.param_mode == "manual";
+    let mp = &take.manual_params;
+
+    // 1. Model selection (auto or manual)
+    let requested_model = if is_manual {
+        mp.get_str("model").unwrap_or("auto")
+    } else {
+        "auto"
+    };
+
+    let (model_arg, is_fl2va_model) = if requested_model != "auto" && !requested_model.is_empty() {
+        let low = requested_model.to_ascii_lowercase();
+        let fl = low.contains("fl2v");
+        let resolved = if requested_model == "ref2va"
+            || requested_model == "ref2va-w6a8"
+            || requested_model == "fl2va"
+            || requested_model == "fl2va-w6a8"
+            || Path::new(requested_model).is_absolute()
+        {
+            requested_model.to_string()
+        } else if let Some(ref mdir) = cfg.models_dir {
+            mdir.join("diffusion_models")
+                .join(requested_model)
+                .to_string_lossy()
+                .to_string()
+        } else {
+            requested_model.to_string()
+        };
+        (resolved, fl)
+    } else if has_any_ref {
+        if inv.has_ref2va_int8 {
+            ("ref2va".to_string(), false)
+        } else if inv.has_ref2va_w6a8 {
+            ("ref2va-w6a8".to_string(), false)
+        } else {
+            ("ref2va".to_string(), false)
+        }
+    } else {
+        // I2V / FL2V / T2V -> prefer FL2VA if installed, fallback to Ref2VA
+        if inv.has_fl2va_int8 {
+            ("fl2va".to_string(), true)
+        } else if inv.has_fl2va_w6a8 {
+            ("fl2va-w6a8".to_string(), true)
+        } else if inv.has_ref2va_int8 {
+            warning = Some("FL2VA モデル未検出のため Ref2VA モデルに自動フォールバックしました。".to_string());
+            ("ref2va".to_string(), false)
+        } else if inv.has_ref2va_w6a8 {
+            warning = Some("FL2VA モデル未検出のため Ref2VA-W6A8 モデルに自動フォールバックしました。".to_string());
+            ("ref2va-w6a8".to_string(), false)
+        } else {
+            ("ref2va".to_string(), false)
+        }
+    };
+
+    let fl2va_mode = if is_manual {
+        mp.get_bool("fl2va_mode").unwrap_or(is_fl2va_model && has_keys && !has_any_ref)
+    } else {
+        is_fl2va_model && has_keys && !has_any_ref
+    };
+
+    // 2. LoRA & schedule selection
+    let manual_lora = if is_manual {
+        mp.get_str("lora").unwrap_or("auto")
+    } else {
+        "auto"
+    };
+    let manual_lora_strength = mp.get_f64("lora_strength").unwrap_or(1.0);
+    let manual_lora_mode = mp.get_str("lora_mode").unwrap_or("comfy");
+
+    let mut lora_spec: Option<String> = None;
+    let mut lora_label = String::from("なし");
+
+    if manual_lora == "none" {
+        lora_spec = None;
+    } else if manual_lora != "auto" && !manual_lora.is_empty() {
+        let p = if Path::new(manual_lora).is_absolute() || manual_lora == "turbo" {
+            manual_lora.to_string()
+        } else if let Some(ref mdir) = cfg.models_dir {
+            mdir.join("loras").join(manual_lora).to_string_lossy().to_string()
+        } else {
+            manual_lora.to_string()
+        };
+        let suffix = if manual_lora_mode == "bypass" {
+            ":bypass"
+        } else if manual_lora_mode == "merge" {
+            ":merge"
+        } else {
+            ""
+        };
+        lora_label = Path::new(&p)
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or(&p)
+            .to_string();
+        lora_spec = Some(format!("{}:{:.2}{}", p, manual_lora_strength, suffix));
+    } else if !use_cfg {
+        // Auto LoRA when CFG == 1.0 (Turbo distilled)
+        let chosen = if is_fl2va_model {
+            if take.priority == "quality" && inv.fl2v_turbo_8step.is_some() {
+                inv.fl2v_turbo_8step.clone()
+            } else {
+                inv.fl2v_turbo_4step.clone().or_else(|| inv.ref2v_turbo_4step.clone())
+            }
+        } else {
+            inv.ref2v_turbo_4step.clone()
+        };
+        if let Some(lp) = chosen {
+            lora_label = Path::new(&lp)
+                .file_name()
+                .and_then(|x| x.to_str())
+                .unwrap_or(&lp)
+                .to_string();
+            lora_spec = Some(format!("{}:1.0", lp));
+        }
+    } else {
+        // CFG > 1.0 with negative prompt -> base model without CFG=1.0 distilled Turbo LoRA
+        lora_label = "なし (CFG>1.0ベース推論)".to_string();
+    }
+
+    let mut args: Vec<String> = Vec::new();
+    args.push("generate".into());
+    if !take.gpu_pci_bus.trim().is_empty() {
+        args.push("--pci-bus".into());
+        args.push(take.gpu_pci_bus.trim().to_string());
+    }
+    args.push("--id".into());
+    args.push(take.id.clone());
+    args.push("--model".into());
+    args.push(model_arg.clone());
+
+    if let Some(ref ls) = lora_spec {
+        args.push("--lora".into());
+        args.push(ls.clone());
+    }
+
+    args.push("--width".into());
+    args.push(take.width.to_string());
+    args.push("--height".into());
+    args.push(take.height.to_string());
+    args.push("--frames".into());
+    args.push(take.aligned_frames.to_string());
+    args.push("--fps".into());
+    args.push(take.fps.to_string());
+    args.push("--seed".into());
+    args.push(take.seed.to_string());
+    args.push("--cfg".into());
+    args.push(format!("{:.3}", take.cfg));
+
+    args.push("--prompt-file".into());
+    args.push(prompt_file_path.to_string_lossy().to_string());
+
+    if !take.negative_prompt.trim().is_empty() {
+        if !use_cfg {
+            warning = Some(
+                "ネガティブプロンプトが入力されていますが CFG=1.0 のため適用されません（有効にするには CFG > 1.0 を指定してください）。"
+                    .to_string(),
+            );
+        } else {
+            args.push("--negative-prompt".into());
+            args.push(take.negative_prompt.clone());
+        }
+    }
+
+    // Attach media assets
+    for aid in &take.assets.ref_images {
+        let (p, _) = store.asset_file_path(proj, aid)?;
+        args.push("--ref-image".into());
+        args.push(p.to_string_lossy().to_string());
+    }
+    for aid in &take.assets.ref_videos {
+        let (p, _) = store.asset_file_path(proj, aid)?;
+        args.push("--ref-video".into());
+        args.push(p.to_string_lossy().to_string());
+    }
+    for aid in &take.assets.ref_audios {
+        let (p, _) = store.asset_file_path(proj, aid)?;
+        args.push("--ref-audio".into());
+        args.push(p.to_string_lossy().to_string());
+    }
+    if let Some(ref aid) = take.assets.first_key {
+        let (p, _) = store.asset_file_path(proj, aid)?;
+        args.push("--first-key".into());
+        args.push(p.to_string_lossy().to_string());
+    }
+    if let Some(ref aid) = take.assets.last_key {
+        let (p, _) = store.asset_file_path(proj, aid)?;
+        args.push("--last-key".into());
+        args.push(p.to_string_lossy().to_string());
+    }
+    if fl2va_mode {
+        args.push("--fl2va-mode".into());
+    }
+
+    // Audio mode
+    if let Some(ref aid) = take.assets.audio {
+        let (p, _) = store.asset_file_path(proj, aid)?;
+        match take.audio_mode.as_str() {
+            "lock" => {
+                args.push("--lock-audio-wav".into());
+                args.push(p.to_string_lossy().to_string());
+            }
+            _ => {
+                args.push("--dialogue-wav".into());
+                args.push(p.to_string_lossy().to_string());
+            }
+        }
+    } else if take.audio_mode == "silence" {
+        args.push("--silence".into());
+    }
+
+    // 3. Schedule, attention, previz-scale, VAE INT8
+    let summary: String;
+    if is_manual {
+        let preset = mp.get_str("preset").unwrap_or("express3");
+        let sigmas = mp.get_str("sigmas").unwrap_or("").trim();
+        if !sigmas.is_empty() {
+            args.push("--sigmas".into());
+            args.push(sigmas.to_string());
+            if let Some(smp) = mp.get_str("sampler").filter(|s| !s.is_empty()) {
+                args.push("--sampler".into());
+                args.push(smp.to_string());
+            }
+        } else if preset == "custom" {
+            let steps = mp.get_u64("steps").unwrap_or(4).max(1);
+            let sampler = mp.get_str("sampler").unwrap_or("euler");
+            let scheduler = mp.get_str("scheduler").unwrap_or("simple");
+            args.push("--steps".into());
+            args.push(steps.to_string());
+            args.push("--sampler".into());
+            args.push(sampler.to_string());
+            args.push("--scheduler".into());
+            args.push(scheduler.to_string());
+        } else {
+            args.push("--preset".into());
+            args.push(preset.to_string());
+        }
+
+        let attn = mp.get_str("attn").unwrap_or("dense-fp8-hq");
+        match attn {
+            "dense-fp8" => args.push("--dense-fp8".into()),
+            "dense-fp8-hq" => args.push("--dense-fp8-hq".into()),
+            "exact" => {
+                args.push("--attn".into());
+                args.push("exact".into());
+            }
+            "sparse" => {
+                args.push("--attn".into());
+                args.push("sparse".into());
+                if let Some(tau) = mp.get_f64("sparse_tau") {
+                    args.push("--sparse-tau".into());
+                    args.push(format!("{:.2}", tau));
+                }
+            }
+            _ => args.push("--dense-fp8-hq".into()),
+        }
+
+        if has_ref_videos {
+            let ps = mp.get_f64("previz_scale").unwrap_or(0.5);
+            args.push("--previz-scale".into());
+            args.push(format!("{:.2}", ps));
+        }
+        if mp.get_bool("video_vae_int8").unwrap_or(true) {
+            args.push("--video-vae-int8".into());
+        } else {
+            args.push("--no-video-vae-int8".into());
+        }
+        if let Some(off) = mp.get_i64("offload_layers") {
+            if off >= 0 {
+                args.push("--offload-layers".into());
+                args.push(off.to_string());
+            }
+        }
+        if let Some(sv) = mp.get_f64("shift_video") {
+            args.push("--shift-video".into());
+            args.push(format!("{:.2}", sv));
+        }
+        if let Some(sa) = mp.get_f64("shift_audio") {
+            args.push("--shift-audio".into());
+            args.push(format!("{:.2}", sa));
+        }
+        summary = format!("マニュアル ({} / {} / attn={})", model_arg, lora_label, attn);
+    } else {
+        // Smart Auto Mode
+        if use_cfg {
+            let steps = match take.priority.as_str() {
+                "fastest" => 8,
+                "speed" => 12,
+                "quality" => 24,
+                _ => 16,
+            };
+            args.push("--steps".into());
+            args.push(steps.to_string());
+            args.push("--sampler".into());
+            args.push("euler".into());
+            args.push("--scheduler".into());
+            args.push("simple".into());
+            match take.priority.as_str() {
+                "fastest" => {
+                    args.push("--fp8-attn".into());
+                    args.push("--sparse-tau".into());
+                    args.push("0.85".into());
+                    args.push("--no-dense-first-step".into());
+                    args.push("--pv-skip".into());
+                    args.push("-9.0".into());
+                    if has_ref_videos {
+                        args.push("--previz-scale".into());
+                        args.push("0.5".into());
+                        args.push("--previz-band-sec".into());
+                        args.push("1.5".into());
+                    }
+                    args.push("--video-vae-int8".into());
+                }
+                "speed" => {
+                    args.push("--dense-fp8".into());
+                    if has_ref_videos {
+                        args.push("--previz-scale".into());
+                        args.push("0.5".into());
+                    }
+                    args.push("--video-vae-int8".into());
+                }
+                "quality" => {
+                    args.push("--dense-fp8-hq".into());
+                    if has_ref_videos {
+                        args.push("--previz-scale".into());
+                        args.push("0.75".into());
+                    }
+                    args.push("--no-video-vae-int8".into());
+                }
+                _ => {
+                    args.push("--dense-fp8-hq".into());
+                    if has_ref_videos {
+                        args.push("--previz-scale".into());
+                        args.push("0.5".into());
+                    }
+                    args.push("--video-vae-int8".into());
+                }
+            }
+            summary = format!(
+                "自動 [CFG {:.1} / {}段 / {} / {}]",
+                take.cfg, steps, model_arg, take.priority
+            );
+        } else if is_fl2va_model {
+            match take.priority.as_str() {
+                "fastest" => {
+                    args.push("--express3".into());
+                    args.push("--fp8-attn".into());
+                    args.push("--sparse-tau".into());
+                    args.push("0.85".into());
+                    args.push("--no-dense-first-step".into());
+                    args.push("--pv-skip".into());
+                    args.push("-9.0".into());
+                    args.push("--video-vae-int8".into());
+                    summary = format!("自動・最速 [{} / Express3 / 疎FP8++(tau=0.85) / INT8-VAE]", model_arg);
+                }
+                "speed" => {
+                    args.push("--express3".into());
+                    args.push("--dense-fp8".into());
+                    args.push("--video-vae-int8".into());
+                    summary = format!("自動・速度優先 [{} / Express3 / 密FP8++ / INT8-VAE]", model_arg);
+                }
+                "quality" => {
+                    if inv.fl2v_turbo_8step.is_some() {
+                        args.push("--preset".into());
+                        args.push("turbo8".into());
+                    } else {
+                        args.push("--preset".into());
+                        args.push("turbo4".into());
+                    }
+                    args.push("--dense-fp8-hq".into());
+                    args.push("--no-video-vae-int8".into());
+                    summary = format!("自動・品質優先 [{} / {} / FP8++HQ / FP16-VAE]", model_arg, lora_label);
+                }
+                _ => {
+                    args.push("--preset".into());
+                    args.push("turbo4".into());
+                    args.push("--dense-fp8-hq".into());
+                    args.push("--video-vae-int8".into());
+                    summary = format!("自動・バランス [{} / Turbo4 / FP8++HQ / INT8-VAE]", model_arg);
+                }
+            }
+        } else {
+            // Ref2VA
+            args.push("--express3".into());
+            match take.priority.as_str() {
+                "fastest" => {
+                    args.push("--fp8-attn".into());
+                    args.push("--sparse-tau".into());
+                    args.push("0.85".into());
+                    args.push("--no-dense-first-step".into());
+                    args.push("--pv-skip".into());
+                    args.push("-9.0".into());
+                    if has_ref_videos {
+                        args.push("--previz-scale".into());
+                        args.push("0.5".into());
+                        args.push("--previz-band-sec".into());
+                        args.push("1.5".into());
+                    }
+                    args.push("--video-vae-int8".into());
+                    summary = format!("自動・最速 [{} / Express3 / 疎FP8++(tau=0.85) / scale 0.5 / INT8-VAE]", model_arg);
+                }
+                "speed" => {
+                    args.push("--dense-fp8".into());
+                    if has_ref_videos {
+                        args.push("--previz-scale".into());
+                        args.push("0.5".into());
+                    }
+                    args.push("--video-vae-int8".into());
+                    summary = format!("自動・速度優先 [{} / Preset A / 密FP8++ / scale 0.5]", model_arg);
+                }
+                "quality" => {
+                    if has_ref_videos {
+                        args.push("--dense-fp8".into());
+                        args.push("--previz-scale".into());
+                        args.push("0.75".into());
+                        args.push("--video-vae-int8".into());
+                        summary = format!("自動・品質優先 [{} / Preset F / FP8++ / scale 0.75]", model_arg);
+                    } else {
+                        args.push("--dense-fp8-hq".into());
+                        args.push("--no-video-vae-int8".into());
+                        summary = format!("自動・品質優先 [{} / FP8++HQ / FP16-VAE]", model_arg);
+                    }
+                }
+                _ => {
+                    args.push("--dense-fp8-hq".into());
+                    if has_ref_videos {
+                        args.push("--previz-scale".into());
+                        args.push("0.5".into());
+                    }
+                    args.push("--video-vae-int8".into());
+                    summary = format!("自動・バランス [{} / Preset B / FP8++HQ / scale 0.5]", model_arg);
+                }
+            }
+        }
+    }
+
+    let _ = fs::create_dir_all(&cfg.cond_cache_dir);
+    args.push("--cond-cache-dir".into());
+    args.push(cfg.cond_cache_dir.to_string_lossy().to_string());
+    args.push("--cancel-file".into());
+    args.push(cancel_file.to_string_lossy().to_string());
+    args.push("--out".into());
+    args.push(out_prefix.to_string_lossy().to_string());
+
+    Ok(ResolvedPlan {
+        model: model_arg,
+        lora: lora_label,
+        fl2va_mode,
+        args,
+        summary,
+        warning,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct JobState {
+    pub job_id: String,
+    pub project_id: String,
+    pub take_id: String,
+    pub status: String, // running | done | failed | cancelled
+    pub phase: String,
+    pub progress_pct: u32,
+    pub elapsed_sec: f64,
+    pub logs: Vec<String>,
+    pub cancel_file: PathBuf,
+    pub error: Option<String>,
+}
+
+impl JobState {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("job_id".into(), JsonValue::Str(self.job_id.clone()));
+        m.insert("project_id".into(), JsonValue::Str(self.project_id.clone()));
+        m.insert("take_id".into(), JsonValue::Str(self.take_id.clone()));
+        m.insert("status".into(), JsonValue::Str(self.status.clone()));
+        m.insert("phase".into(), JsonValue::Str(self.phase.clone()));
+        m.insert("progress_pct".into(), JsonValue::Number(self.progress_pct as f64));
+        m.insert("elapsed_sec".into(), JsonValue::Number((self.elapsed_sec * 10.0).round() / 10.0));
+        m.insert(
+            "logs".into(),
+            JsonValue::Array(self.logs.iter().cloned().map(JsonValue::Str).collect()),
+        );
+        m.insert(
+            "error".into(),
+            self.error.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        JsonValue::from_obj(m)
+    }
+}
+
+pub struct JobManager {
+    pub jobs: Mutex<HashMap<String, JobState>>,
+}
+
+impl JobManager {
+    pub fn new() -> Self {
+        Self {
+            jobs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn has_running_job(&self) -> Option<String> {
+        let guard = self.jobs.lock().unwrap();
+        guard
+            .values()
+            .find(|j| j.status == "running")
+            .map(|j| j.job_id.clone())
+    }
+
+    pub fn list_jobs_json(&self) -> JsonValue {
+        let guard = self.jobs.lock().unwrap();
+        let mut list: Vec<&JobState> = guard.values().collect();
+        list.sort_by(|a, b| b.job_id.cmp(&a.job_id));
+        JsonValue::Array(list.into_iter().take(20).map(JobState::to_json).collect())
+    }
+
+    pub fn get_job_json(&self, job_id: &str) -> Option<JsonValue> {
+        let guard = self.jobs.lock().unwrap();
+        guard.get(job_id).map(JobState::to_json)
+    }
+
+    pub fn cancel_job(&self, job_id: &str) -> Result<(), String> {
+        let cancel_path = {
+            let mut guard = self.jobs.lock().unwrap();
+            let job = guard
+                .get_mut(job_id)
+                .ok_or_else(|| "job not found".to_string())?;
+            if job.status != "running" {
+                return Ok(());
+            }
+            job.phase = "キャンセル要求中（現在の層が完了次第停止）...".to_string();
+            job.cancel_file.clone()
+        };
+        fs::write(&cancel_path, b"cancel").map_err(|e| format!("write cancel file: {}", e))?;
+        Ok(())
+    }
+
+    pub fn spawn_generation(
+        self: &Arc<Self>,
+        cfg: Arc<AppConfig>,
+        store: Arc<Mutex<ProjectStore>>,
+        project_id: String,
+        take_id: String,
+        args: Vec<String>,
+        out_prefix: PathBuf,
+        cancel_file: PathBuf,
+    ) -> Result<String, String> {
+        if !cfg.h3rust_exe.is_file() {
+            return Err(format!(
+                "h3rust.exe が見つかりません: {}（.env の H3RUST_EXE を確認してください）",
+                cfg.h3rust_exe.display()
+            ));
+        }
+
+        let job_id = crate::store::make_unique_id("job");
+        {
+            let mut guard = self.jobs.lock().unwrap();
+            guard.insert(
+                job_id.clone(),
+                JobState {
+                    job_id: job_id.clone(),
+                    project_id: project_id.clone(),
+                    take_id: take_id.clone(),
+                    status: "running".to_string(),
+                    phase: "h3rust.exe 起動中...".to_string(),
+                    progress_pct: 2,
+                    elapsed_sec: 0.0,
+                    logs: vec![format!("> {} {}", cfg.h3rust_exe.display(), args.join(" "))],
+                    cancel_file: cancel_file.clone(),
+                    error: None,
+                },
+            );
+        }
+
+        let mgr = Arc::clone(self);
+        let jid = job_id.clone();
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let mut cmd = Command::new(&cfg.h3rust_exe);
+            cmd.args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(ref mdir) = cfg.models_dir {
+                cmd.env("H3_MODELS_DIR", mdir);
+            }
+            if let Some(parent) = cfg.h3rust_exe.parent() {
+                cmd.current_dir(parent);
+            }
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = format!("h3rust.exe 起動失敗: {}", e);
+                    mgr.finish_job(&store, &jid, &project_id, &take_id, "failed", Some(msg), t0.elapsed().as_secs_f64(), &cfg, &out_prefix);
+                    return;
+                }
+            };
+
+            // Drain stderr on a helper thread
+            let stderr_mgr = Arc::clone(&mgr);
+            let stderr_jid = jid.clone();
+            let stderr_handle = child.stderr.take().map(|se| {
+                thread::spawn(move || {
+                    let reader = BufReader::new(se);
+                    for line in reader.lines().map_while(Result::ok) {
+                        stderr_mgr.push_log(&stderr_jid, format!("[stderr] {}", line), t0.elapsed().as_secs_f64());
+                    }
+                })
+            });
+
+            if let Some(so) = child.stdout.take() {
+                let reader = BufReader::new(so);
+                for line in reader.lines().map_while(Result::ok) {
+                    mgr.push_log(&jid, line, t0.elapsed().as_secs_f64());
+                }
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+
+            let exit = child.wait();
+            let elapsed = t0.elapsed().as_secs_f64();
+            let was_cancelled = cancel_file.is_file();
+            let _ = fs::remove_file(&cancel_file);
+
+            match exit {
+                Ok(st) if st.success() => {
+                    mgr.finish_job(&store, &jid, &project_id, &take_id, "done", None, elapsed, &cfg, &out_prefix);
+                }
+                Ok(_) if was_cancelled => {
+                    mgr.finish_job(
+                        &store,
+                        &jid,
+                        &project_id,
+                        &take_id,
+                        "cancelled",
+                        Some("ユーザーによりキャンセルされました".to_string()),
+                        elapsed,
+                        &cfg,
+                        &out_prefix,
+                    );
+                }
+                Ok(st) => {
+                    mgr.finish_job(
+                        &store,
+                        &jid,
+                        &project_id,
+                        &take_id,
+                        "failed",
+                        Some(format!("h3rust.exe が終了コード {:?} で終了しました", st.code())),
+                        elapsed,
+                        &cfg,
+                        &out_prefix,
+                    );
+                }
+                Err(e) => {
+                    mgr.finish_job(
+                        &store,
+                        &jid,
+                        &project_id,
+                        &take_id,
+                        "failed",
+                        Some(format!("プロセス待機エラー: {}", e)),
+                        elapsed,
+                        &cfg,
+                        &out_prefix,
+                    );
+                }
+            }
+        });
+
+        Ok(job_id)
+    }
+
+    fn push_log(&self, job_id: &str, line: String, elapsed: f64) {
+        let mut guard = self.jobs.lock().unwrap();
+        let Some(job) = guard.get_mut(job_id) else {
+            return;
+        };
+        job.elapsed_sec = elapsed;
+        // Parse progress milestones from h3rust stdout
+        if line.contains("[Phase 1a]") {
+            job.phase = "Phase 1: メディアエンコード中...".into();
+            job.progress_pct = job.progress_pct.max(8);
+        } else if line.contains("[Phase 1b]") {
+            job.phase = "Phase 1: Qwen3-VL プロンプト処理中...".into();
+            job.progress_pct = job.progress_pct.max(15);
+        } else if line.contains("[Phase 1] Done") {
+            job.phase = "Phase 2: DiT モデル読み込み中...".into();
+            job.progress_pct = job.progress_pct.max(22);
+        } else if line.contains("Sampling ") {
+            job.phase = "Phase 2: DiT サンプリング開始...".into();
+            job.progress_pct = job.progress_pct.max(28);
+        } else if let Some(pos) = line.find("step ") {
+            // e.g. "step 2/4 (sigma ..."
+            let rest = &line[pos + 5..];
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Some((a, b)) = tok.split_once('/') {
+                    if let (Ok(cur), Ok(tot)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                        if tot > 0 {
+                            job.phase = format!("Phase 2: DiT ステップ {}/{} 完了", cur, tot);
+                            let pct = 28 + (cur * 54) / tot;
+                            job.progress_pct = job.progress_pct.max(pct.min(82));
+                        }
+                    }
+                }
+            }
+        } else if line.contains("[Phase 3]") {
+            job.phase = "Phase 3: VAE デコード・動画書き出し中...".into();
+            job.progress_pct = job.progress_pct.max(86);
+        } else if line.contains("Exported BT.709") {
+            job.phase = "書き出し完了・サムネイル作成中...".into();
+            job.progress_pct = job.progress_pct.max(96);
+        }
+        job.logs.push(line);
+        if job.logs.len() > 400 {
+            let drop_n = job.logs.len() - 400;
+            job.logs.drain(0..drop_n);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_job(
+        &self,
+        store: &Arc<Mutex<ProjectStore>>,
+        job_id: &str,
+        project_id: &str,
+        take_id: &str,
+        status: &str,
+        error: Option<String>,
+        elapsed: f64,
+        cfg: &AppConfig,
+        out_prefix: &Path,
+    ) {
+        let preview_name = format!("{}_preview_8bit420.mp4", take_id);
+        let master_name = format!("{}_master_10bit444.mp4", take_id);
+        let wav_name = format!("{}.wav", take_id);
+        let thumb_name = format!("{}_thumb.jpg", take_id);
+
+        let odir = out_prefix.parent().unwrap_or_else(|| Path::new("."));
+        let has_preview = odir.join(&preview_name).is_file();
+        let has_master = odir.join(&master_name).is_file();
+        let has_wav = odir.join(&wav_name).is_file();
+
+        let mut has_thumb = false;
+        if status == "done" {
+            let thumb_src = if has_preview {
+                Some(odir.join(&preview_name))
+            } else if has_master {
+                Some(odir.join(&master_name))
+            } else {
+                None
+            };
+            if let Some(src) = thumb_src {
+                let dst = odir.join(&thumb_name);
+                if crate::media::make_thumbnail(cfg, &src, &dst).is_ok() {
+                    has_thumb = dst.is_file();
+                }
+            }
+        }
+
+        // Update persisted ProjectData
+        if let Ok(st) = store.lock() {
+            if let Ok(mut proj) = st.load_project(project_id) {
+                let mut target_cut_id = String::new();
+                for t in &mut proj.takes {
+                    if t.id == take_id {
+                        t.status = status.to_string();
+                        t.elapsed_sec = (elapsed * 10.0).round() / 10.0;
+                        t.error = error.clone();
+                        if has_preview {
+                            t.video_preview = Some(preview_name.clone());
+                        }
+                        if has_master {
+                            t.video_master = Some(master_name.clone());
+                        }
+                        if has_wav {
+                            t.audio_wav = Some(wav_name.clone());
+                        }
+                        if has_thumb {
+                            t.thumb = Some(thumb_name.clone());
+                        }
+                        target_cut_id = t.cut_id.clone();
+                        break;
+                    }
+                }
+                if status == "done" && !target_cut_id.is_empty() {
+                    if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == target_cut_id) {
+                        cut.active_take_id = Some(take_id.to_string());
+                    }
+                }
+                let _ = st.save_project(&proj);
+            }
+        }
+
+        let mut guard = self.jobs.lock().unwrap();
+        if let Some(job) = guard.get_mut(job_id) {
+            job.status = status.to_string();
+            job.elapsed_sec = elapsed;
+            job.error = error;
+            job.progress_pct = if status == "done" { 100 } else { job.progress_pct };
+            job.phase = match status {
+                "done" => format!("完了 ({:.1}秒)", elapsed),
+                "cancelled" => "キャンセル済み".to_string(),
+                _ => "エラー終了".to_string(),
+            };
+        }
+    }
+}

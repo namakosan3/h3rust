@@ -1,0 +1,2443 @@
+#![allow(dead_code)]
+
+use crate::cond_cache;
+use crate::cuda_mem::{GpuBuf, GpuContext};
+use crate::dit::{
+    AUDIO_COND_TIMESTEP, DitAttentionMode, KeyframeCond, LoraMode, LoraSpec, MiniMaxH3Dit,
+    PackedLayout, RefBlock, VISUAL_COND_TIMESTEP, pack_audio, patchify_video,
+};
+use crate::ffi::{self, cuda_check};
+use crate::io_media::{
+    DualFfmpegPipe, load_audio_stereo_32khz, load_image_rgb_f32, load_video_rgb_f32_fps,
+    make_silence_stereo_32khz, probe_image_size, write_wav_stereo_16bit,
+};
+use crate::json::{self, JsonValue};
+use crate::qwen3vl::{PromptSegment, Qwen3VL32B, VisionBlockInput};
+use crate::safetensors::{BackgroundRamPreload, PinnedRingLoader};
+use crate::sampler::{self, SeedRng, TorchCpuRng};
+use crate::tokenizer::QwenTokenizer;
+use crate::vae_audio::AudioVae;
+use crate::vae_video::VideoVae;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+pub const DEFAULT_COMFY_MODELS_ROOT: &str =
+    r"D:\AI\MiniMax-H3\ComfyUI_windows_portable\ComfyUI\models";
+pub const DEFAULT_TOKENIZER_DIR: &str =
+    r"D:\AI\ComfyUI-h3test\ComfyUI_windows_portable\ComfyUI\comfy\text_encoders\qwen25_tokenizer";
+pub const DEFAULT_TURBO_LORA_FILENAME: &str =
+    "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors";
+
+/// Resolve models root directory with portable-first precedence:
+/// 1. `H3_MODELS_DIR` env var (if set and non-empty)
+/// 2. `<exe_dir>\models` (if directory exists — created by `setup_h3rust.bat`)
+/// 3. Legacy workstation default (`DEFAULT_COMFY_MODELS_ROOT`)
+pub fn resolve_models_root() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("H3_MODELS_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let portable = dir.join("models");
+            if portable.is_dir() {
+                return portable;
+            }
+        }
+    }
+    PathBuf::from(DEFAULT_COMFY_MODELS_ROOT)
+}
+
+/// Resolve Qwen tokenizer directory (`vocab.json` + `merges.txt`):
+/// 1. `H3_TOKENIZER_DIR` env var (if set and non-empty)
+/// 2. `<exe_dir>\models\tokenizer` (if `vocab.json` exists)
+/// 3. `<models_root>\tokenizer` (if `vocab.json` exists)
+/// 4. Legacy workstation default (`DEFAULT_TOKENIZER_DIR`)
+pub fn resolve_tokenizer_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("H3_TOKENIZER_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("models").join("tokenizer");
+            if p.join("vocab.json").is_file() {
+                return p;
+            }
+        }
+    }
+    let mr = resolve_models_root().join("tokenizer");
+    if mr.join("vocab.json").is_file() {
+        return mr;
+    }
+    PathBuf::from(DEFAULT_TOKENIZER_DIR)
+}
+
+/// "H3 Express Sigmas, 3 calls" (ManualSigmas + euler): shift 12 turbo schedule in 3 model calls.
+pub const EXPRESS3_SIGMAS: [f64; 4] = [1.0, 0.96, 0.706, 0.0];
+
+pub fn parse_sigmas_str(s: &str) -> Result<Vec<f64>, String> {
+    let mut out = Vec::new();
+    for part in s.split(|c: char| c == ',' || c.is_whitespace()) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let v: f64 = p
+            .parse()
+            .map_err(|_| format!("invalid sigma value '{}' in '{}'", p, s))?;
+        out.push(v);
+    }
+    if out.len() < 2 {
+        return Err(format!("manual sigmas needs at least 2 values, got '{}'", s));
+    }
+    Ok(out)
+}
+
+const CANVAS_MULTIPLE: usize = 32;
+const BASE_SHORT_EDGE: f64 = 768.0;
+const MAX_PIXELS: f64 = 768.0 * 1344.0;
+const REF_IMAGE_SHORT_EDGE: f64 = 2048.0;
+
+pub fn align_frame_count(n: usize) -> usize {
+    let mut f = n.max(5);
+    while f % 17 != 5 {
+        f += 1;
+    }
+    f
+}
+
+pub fn align_frame_count_down(n: usize) -> usize {
+    if n < 5 {
+        return 5;
+    }
+    let mut f = n;
+    while f % 17 != 5 {
+        f -= 1;
+    }
+    f
+}
+
+pub fn video_latent_t(frame_count: usize) -> usize {
+    if frame_count <= 5 {
+        2
+    } else {
+        ((frame_count - 5) / 17) * 5 + 2
+    }
+}
+
+pub fn temporal_shape(length: usize, fps: usize) -> (usize, usize, usize) {
+    let frame_count = align_frame_count(length);
+    let duration = frame_count as f64 / fps as f64;
+    let lat_t = video_latent_t(frame_count);
+    let aud_t = (duration * 40.0).round() as usize;
+    (frame_count, lat_t, aud_t)
+}
+
+pub fn adapt_canvas(width: usize, height: usize) -> (usize, usize) {
+    let ratio = width as f64 / height as f64;
+    let (mut nom_w, mut nom_h) = if ratio >= 1.0 {
+        (BASE_SHORT_EDGE * ratio, BASE_SHORT_EDGE)
+    } else {
+        (BASE_SHORT_EDGE, BASE_SHORT_EDGE / ratio)
+    };
+    if nom_w * nom_h > MAX_PIXELS {
+        let s = (MAX_PIXELS / (nom_w * nom_h)).sqrt();
+        nom_w *= s;
+        nom_h *= s;
+    }
+    let cw = CANVAS_MULTIPLE.max((nom_w / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+    let ch = CANVAS_MULTIPLE.max((nom_h / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+    (cw, ch)
+}
+
+pub fn resolve_model_path(spec: &str) -> String {
+    let root = resolve_models_root();
+    let dm = root.join("diffusion_models");
+    match spec {
+        "ref2va" | "r2v" => {
+            let i8 = dm.join("minimax_h3_ref2va_pruned_int8_convrot.safetensors");
+            let w6 = dm.join("minimax_h3_ref2va_pruned_w6a8.safetensors");
+            if i8.is_file() || !w6.is_file() {
+                i8.to_string_lossy().to_string()
+            } else {
+                w6.to_string_lossy().to_string()
+            }
+        }
+        "ref2va-w6a8" | "r2v-w6a8" => dm
+            .join("minimax_h3_ref2va_pruned_w6a8.safetensors")
+            .to_string_lossy()
+            .to_string(),
+        "fl2va" | "i2v" | "t2va" => {
+            let i8 = dm.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors");
+            let w6 = dm.join("minimax_h3_fl2va_pruned_w6a8.safetensors");
+            if i8.is_file() || !w6.is_file() {
+                i8.to_string_lossy().to_string()
+            } else {
+                w6.to_string_lossy().to_string()
+            }
+        }
+        "fl2va-w6a8" | "i2v-w6a8" => dm
+            .join("minimax_h3_fl2va_pruned_w6a8.safetensors")
+            .to_string_lossy()
+            .to_string(),
+        other => {
+            if Path::new(other).is_file() {
+                other.to_string()
+            } else {
+                let candidate = dm.join(other);
+                if candidate.is_file() {
+                    candidate.to_string_lossy().to_string()
+                } else {
+                    other.to_string()
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ModelPaths {
+    pub dit_path: String,
+    pub qwen_path: String,
+    pub video_vae_path: String,
+    pub audio_vae_path: String,
+    pub tokenizer_dir: String,
+}
+
+impl Default for ModelPaths {
+    fn default() -> Self {
+        let root = resolve_models_root();
+        Self {
+            dit_path: resolve_model_path("ref2va"),
+            qwen_path: root
+                .join("text_encoders")
+                .join("qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")
+                .to_string_lossy()
+                .to_string(),
+            video_vae_path: root
+                .join("vae")
+                .join("minimax_h3_video_vae_fp16.safetensors")
+                .to_string_lossy()
+                .to_string(),
+            audio_vae_path: root
+                .join("vae")
+                .join("minimax_h3_audio_vae_fp32.safetensors")
+                .to_string_lossy()
+                .to_string(),
+            tokenizer_dir: resolve_tokenizer_dir().to_string_lossy().to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fp8PvMode {
+    /// Hybrid default: Step 0 (Dense coarse layout) uses INT8-QK + FP8-PV + PV-Skip; detail steps (2+) use exact BF16-PV (no PV-Skip).
+    Step0Only,
+    /// All steps use INT8-QK + FP8-PV (FP32 acc) + PV-Skip.
+    All,
+    /// All steps use exact INT8-QK + BF16-PV (highest fidelity).
+    Off,
+    /// All steps use SageAttention2++ FP8-QK + FP8-PV with FP16 TensorCore acc + 2-level FP32 acc (mma_fp8.mma_fp8, 2x+ faster Dense!).
+    Fp8QkPv,
+    /// Hybrid Dense HQ: Steps 0..N-2 use mma_fp8.mma_fp8 (fast), and the final detail step uses exact INT8-QK + BF16-PV (crisp edges!).
+    Fp8QkPvDetailBf16,
+}
+
+#[derive(Clone)]
+pub struct CutRequest {
+    pub id: String,
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    pub width: usize,
+    pub height: usize,
+    pub frames: usize,
+    pub fps: usize,
+    pub seed: u64,
+    pub steps: usize,
+    pub sampler: String,
+    pub scheduler: String,
+    /// Optional explicit ManualSigmas schedule (e.g. Express 3: [1.0, 0.96, 0.706, 0.0]).
+    pub manual_sigmas: Option<Vec<f64>>,
+    pub cfg: f32,
+    pub shift_video: f64,
+    pub shift_audio: f64,
+    pub denoise: f64,
+    pub visual_cond_noise_aug: f64, // ComfyUI VISUAL_COND_TIMESTEP = 0.999 (1.0 disables noise aug)
+    pub audio_cond_noise_aug: f64,  // ComfyUI AUDIO_COND_TIMESTEP = 1.0 (1.0 disables noise aug)
+    pub ref_image_size: String, // "match" or "max"
+    pub is_fl2va_mode: bool,    // if true and no refs, first/last keyframes also enter Qwen as <Picture 1>/<Picture 2>
+    // User's 4 Ref2VA inputs:
+    pub ref_videos: Vec<String>,              // up to 3 gray previz videos (24fps, 17k+5, <= 140/141 frames)
+    pub ref_video_audios: Vec<(usize, String)>, // (1-based ref_video index, audio path)
+    pub ref_images: Vec<String>,              // up to 9 images (character full/face, room, start key)
+    pub first_key: Option<String>,            // frame 0 anchor (AddGuide)
+    pub last_key: Option<String>,             // optional frame -1 anchor (AddGuide)
+    pub guide_keys: Vec<(isize, String)>,     // repeatable arbitrary (frame_idx, path) keyframes (AddGuide; negative resolves from end)
+    pub dialogue_wav: Option<String>,         // dialogue audio anchored at frame 0 (AddGuide)
+    pub lock_audio_wav: Option<String>,       // locked target audio latent (EP07H3LockAudio: noise_mask=0, t_a=1.0)
+    pub ref_audios: Vec<String>,              // optional standalone reference audio (up to 3)
+    pub silence: bool,                        // non-dialogue cut -> anchor silence at frame 0 so mouth stays closed!
+    // Attention & output controls:
+    pub use_sparse_attn: bool,
+    pub sparse_tau: f32,
+    pub dense_head_blocks: usize,
+    /// Run step 0 (sigma=1.0) with dense INT8 SageAttention and later steps sparse (matching start_percent=0.1).
+    pub dense_first_step: bool,
+    /// FP8 (E4M3) PV TensorCore mode (default: Fp8QkPvDetailBf16 = FP8++ early steps + exact INT8-QK/BF16-PV final step).
+    pub fp8_pv_mode: Fp8PvMode,
+    /// SpargeAttn dynamic PV-Skip threshold in log2 softmax space (default: -1000.0 disabled; e.g. -10.0 enables for INT8-QK/FP8-PV).
+    pub pv_skip_log2: f32,
+    /// Option 3A Previz Temporal-Band half-width in seconds (default: 0.0 disabled for Dense; e.g. 2.0 for sparse steps).
+    pub previz_band_sec: f32,
+    /// Spatial scale factor for `--ref-video` previz encoding (default: 0.5 = half W/H for ~2.5x faster DiT while keeping all frames; 1.0 = native).
+    pub previz_scale: f32,
+    /// W8A8 CUTLASS INT8 Video VAE ViT3D decoder acceleration (default: true = ~2x faster, PSNR 51.78 dB; `--no-video-vae-int8` forces exact FP16).
+    pub video_vae_int8: bool,
+    /// Use ComfyUI/PyTorch-exact CPU MT19937 RNG (`TorchCpuRng`) for initial Gaussian noise (default: true).
+    pub use_torch_rng: bool,
+    /// Optional disk cache directory for Phase 1 conditioning (PreparedCut + per-asset media latents).
+    pub cond_cache_dir: Option<String>,
+    pub out_prefix: String,
+    pub export_preview: bool,
+    // Verification / debugging hooks:
+    pub init_noise_v_path: Option<String>,
+    pub init_noise_a_path: Option<String>,
+    pub dump_latent_dir: Option<String>,
+    pub skip_decode: bool,
+}
+
+impl CutRequest {
+    pub fn apply_preset(&mut self, preset: &str) -> Result<(), String> {
+        match preset.to_ascii_lowercase().as_str() {
+            "express3" | "e3" | "express" => {
+                self.manual_sigmas = Some(EXPRESS3_SIGMAS.to_vec());
+                self.steps = 3;
+                self.sampler = "euler".to_string();
+                self.scheduler = "manual".to_string();
+                self.cfg = 1.0;
+                self.shift_video = 12.0;
+                self.shift_audio = 3.0;
+                Ok(())
+            }
+            "turbo4" | "4" => {
+                self.manual_sigmas = None;
+                self.steps = 4;
+                self.sampler = "res_multistep".to_string();
+                self.scheduler = "simple".to_string();
+                self.cfg = 1.0;
+                Ok(())
+            }
+            "turbo8" | "8" => {
+                self.manual_sigmas = None;
+                self.steps = 8;
+                self.sampler = "res_multistep".to_string();
+                self.scheduler = "simple".to_string();
+                self.cfg = 1.0;
+                Ok(())
+            }
+            other => Err(format!(
+                "unknown preset '{}' (supported: express3, turbo4, turbo8)",
+                other
+            )),
+        }
+    }
+}
+
+impl Default for CutRequest {
+    fn default() -> Self {
+        Self {
+            id: "cut_001".to_string(),
+            prompt: String::new(),
+            negative_prompt: None,
+            width: 1280,
+            height: 704,
+            frames: 124,
+            fps: 24,
+            seed: 42,
+            // Default: Express 3-step (ManualSigmas [1.0, 0.96, 0.706, 0.0] + euler)
+            steps: 3,
+            sampler: "euler".to_string(),
+            scheduler: "manual".to_string(),
+            manual_sigmas: Some(EXPRESS3_SIGMAS.to_vec()),
+            cfg: 1.0,
+            shift_video: 12.0,
+            shift_audio: 3.0,
+            denoise: 1.0,
+            visual_cond_noise_aug: VISUAL_COND_TIMESTEP,
+            audio_cond_noise_aug: AUDIO_COND_TIMESTEP,
+            ref_image_size: "match".to_string(),
+            is_fl2va_mode: false,
+            ref_videos: Vec::new(),
+            ref_video_audios: Vec::new(),
+            ref_images: Vec::new(),
+            first_key: None,
+            last_key: None,
+            guide_keys: Vec::new(),
+            dialogue_wav: None,
+            lock_audio_wav: None,
+            ref_audios: Vec::new(),
+            silence: false,
+            // Default: Preset B (Quality-first production: --dense-fp8-hq --previz-scale 0.5 --video-vae-int8)
+            use_sparse_attn: true,
+            sparse_tau: 0.0,
+            dense_head_blocks: 32,
+            dense_first_step: true,
+            fp8_pv_mode: Fp8PvMode::Fp8QkPvDetailBf16,
+            pv_skip_log2: -1000.0,
+            previz_band_sec: 0.0,
+            previz_scale: 0.5,
+            video_vae_int8: true,
+            use_torch_rng: true,
+            cond_cache_dir: std::env::var("H3_COND_CACHE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            out_prefix: "output/h3_cut".to_string(),
+            export_preview: true,
+            init_noise_v_path: None,
+            init_noise_a_path: None,
+            dump_latent_dir: None,
+            skip_decode: false,
+        }
+    }
+}
+
+/// Prepared conditioning payload in CPU RAM (zero disk I/O between phases!).
+struct PreparedCut {
+    req: CutRequest,
+    frame_count: usize,
+    latent_t: usize,
+    lat_h: usize,
+    lat_w: usize,
+    audio_t: usize,
+    /// Qwen3-VL layer-50 BF16 bytes [text_len * 5120 * 2]
+    qwen_pos_bf16: Vec<u8>,
+    text_len_pos: usize,
+    tags_pos: Vec<i32>,
+    /// Optional negative prompt conditioning when cfg > 1.0
+    qwen_neg_bf16: Option<Vec<u8>>,
+    text_len_neg: usize,
+    tags_neg: Vec<i32>,
+    keyframes: Vec<KeyframeCond>,
+    refs: Vec<RefBlock>,
+    cond_video_rows: Vec<f32>,
+    cond_audio_rows: Vec<f32>,
+    locked_audio_latent: Option<Vec<f32>>,
+}
+
+struct SampledCut {
+    req: CutRequest,
+    frame_count: usize,
+    latent_t: usize,
+    lat_h: usize,
+    lat_w: usize,
+    audio_t: usize,
+    video_latent: Vec<f32>, // [24, latent_t, lat_h, lat_w]
+    audio_latent: Vec<f32>, // [32, 2, audio_t] (unscaled, ready for AudioVae::decode)
+}
+
+#[derive(Default)]
+struct ConditionCache {
+    /// Cached encoded ref images: key = (path, target_w, target_h) -> (latent [24,1,lh,lw], rgb_hwc)
+    ref_images: HashMap<(String, usize, usize), (Vec<f32>, Vec<f32>)>,
+    /// Cached encoded keyframe images: key = (path, target_w, target_h, cover_crop) -> (latent [24,1,lh,lw], rgb_hwc)
+    keyframes: HashMap<(String, usize, usize, bool), (Vec<f32>, Vec<f32>)>,
+    /// Cached encoded silence audio latent: key = audio_t -> [32, 2, audio_t]
+    silence_audio: HashMap<usize, Vec<f32>>,
+}
+
+fn read_f32_bin(path: &str) -> Result<Vec<f32>, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {}", path, e))?;
+    if bytes.len() % 4 != 0 {
+        return Err(format!("{} byte len not multiple of 4", path));
+    }
+    let mut out = vec![0.0f32; bytes.len() / 4];
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, bytes.len());
+    }
+    Ok(out)
+}
+
+fn write_f32_bin(path: &Path, data: &[f32]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {:?}: {}", parent, e))?;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+    fs::write(path, bytes).map_err(|e| format!("write {:?}: {}", path, e))
+}
+
+fn resolve_guide_frame_idx(frame_idx: isize, frame_count: usize) -> Result<usize, String> {
+    let resolved = if frame_idx >= 0 {
+        frame_idx
+    } else {
+        frame_count as isize + frame_idx
+    };
+    if resolved < 0 || resolved >= frame_count as isize {
+        return Err(format!(
+            "--guide-key frame_idx {} is outside the video's {} frames",
+            frame_idx, frame_count
+        ));
+    }
+    Ok(resolved as usize)
+}
+
+fn apply_cond_noise_aug(rows: &mut [f32], aug: f64, seed: u64) {
+    if aug < 1.0 && !rows.is_empty() {
+        let mut rng = TorchCpuRng::new(seed);
+        let noise = rng.randn_vec(rows.len());
+        let a = aug as f32;
+        let b = (1.0 - aug) as f32;
+        for (r, &n) in rows.iter_mut().zip(noise.iter()) {
+            *r = a * *r + b * n;
+        }
+    }
+}
+
+fn validate_cut(req: &CutRequest) -> Result<(), String> {
+    if req.width % 32 != 0 || req.height % 32 != 0 {
+        return Err(format!(
+            "Resolution {}x{} must be a multiple of 32",
+            req.width, req.height
+        ));
+    }
+    if req.ref_videos.len() > 3 {
+        return Err(format!(
+            "Too many ref_videos ({} > max 3)",
+            req.ref_videos.len()
+        ));
+    }
+    if req.ref_images.len() > 9 {
+        return Err(format!(
+            "Too many ref_images ({} > max 9)",
+            req.ref_images.len()
+        ));
+    }
+    if req.ref_audios.len() > 3 {
+        return Err(format!(
+            "Too many ref_audios ({} > max 3)",
+            req.ref_audios.len()
+        ));
+    }
+    if req.lock_audio_wav.is_some() && (req.silence || req.dialogue_wav.is_some()) {
+        return Err(
+            "--lock-audio-wav cannot be combined with --silence or --dialogue-wav".to_string(),
+        );
+    }
+    let frame_count = align_frame_count(req.frames);
+    for &(f_idx, _) in &req.guide_keys {
+        resolve_guide_frame_idx(f_idx, frame_count)?;
+    }
+    Ok(())
+}
+
+struct MediaPreparedCut {
+    req: CutRequest,
+    frame_count: usize,
+    latent_t: usize,
+    lat_h: usize,
+    lat_w: usize,
+    audio_t: usize,
+    prompt_segments: Vec<PromptSegment>,
+    keyframes: Vec<KeyframeCond>,
+    refs: Vec<RefBlock>,
+    cond_video_rows: Vec<f32>,
+    cond_audio_rows: Vec<f32>,
+    locked_audio_latent: Option<Vec<f32>>,
+}
+
+/// Pre-patchify condition video rows and pack condition audio rows in exact PackedLayout order,
+/// applying ComfyUI-matching per-condition noise augmentation (each condition restarts the same RNG stream).
+fn build_cond_rows(
+    keyframes: &[KeyframeCond],
+    refs: &[RefBlock],
+    vis_aug: f64,
+    aud_aug: f64,
+    seed: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    let vis_seed = seed;
+    let aud_seed = seed.wrapping_add(1);
+    let mut cond_video_rows: Vec<f32> = Vec::new();
+    let mut cond_audio_rows: Vec<f32> = Vec::new();
+    for kf in keyframes {
+        if let Some((ref z, vt, lh, lw)) = kf.video_latent {
+            let mut rows = patchify_video(z, vt, lh, lw);
+            apply_cond_noise_aug(&mut rows, vis_aug, vis_seed);
+            cond_video_rows.extend_from_slice(&rows);
+        }
+        if let Some((ref az, rt)) = kf.audio_latent {
+            let mut rows = pack_audio(az, rt);
+            apply_cond_noise_aug(&mut rows, aud_aug, aud_seed);
+            cond_audio_rows.extend_from_slice(&rows);
+        }
+    }
+    for blk in refs {
+        match blk {
+            RefBlock::Image { latent, lh, lw } => {
+                let mut rows = patchify_video(latent, 1, *lh, *lw);
+                apply_cond_noise_aug(&mut rows, vis_aug, vis_seed);
+                cond_video_rows.extend_from_slice(&rows);
+            }
+            RefBlock::Audio { audio_latent, rt } => {
+                if *rt > 0 {
+                    let mut rows = pack_audio(audio_latent, *rt);
+                    apply_cond_noise_aug(&mut rows, aud_aug, aud_seed);
+                    cond_audio_rows.extend_from_slice(&rows);
+                }
+            }
+            RefBlock::VideoAudio {
+                latent,
+                vt,
+                lh,
+                lw,
+                audio_latent,
+                rt,
+            } => {
+                if *rt > 0 {
+                    if let Some(az) = audio_latent {
+                        let mut rows = pack_audio(az, *rt);
+                        apply_cond_noise_aug(&mut rows, aud_aug, aud_seed);
+                        cond_audio_rows.extend_from_slice(&rows);
+                    }
+                }
+                let mut rows = patchify_video(latent, *vt, *lh, *lw);
+                apply_cond_noise_aug(&mut rows, vis_aug, vis_seed);
+                cond_video_rows.extend_from_slice(&rows);
+            }
+        }
+    }
+    (cond_video_rows, cond_audio_rows)
+}
+
+/// Scale previz canvas `(cw, ch)` by `scale` into 32px-aligned dimensions that minimize aspect-ratio distortion.
+/// Exact multiples (e.g. 1280x704 * 0.5 = 640x352) remain exact; fractional scales (e.g. 0.75 -> 928x512)
+/// avoid ~3% aspect skew compared to naive independent rounding (960x544).
+pub fn scale_previz_dims(cw: usize, ch: usize, scale: f32) -> (usize, usize) {
+    if !(scale > 0.0 && scale < 0.999) {
+        return (cw, ch);
+    }
+    let sc = scale as f64;
+    let min_dim = CANVAS_MULTIPLE * 4; // 128 px floor
+    let raw_w = cw as f64 * sc;
+    let raw_h = ch as f64 * sc;
+    let base_w = min_dim.max((raw_w / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+    let base_h = min_dim.max((raw_h / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+    // Fast path: exact 32px hit on both axes
+    if (raw_w - base_w as f64).abs() < 1e-6 && (raw_h - base_h as f64).abs() < 1e-6 {
+        return (base_w, base_h);
+    }
+    let target_ratio = cw as f64 / ch as f64;
+    let target_area = raw_w * raw_h;
+    let mut best = (base_w, base_h);
+    let mut best_cost = f64::INFINITY;
+    for dw in [-1isize, 0, 1] {
+        let tw = (base_w as isize + dw * CANVAS_MULTIPLE as isize).max(min_dim as isize) as usize;
+        for dh in [-1isize, 0, 1] {
+            let th = (base_h as isize + dh * CANVAS_MULTIPLE as isize).max(min_dim as isize) as usize;
+            let r_err = ((tw as f64 / th as f64) / target_ratio - 1.0).abs();
+            let a_err = ((tw as f64 * th as f64) / target_area - 1.0).abs();
+            let cost = r_err * 4.0 + a_err;
+            if cost < best_cost {
+                best_cost = cost;
+                best = (tw, th);
+            }
+        }
+    }
+    best
+}
+
+/// Phase 1a: Encode media conditions (ref_images, ref_videos, keyframes, dialogue/silence)
+/// using only Video VAE Enc + Audio VAE Enc (~1.6 GiB base VRAM -> zero WDDM spillover!).
+fn prepare_cut_media(
+    ctx: &GpuContext,
+    vvae: Option<&VideoVae>,
+    avae: Option<&AudioVae>,
+    video_vae_path: &str,
+    cache: &mut ConditionCache,
+    req: &CutRequest,
+) -> Result<MediaPreparedCut, String> {
+    validate_cut(req)?;
+    let (frame_count, latent_t, audio_t) = temporal_shape(req.frames, req.fps);
+    let lat_h = req.height / 16;
+    let lat_w = req.width / 16;
+
+    let mut prompt_segments: Vec<PromptSegment> = Vec::new();
+    let mut keyframes: Vec<KeyframeCond> = Vec::new();
+    let mut refs: Vec<RefBlock> = Vec::new();
+
+    let has_ref_items = !req.ref_images.is_empty()
+        || !req.ref_videos.is_empty()
+        || !req.ref_audios.is_empty();
+
+    if has_ref_items {
+        // Ref2VA presentation order (matches MiniMaxH3ReferenceToVideo + MiniMaxH3Tokenizer):
+        //   1. ref_images -> "<Picture i>: " <vision>
+        //   2. ref_videos -> optional "<Audio j>: ", then "<Video k>: " <T.T seconds> <vision 2-frame>...
+        //   3. ref_audios -> "<Audio j>: "
+        let mut pic_idx = 0usize;
+        let mut vid_idx = 0usize;
+        let mut aud_idx = 0usize;
+
+        // 1. Reference images (up to 9)
+        for img_path in &req.ref_images {
+            pic_idx += 1;
+            let (orig_w, orig_h) = probe_image_size(img_path)?;
+            let scale = if req.ref_image_size == "max" {
+                (REF_IMAGE_SHORT_EDGE / orig_w.min(orig_h) as f64).min(1.0)
+            } else {
+                (((req.width * req.height) as f64 / (orig_w * orig_h) as f64).sqrt()).min(1.0)
+            };
+            let tw = CANVAS_MULTIPLE
+                .max((orig_w as f64 * scale / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+            let th = CANVAS_MULTIPLE
+                .max((orig_h as f64 * scale / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+
+            let key = (img_path.clone(), tw, th);
+            let (latent, rgb) = if let Some(hit) = cache.ref_images.get(&key) {
+                hit.clone()
+            } else {
+                let (rgb, rw, rh) = load_image_rgb_f32(img_path, Some(tw), Some(th), false)?;
+                let disk_key = req
+                    .cond_cache_dir
+                    .as_deref()
+                    .and_then(|_| cond_cache::media_latent_cache_key(video_vae_path, img_path, "refimg", rw, rh, 0).ok());
+                let lat = if let (Some(dir), Some(dk)) = (req.cond_cache_dir.as_deref(), disk_key.as_deref()) {
+                    if let Some((z, zt, zh, zw)) = cond_cache::load_media_latent_cache(dir, dk) {
+                        if (zt, zh, zw) == (1, rh / 16, rw / 16) {
+                            z
+                        } else if let Some(vv) = vvae {
+                            let (z, zt, zh, zw) = vv.encode_video(ctx, &rgb, 1, rh, rw);
+                            assert_eq!((zt, zh, zw), (1, rh / 16, rw / 16));
+                            cond_cache::save_media_latent_cache(dir, dk, &z, zt, zh, zw);
+                            z
+                        } else {
+                            Vec::new()
+                        }
+                    } else if let Some(vv) = vvae {
+                        let (z, zt, zh, zw) = vv.encode_video(ctx, &rgb, 1, rh, rw);
+                        assert_eq!((zt, zh, zw), (1, rh / 16, rw / 16));
+                        cond_cache::save_media_latent_cache(dir, dk, &z, zt, zh, zw);
+                        z
+                    } else {
+                        Vec::new()
+                    }
+                } else if let Some(vv) = vvae {
+                    let (z, zt, zh, zw) = vv.encode_video(ctx, &rgb, 1, rh, rw);
+                    assert_eq!((zt, zh, zw), (1, rh / 16, rw / 16));
+                    z
+                } else {
+                    Vec::new()
+                };
+                cache.ref_images.insert(key, (lat.clone(), rgb.clone()));
+                (lat, rgb)
+            };
+
+            prompt_segments.push(PromptSegment::Text(format!("<Picture {}>: ", pic_idx)));
+            prompt_segments.push(PromptSegment::Vision(VisionBlockInput {
+                frames_hwc: rgb,
+                num_frames: 1,
+                height: th,
+                width: tw,
+            }));
+            if !latent.is_empty() {
+                refs.push(RefBlock::Image {
+                    latent,
+                    lh: th / 16,
+                    lw: tw / 16,
+                });
+            }
+        }
+
+        // 2. Reference videos (up to 3, 24fps, 17k+5 grid, optional paired soundtrack)
+        for (v_i, vid_path) in req.ref_videos.iter().enumerate() {
+            vid_idx += 1;
+            let paired_audio = req
+                .ref_video_audios
+                .iter()
+                .find(|(idx, _)| *idx == v_i + 1)
+                .map(|(_, p)| p.as_str());
+
+            let (vw, vh) = probe_image_size(vid_path)?;
+            let (mut cw, mut ch) = adapt_canvas(vw, vh);
+            if vw * vh < cw * ch {
+                cw = CANVAS_MULTIPLE.max((vw as f64 / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+                ch = CANVAS_MULTIPLE.max((vh as f64 / CANVAS_MULTIPLE as f64).round() as usize * CANVAS_MULTIPLE);
+            }
+            if req.previz_scale > 0.0 && req.previz_scale < 0.999 {
+                let (sw, sh) = scale_previz_dims(cw, ch, req.previz_scale);
+                cw = sw;
+                ch = sh;
+            }
+            // Load at 24 fps, capped to frame_count (e.g. <= 141 frames)
+            let (mut frames_rgb, raw_n) =
+                load_video_rgb_f32_fps(vid_path, cw, ch, req.fps as f64, frame_count, false)?;
+            if raw_n < 5 {
+                return Err(format!(
+                    "Reference video '{}' has only {} frames (minimum 5)",
+                    vid_path, raw_n
+                ));
+            }
+            let n = align_frame_count_down(raw_n.min(frame_count));
+            let frame_elems = cw * ch * 3;
+            frames_rgb.truncate(n * frame_elems);
+
+            if paired_audio.is_some() {
+                aud_idx += 1;
+                prompt_segments.push(PromptSegment::Text(format!("<Audio {}>: ", aud_idx)));
+            }
+
+            // Sample at 2 fps (every fps/2 = 12 frames) for Qwen vision 2-frame blocks
+            let step = (req.fps / 2).max(1);
+            let mut sample_idx: Vec<usize> = (0..n).step_by(step).collect();
+            let mut timestamps: Vec<f64> = (0..sample_idx.len()).map(|i| i as f64 / 2.0).collect();
+            if sample_idx.len() % 2 == 1 {
+                sample_idx.push(*sample_idx.last().unwrap());
+                timestamps.push(*timestamps.last().unwrap());
+            }
+
+            prompt_segments.push(PromptSegment::Text(format!("<Video {}>: ", vid_idx)));
+            for pair in (0..sample_idx.len()).step_by(2) {
+                let block_ts = (timestamps[pair] + timestamps[pair + 1]) / 2.0;
+                prompt_segments.push(PromptSegment::Text(format!("<{:.1} seconds>", block_ts)));
+                let f0 = sample_idx[pair];
+                let f1 = sample_idx[pair + 1];
+                let mut pair_rgb = Vec::with_capacity(frame_elems * 2);
+                pair_rgb.extend_from_slice(&frames_rgb[f0 * frame_elems..(f0 + 1) * frame_elems]);
+                pair_rgb.extend_from_slice(&frames_rgb[f1 * frame_elems..(f1 + 1) * frame_elems]);
+                prompt_segments.push(PromptSegment::Vision(VisionBlockInput {
+                    frames_hwc: pair_rgb,
+                    num_frames: 2,
+                    height: ch,
+                    width: cw,
+                }));
+            }
+
+            if vvae.is_some() || req.cond_cache_dir.is_some() {
+                let disk_key = req
+                    .cond_cache_dir
+                    .as_deref()
+                    .and_then(|_| cond_cache::media_latent_cache_key(video_vae_path, vid_path, "refvid", cw, ch, (n << 8) | req.fps).ok());
+                let cached_vid = if let (Some(dir), Some(dk)) = (req.cond_cache_dir.as_deref(), disk_key.as_deref()) {
+                    cond_cache::load_media_latent_cache(dir, dk)
+                } else {
+                    None
+                };
+                let (z, zt, zh, zw) = if let Some(hit) = cached_vid {
+                    println!("    [media-cache] HIT ref_video {} ({}f {}x{})", vid_path, n, cw, ch);
+                    hit
+                } else if let Some(vv) = vvae {
+                    let (z, zt, zh, zw) = vv.encode_video(ctx, &frames_rgb, n, ch, cw);
+                    if let (Some(dir), Some(dk)) = (req.cond_cache_dir.as_deref(), disk_key.as_deref()) {
+                        cond_cache::save_media_latent_cache(dir, dk, &z, zt, zh, zw);
+                    }
+                    (z, zt, zh, zw)
+                } else {
+                    return Err("Video VAE required for --ref-video".to_string());
+                };
+                let (aud_lat, rt) = if let (Some(ap), Some(av)) = (paired_audio, avae) {
+                    let (l, r) = load_audio_stereo_32khz(ap, None)?;
+                    let (az, at) = av.encode_audio(ctx, &l, &r);
+                    (Some(az), at)
+                } else {
+                    (None, 0)
+                };
+                refs.push(RefBlock::VideoAudio {
+                    latent: z,
+                    vt: zt,
+                    lh: zh,
+                    lw: zw,
+                    audio_latent: aud_lat,
+                    rt,
+                });
+            }
+        }
+
+        // 3. Standalone reference audio (up to 3)
+        for aud_path in &req.ref_audios {
+            aud_idx += 1;
+            prompt_segments.push(PromptSegment::Text(format!("<Audio {}>: ", aud_idx)));
+            if let Some(av) = avae {
+                let (l, r) = load_audio_stereo_32khz(aud_path, None)?;
+                let (az, at) = av.encode_audio(ctx, &l, &r);
+                refs.push(RefBlock::Audio {
+                    audio_latent: az,
+                    rt: at,
+                });
+            }
+        }
+    }
+
+    // 4. Start keyframe (frame 0) + Optional end keyframe (frame_count - 1)
+    //    AND Dialogue WAV / Silence audio guide at frame 0!
+    let mut start_kf_video: Option<(Vec<f32>, usize, usize, usize)> = None;
+    let mut end_kf_video: Option<(Vec<f32>, usize, usize, usize)> = None;
+
+    // Helper for keyframe image loading + Video VAE encoding with optional disk latent cache
+    let encode_keyframe_image = |path: &str,
+                                 cover_crop: bool,
+                                 cache: &mut ConditionCache|
+     -> Result<(Vec<f32>, Vec<f32>), String> {
+        let key = (path.to_string(), req.width, req.height, cover_crop);
+        if let Some(hit) = cache.keyframes.get(&key) {
+            return Ok(hit.clone());
+        }
+        let (rgb, rw, rh) =
+            load_image_rgb_f32(path, Some(req.width), Some(req.height), cover_crop)?;
+        let disk_key = req.cond_cache_dir.as_deref().and_then(|_| {
+            cond_cache::media_latent_cache_key(
+                video_vae_path,
+                path,
+                "keyframe",
+                rw,
+                rh,
+                cover_crop as usize,
+            )
+            .ok()
+        });
+        let z = if let (Some(dir), Some(dk)) = (req.cond_cache_dir.as_deref(), disk_key.as_deref()) {
+            if let Some((cz, zt, zh, zw)) = cond_cache::load_media_latent_cache(dir, dk) {
+                if (zt, zh, zw) == (1, lat_h, lat_w) {
+                    cz
+                } else {
+                    let vv = vvae.ok_or("Video VAE required for keyframe")?;
+                    let (z, zt, zh, zw) = vv.encode_video(ctx, &rgb, 1, rh, rw);
+                    assert_eq!((zt, zh, zw), (1, lat_h, lat_w));
+                    cond_cache::save_media_latent_cache(dir, dk, &z, zt, zh, zw);
+                    z
+                }
+            } else {
+                let vv = vvae.ok_or("Video VAE required for keyframe")?;
+                let (z, zt, zh, zw) = vv.encode_video(ctx, &rgb, 1, rh, rw);
+                assert_eq!((zt, zh, zw), (1, lat_h, lat_w));
+                cond_cache::save_media_latent_cache(dir, dk, &z, zt, zh, zw);
+                z
+            }
+        } else {
+            let vv = vvae.ok_or("Video VAE required for keyframe")?;
+            let (z, zt, zh, zw) = vv.encode_video(ctx, &rgb, 1, rh, rw);
+            assert_eq!((zt, zh, zw), (1, lat_h, lat_w));
+            z
+        };
+        cache.keyframes.insert(key, (z.clone(), rgb.clone()));
+        Ok((z, rgb))
+    };
+
+    if let Some(ref fk_path) = req.first_key {
+        let cover_crop = !req.is_fl2va_mode; // AddGuide uses center cover-crop; FL2VA stretches first_frame
+        let (lat, rgb) = encode_keyframe_image(fk_path, cover_crop, cache)?;
+        if req.is_fl2va_mode && !has_ref_items {
+            prompt_segments.push(PromptSegment::Text("<Picture 1>: ".to_string()));
+            prompt_segments.push(PromptSegment::Vision(VisionBlockInput {
+                frames_hwc: rgb,
+                num_frames: 1,
+                height: req.height,
+                width: req.width,
+            }));
+        }
+        start_kf_video = Some((lat, 1, lat_h, lat_w));
+    }
+
+    if let Some(ref lk_path) = req.last_key {
+        let cover_crop = true; // both AddGuide and FL2VA last_frame use center cover-crop
+        let (lat, rgb) = encode_keyframe_image(lk_path, cover_crop, cache)?;
+        if req.is_fl2va_mode && !has_ref_items {
+            let idx = if req.first_key.is_some() { 2 } else { 1 };
+            prompt_segments.push(PromptSegment::Text(format!("<Picture {}>: ", idx)));
+            prompt_segments.push(PromptSegment::Vision(VisionBlockInput {
+                frames_hwc: rgb,
+                num_frames: 1,
+                height: req.height,
+                width: req.width,
+            }));
+        }
+        end_kf_video = Some((lat, 1, lat_h, lat_w));
+    }
+
+    // Audio guide at frame 0: dialogue .wav OR digital silence (mouth closed!)
+    let mut start_kf_audio: Option<(Vec<f32>, usize)> = None;
+    if let Some(ref wav_path) = req.dialogue_wav {
+        let av = avae.ok_or("Audio VAE required for --dialogue-wav")?;
+        let (l, r) = load_audio_stereo_32khz(wav_path, None)?;
+        let (mut az, mut at) = av.encode_audio(ctx, &l, &r);
+        if at > audio_t {
+            // Crop along T dimension ([32, 2, at] -> [32, 2, audio_t])
+            let mut cropped = vec![0.0f32; 32 * 2 * audio_t];
+            for c in 0..32 {
+                for ch in 0..2 {
+                    let src_off = (c * 2 + ch) * at;
+                    let dst_off = (c * 2 + ch) * audio_t;
+                    cropped[dst_off..dst_off + audio_t]
+                        .copy_from_slice(&az[src_off..src_off + audio_t]);
+                }
+            }
+            az = cropped;
+            at = audio_t;
+        }
+        start_kf_audio = Some((az, at));
+    } else if req.silence {
+        let av = avae.ok_or("Audio VAE required for --silence")?;
+        let az = if let Some(hit) = cache.silence_audio.get(&audio_t) {
+            hit.clone()
+        } else {
+            let (l, r) = make_silence_stereo_32khz(audio_t * 800);
+            let (z, at) = av.encode_audio(ctx, &l, &r);
+            assert_eq!(at, audio_t);
+            cache.silence_audio.insert(audio_t, z.clone());
+            z
+        };
+        start_kf_audio = Some((az, audio_t));
+    }
+
+    if start_kf_video.is_some() || start_kf_audio.is_some() {
+        keyframes.push(KeyframeCond {
+            resolved_frame_index: 0,
+            video_latent: start_kf_video,
+            audio_latent: start_kf_audio,
+        });
+    }
+    if end_kf_video.is_some() {
+        keyframes.push(KeyframeCond {
+            resolved_frame_index: frame_count - 1,
+            video_latent: end_kf_video,
+            audio_latent: None,
+        });
+    }
+
+    // 4b. Arbitrary multi-keyframes (--guide-key <frame_idx>:<path>, matching MiniMaxH3AddGuide)
+    for (f_idx, k_path) in &req.guide_keys {
+        let resolved = resolve_guide_frame_idx(*f_idx, frame_count)?;
+        let (lat, _rgb) = encode_keyframe_image(k_path, true, cache)?;
+        keyframes.push(KeyframeCond {
+            resolved_frame_index: resolved,
+            video_latent: Some((lat, 1, lat_h, lat_w)),
+            audio_latent: None,
+        });
+    }
+
+    // 4c. Locked target audio latent (--lock-audio-wav, matching EP07H3LockAudio: silence-pad or trim to audio_t)
+    let locked_audio_latent = if let Some(ref wav_path) = req.lock_audio_wav {
+        let av = avae.ok_or("Audio VAE required for --lock-audio-wav")?;
+        let (l, r) = load_audio_stereo_32khz(wav_path, None)?;
+        let (az, at) = av.encode_audio(ctx, &l, &r);
+        let mut locked = if at < audio_t {
+            if let Some(hit) = cache.silence_audio.get(&audio_t) {
+                hit.clone()
+            } else {
+                let (sl, sr) = make_silence_stereo_32khz(audio_t * 800);
+                let (sz, sat) = av.encode_audio(ctx, &sl, &sr);
+                assert_eq!(sat, audio_t);
+                cache.silence_audio.insert(audio_t, sz.clone());
+                sz
+            }
+        } else {
+            vec![0.0f32; 32 * 2 * audio_t]
+        };
+        let copy_t = at.min(audio_t);
+        for c in 0..32 {
+            for ch in 0..2 {
+                let src_off = (c * 2 + ch) * at;
+                let dst_off = (c * 2 + ch) * audio_t;
+                locked[dst_off..dst_off + copy_t]
+                    .copy_from_slice(&az[src_off..src_off + copy_t]);
+            }
+        }
+        Some(locked)
+    } else {
+        None
+    };
+
+    // Append raw user prompt text
+    prompt_segments.push(PromptSegment::Text(req.prompt.clone()));
+
+    let (cond_video_rows, cond_audio_rows) = build_cond_rows(
+        &keyframes,
+        &refs,
+        req.visual_cond_noise_aug,
+        req.audio_cond_noise_aug,
+        req.seed,
+    );
+
+    Ok(MediaPreparedCut {
+        req: req.clone(),
+        frame_count,
+        latent_t,
+        lat_h,
+        lat_w,
+        audio_t,
+        prompt_segments,
+        keyframes,
+        refs,
+        cond_video_rows,
+        cond_audio_rows,
+        locked_audio_latent,
+    })
+}
+
+/// Phase 1b: Encode prompt + vision blocks through resident Qwen3-VL-32B (~14.6 GiB VRAM).
+fn encode_cut_qwen(
+    ctx: &GpuContext,
+    qwen: &Qwen3VL32B,
+    tok: &QwenTokenizer,
+    m: MediaPreparedCut,
+) -> PreparedCut {
+    let pos_cond = qwen.encode(ctx, tok, &m.prompt_segments);
+    let mut qwen_pos_bf16 = vec![0u8; pos_cond.seq_len * 5120 * 2];
+    pos_cond
+        .hidden_bf16
+        .copy_to_host(&mut qwen_pos_bf16, ctx.compute_stream());
+    ctx.sync();
+
+    let (qwen_neg_bf16, text_len_neg, tags_neg) = if m.req.cfg > 1.001 {
+        let neg_text = m.req.negative_prompt.as_deref().unwrap_or("");
+        let neg_segs = vec![PromptSegment::Text(neg_text.to_string())];
+        let neg_cond = qwen.encode(ctx, tok, &neg_segs);
+        let mut buf = vec![0u8; neg_cond.seq_len * 5120 * 2];
+        neg_cond
+            .hidden_bf16
+            .copy_to_host(&mut buf, ctx.compute_stream());
+        ctx.sync();
+        (Some(buf), neg_cond.seq_len, neg_cond.token_tags)
+    } else {
+        (None, 0, Vec::new())
+    };
+
+    PreparedCut {
+        req: m.req,
+        frame_count: m.frame_count,
+        latent_t: m.latent_t,
+        lat_h: m.lat_h,
+        lat_w: m.lat_w,
+        audio_t: m.audio_t,
+        qwen_pos_bf16,
+        text_len_pos: pos_cond.seq_len,
+        tags_pos: pos_cond.token_tags,
+        qwen_neg_bf16,
+        text_len_neg,
+        tags_neg,
+        keyframes: m.keyframes,
+        refs: m.refs,
+        cond_video_rows: m.cond_video_rows,
+        cond_audio_rows: m.cond_audio_rows,
+        locked_audio_latent: m.locked_audio_latent,
+    }
+}
+
+/// Phase 2: Run DiT sampling for a prepared cut using resident MiniMax H3 DiT!
+fn sample_cut(
+    ctx: &GpuContext,
+    dit: &MiniMaxH3Dit,
+    prep: &PreparedCut,
+) -> Result<SampledCut, String> {
+    let req = &prep.req;
+    let stream = ctx.compute_stream();
+
+    // Upload Qwen hidden states and run condition_proj + token_refiner ONCE
+    let qwen_pos_gpu = GpuBuf::alloc(prep.qwen_pos_bf16.len());
+    qwen_pos_gpu.copy_from_host(&prep.qwen_pos_bf16, stream);
+    let refined_pos = dit.preprocess_text_embeds(ctx, &qwen_pos_gpu, prep.text_len_pos);
+    drop(qwen_pos_gpu);
+
+    let layout_pos = PackedLayout::build(
+        prep.text_len_pos,
+        prep.latent_t,
+        prep.lat_h,
+        prep.lat_w,
+        prep.audio_t,
+        &prep.keyframes,
+        &prep.refs,
+    );
+    let rope_pos = dit.build_rope_table_gpu(ctx, &layout_pos);
+
+    let (refined_neg, layout_neg, rope_neg) = if let Some(ref neg_bytes) = prep.qwen_neg_bf16 {
+        let qn = GpuBuf::alloc(neg_bytes.len());
+        qn.copy_from_host(neg_bytes, stream);
+        let rn = dit.preprocess_text_embeds(ctx, &qn, prep.text_len_neg);
+        let ln = PackedLayout::build(
+            prep.text_len_neg,
+            prep.latent_t,
+            prep.lat_h,
+            prep.lat_w,
+            prep.audio_t,
+            &[],
+            &[],
+        );
+        let rpn = dit.build_rope_table_gpu(ctx, &ln);
+        (Some(rn), Some(ln), Some(rpn))
+    } else {
+        (None, None, None)
+    };
+
+    // Build sigma schedule: explicit ManualSigmas (e.g. Express 3: [1.0, 0.96, 0.706, 0.0]) or scheduler
+    let sigmas = if let Some(ref ms) = req.manual_sigmas {
+        ms.clone()
+    } else {
+        sampler::apply_denoise(&req.scheduler, req.shift_video, req.steps, req.denoise)
+    };
+    let n_v = 24 * prep.latent_t * prep.lat_h * prep.lat_w;
+    let n_a = 32 * 2 * prep.audio_t;
+
+    // Initial Gaussian noise (ComfyUI/PyTorch-exact MT19937 by default, or injected exact noise for PSNR verification!)
+    let mut torch_rng = TorchCpuRng::new(req.seed);
+    let mut seed_rng = SeedRng::new(req.seed);
+    let mut vx = if let Some(ref p) = req.init_noise_v_path {
+        let v = read_f32_bin(p)?;
+        assert_eq!(v.len(), n_v, "init_noise_v length mismatch");
+        v
+    } else if req.use_torch_rng {
+        torch_rng.randn_vec(n_v)
+    } else {
+        seed_rng.randn_vec(n_v)
+    };
+    let lock_audio = prep.locked_audio_latent.is_some();
+    let mut ax = if let Some(ref locked) = prep.locked_audio_latent {
+        assert_eq!(locked.len(), n_a, "locked_audio_latent length mismatch");
+        locked.clone()
+    } else if let Some(ref p) = req.init_noise_a_path {
+        let a = read_f32_bin(p)?;
+        assert_eq!(a.len(), n_a, "init_noise_a length mismatch");
+        a
+    } else if req.use_torch_rng {
+        torch_rng.randn_vec(n_a)
+    } else {
+        seed_rng.randn_vec(n_a)
+    };
+
+    // Scale initial noise by sigmas[0] (flow-matching CONST noise_scaling with zero latent_image: x = sigma * noise)
+    let s0 = sigmas[0] as f32;
+    if (s0 - 1.0).abs() > 1e-6 {
+        for v in &mut vx {
+            *v *= s0;
+        }
+        if !lock_audio {
+            for a in &mut ax {
+                *a *= s0;
+            }
+        }
+    }
+
+    let detail_fp8_mode = match req.fp8_pv_mode {
+        Fp8PvMode::Fp8QkPv | Fp8PvMode::Fp8QkPvDetailBf16 => 2,
+        Fp8PvMode::All => 1,
+        Fp8PvMode::Step0Only | Fp8PvMode::Off => 0,
+    };
+    let detail_pv_skip = if matches!(
+        req.fp8_pv_mode,
+        Fp8PvMode::Step0Only | Fp8PvMode::Fp8QkPv | Fp8PvMode::Fp8QkPvDetailBf16
+    ) {
+        -1000.0f32
+    } else {
+        req.pv_skip_log2
+    };
+    let attn_mode = if req.use_sparse_attn {
+        DitAttentionMode::SparseInt8 {
+            tau: req.sparse_tau,
+            always_dense_head_blocks: req.dense_head_blocks,
+            reuse_first_token_kv: true,
+            fp8_mode: detail_fp8_mode,
+            pv_skip_log2: detail_pv_skip,
+            previz_band_sec: req.previz_band_sec,
+        }
+    } else {
+        DitAttentionMode::ExactBf16
+    };
+
+    let cond_v_opt = if prep.cond_video_rows.is_empty() {
+        None
+    } else {
+        Some(prep.cond_video_rows.as_slice())
+    };
+    let cond_a_opt = if prep.cond_audio_rows.is_empty() {
+        None
+    } else {
+        Some(prep.cond_audio_rows.as_slice())
+    };
+
+    let mut old_den_v: Option<Vec<f32>> = None;
+    let mut old_den_a: Option<Vec<f32>> = None;
+    let mut old_sigma_down = sigmas[0];
+    let mut sigma_prev = sigmas[0];
+
+    let total_steps = sigmas.len() - 1;
+    let sched_label = if req.manual_sigmas.is_some() {
+        format!("ManualSigmas({:?})", sigmas)
+    } else {
+        req.scheduler.clone()
+    };
+    println!(
+        "  [{}] Sampling {} steps ({}/{}, seq_len={}, {}x{} {}f, rng={}, attn={})",
+        req.id,
+        total_steps,
+        req.sampler,
+        sched_label,
+        layout_pos.seq_len,
+        req.width,
+        req.height,
+        prep.frame_count,
+        if req.use_torch_rng { "torch-mt19937" } else { "legacy-splitmix" },
+        if req.use_sparse_attn {
+            let pv_tag = match req.fp8_pv_mode {
+                Fp8PvMode::Step0Only => "FP8-Step0+BF16-Detail",
+                Fp8PvMode::All => "FP8-PV",
+                Fp8PvMode::Off => "BF16-PV",
+                Fp8PvMode::Fp8QkPv => "FP8++(mma_fp8.mma_fp8)",
+                Fp8PvMode::Fp8QkPvDetailBf16 => "FP8++(Early)+BF16-Final",
+            };
+            let skip_tag = if req.pv_skip_log2 > -100.0
+                && !matches!(
+                    req.fp8_pv_mode,
+                    Fp8PvMode::Off | Fp8PvMode::Fp8QkPv | Fp8PvMode::Fp8QkPvDetailBf16
+                )
+            {
+                format!(",pvskip={:.1}", req.pv_skip_log2)
+            } else {
+                String::new()
+            };
+            let band_tag = if req.previz_band_sec > 0.0 {
+                format!(",band={:.1}s", req.previz_band_sec)
+            } else {
+                String::new()
+            };
+            if req.sparse_tau <= 0.0 && req.previz_band_sec <= 0.0 {
+                format!("Dense({}{})", pv_tag, skip_tag)
+            } else if req.dense_first_step {
+                format!(
+                    "SageDense0+Sparse(tau={},{}{}{})",
+                    req.sparse_tau, pv_tag, skip_tag, band_tag
+                )
+            } else {
+                format!(
+                    "SageSparse(tau={},{}{}{})",
+                    req.sparse_tau, pv_tag, skip_tag, band_tag
+                )
+            }
+        } else {
+            "ExactBF16".to_string()
+        }
+    );
+
+    let t_samp = Instant::now();
+    for step in 0..total_steps {
+        crate::cuda_mem::check_cancelled(&format!("DiT step {}/{}", step + 1, total_steps))?;
+        let sigma = sigmas[step];
+        let sigma_next = sigmas[step + 1];
+        let t_s = Instant::now();
+        let is_final_step = step + 1 == total_steps;
+        let step_attn = if req.use_sparse_attn
+            && matches!(req.fp8_pv_mode, Fp8PvMode::Fp8QkPvDetailBf16)
+            && is_final_step
+        {
+            // Final detail-synthesis step: exact INT8-QK + BF16-PV (zero PV-Skip) for crisp edges!
+            DitAttentionMode::SparseInt8 {
+                tau: req.sparse_tau,
+                always_dense_head_blocks: req.dense_head_blocks,
+                reuse_first_token_kv: true,
+                fp8_mode: 0,
+                pv_skip_log2: -1000.0,
+                previz_band_sec: req.previz_band_sec,
+            }
+        } else if req.use_sparse_attn && step == 0 {
+            let step0_fp8_mode = match req.fp8_pv_mode {
+                Fp8PvMode::Fp8QkPv | Fp8PvMode::Fp8QkPvDetailBf16 => 2,
+                Fp8PvMode::Step0Only | Fp8PvMode::All => 1,
+                Fp8PvMode::Off => 0,
+            };
+            let step0_pv_skip = if matches!(
+                req.fp8_pv_mode,
+                Fp8PvMode::Fp8QkPv | Fp8PvMode::Fp8QkPvDetailBf16
+            ) {
+                -1000.0f32
+            } else {
+                req.pv_skip_log2
+            };
+            if req.dense_first_step {
+                DitAttentionMode::SparseInt8 {
+                    tau: 0.0, // dense on step 0 for composition fidelity
+                    always_dense_head_blocks: req.dense_head_blocks,
+                    reuse_first_token_kv: true,
+                    fp8_mode: step0_fp8_mode,
+                    pv_skip_log2: step0_pv_skip,
+                    previz_band_sec: 0.0,
+                }
+            } else {
+                DitAttentionMode::SparseInt8 {
+                    tau: req.sparse_tau,
+                    always_dense_head_blocks: req.dense_head_blocks,
+                    reuse_first_token_kv: true,
+                    fp8_mode: step0_fp8_mode,
+                    pv_skip_log2: step0_pv_skip,
+                    previz_band_sec: req.previz_band_sec,
+                }
+            }
+        } else {
+            attn_mode.clone()
+        };
+
+        let (mut vel_v, mut vel_a) = dit.forward_step(
+            ctx,
+            &layout_pos,
+            &rope_pos,
+            &vx,
+            prep.latent_t,
+            prep.lat_h,
+            prep.lat_w,
+            &ax,
+            prep.audio_t,
+            &refined_pos,
+            &prep.tags_pos,
+            cond_v_opt,
+            cond_a_opt,
+            sigma,
+            req.shift_video,
+            req.shift_audio,
+            true,
+            lock_audio,
+            req.visual_cond_noise_aug,
+            req.audio_cond_noise_aug,
+            &step_attn,
+        );
+        crate::cuda_mem::check_cancelled(&format!("DiT step {}/{}", step + 1, total_steps))?;
+
+        // Optional CFG when cfg > 1.0
+        if req.cfg > 1.001 {
+            let (uv, ua) = dit.forward_step(
+                ctx,
+                layout_neg.as_ref().unwrap(),
+                rope_neg.as_ref().unwrap(),
+                &vx,
+                prep.latent_t,
+                prep.lat_h,
+                prep.lat_w,
+                &ax,
+                prep.audio_t,
+                refined_neg.as_ref().unwrap(),
+                &prep.tags_neg,
+                None,
+                None,
+                sigma,
+                req.shift_video,
+                req.shift_audio,
+                true,
+                lock_audio,
+                req.visual_cond_noise_aug,
+                req.audio_cond_noise_aug,
+                &step_attn,
+            );
+            crate::cuda_mem::check_cancelled(&format!("DiT CFG step {}/{}", step + 1, total_steps))?;
+            let cfg = req.cfg;
+            for i in 0..vel_v.len() {
+                vel_v[i] = uv[i] + cfg * (vel_v[i] - uv[i]);
+            }
+            if !lock_audio {
+                for i in 0..vel_a.len() {
+                    vel_a[i] = ua[i] + cfg * (vel_a[i] - ua[i]);
+                }
+            }
+        }
+
+        // Convert CONST velocity to denoised x0 prediction: denoised = x - sigma * v
+        let mut den_v = vec![0.0f32; n_v];
+        let mut den_a = vec![0.0f32; n_a];
+        sampler::const_calculate_denoised(&vx, &vel_v, sigma as f32, &mut den_v);
+        if !lock_audio {
+            sampler::const_calculate_denoised(&ax, &vel_a, sigma as f32, &mut den_a);
+        }
+
+        // Advance sampler (euler or res_multistep)
+        if req.sampler == "euler" {
+            sampler::euler_step(&mut vx, &den_v, sigma, sigma_next);
+            if !lock_audio {
+                sampler::euler_step(&mut ax, &den_a, sigma, sigma_next);
+            }
+        } else {
+            sampler::res_multistep_step(
+                &mut vx,
+                &den_v,
+                old_den_v.as_deref(),
+                sigma,
+                sigma_next,
+                sigma_prev,
+                old_sigma_down,
+            );
+            if !lock_audio {
+                sampler::res_multistep_step(
+                    &mut ax,
+                    &den_a,
+                    old_den_a.as_deref(),
+                    sigma,
+                    sigma_next,
+                    sigma_prev,
+                    old_sigma_down,
+                );
+            }
+        }
+
+        sigma_prev = sigma;
+        old_sigma_down = sigma_next;
+        old_den_v = Some(den_v);
+        if !lock_audio {
+            old_den_a = Some(den_a);
+        }
+
+        println!(
+            "    step {}/{} (sigma {:.4} -> {:.4}) in {:.3}s",
+            step + 1,
+            total_steps,
+            sigma,
+            sigma_next,
+            t_s.elapsed().as_secs_f64()
+        );
+    }
+    println!(
+        "  [{}] DiT sampling finished in {:.3}s",
+        req.id,
+        t_samp.elapsed().as_secs_f64()
+    );
+
+    // ModelSamplingAV process_latent_out: unscale carried audio latent by 1 / (shift_v / shift_a)!
+    // (Skipped when audio is locked clean via --lock-audio-wav!)
+    let audio_scale = (req.shift_video / req.shift_audio) as f32;
+    if !lock_audio && (audio_scale - 1.0).abs() > 1e-6 {
+        let inv = 1.0 / audio_scale;
+        for a in &mut ax {
+            *a *= inv;
+        }
+    }
+
+    if let Some(ref dump_dir) = req.dump_latent_dir {
+        let d = Path::new(dump_dir);
+        write_f32_bin(&d.join(format!("{}_video_latent.bin", req.id)), &vx)?;
+        write_f32_bin(&d.join(format!("{}_audio_latent.bin", req.id)), &ax)?;
+    }
+
+    Ok(SampledCut {
+        req: req.clone(),
+        frame_count: prep.frame_count,
+        latent_t: prep.latent_t,
+        lat_h: prep.lat_h,
+        lat_w: prep.lat_w,
+        audio_t: prep.audio_t,
+        video_latent: vx,
+        audio_latent: ax,
+    })
+}
+
+/// Phase 3: Decode video+audio latents, convert on GPU to BT.709 10-bit 4:4:4 + 8-bit 4:2:0,
+/// and pipe simultaneously to 2 FFmpeg processes (master HEVC CQ12 + preview H.264 CQ16)!
+fn decode_and_export_cut(
+    ctx: &GpuContext,
+    vvae: &VideoVae,
+    avae: &AudioVae,
+    samp: &SampledCut,
+) -> Result<(), String> {
+    let req = &samp.req;
+    if req.skip_decode {
+        return Ok(());
+    }
+    let out_prefix = PathBuf::from(&req.out_prefix);
+    if let Some(parent) = out_prefix.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {:?}: {}", parent, e))?;
+        }
+    }
+
+    // 1. Decode Audio VAE -> 32 kHz stereo WAV
+    let t_a = Instant::now();
+    let (left, right) = avae.decode_audio(ctx, &samp.audio_latent, samp.audio_t);
+    let wav_path = PathBuf::from(format!("{}.wav", req.out_prefix));
+    write_wav_stereo_16bit(&wav_path, &left, &right, 32000)?;
+    println!(
+        "  [{}] Audio VAE decoded ({} samples @ 32kHz) -> {:?} in {:.3}s",
+        req.id,
+        left.len(),
+        wav_path,
+        t_a.elapsed().as_secs_f64()
+    );
+
+    // 2. Decode Video VAE -> RGB [T, 3, H, W] f32 in [0, 1] (frame-major!)
+    let t_v = Instant::now();
+    let (vid_tchw, out_t, out_h, out_w) = vvae.decode_video_with_mode(
+        ctx,
+        &samp.video_latent,
+        samp.latent_t,
+        samp.lat_h,
+        samp.lat_w,
+        req.video_vae_int8,
+    );
+    println!(
+        "  [{}] Video VAE decoded ({} frames {}x{}, {}) in {:.3}s",
+        req.id,
+        out_t,
+        out_w,
+        out_h,
+        if req.video_vae_int8 { "INT8-W8A8" } else { "FP16" },
+        t_v.elapsed().as_secs_f64()
+    );
+
+    if let Some(ref dump_dir) = req.dump_latent_dir {
+        let d = Path::new(dump_dir);
+        write_f32_bin(&d.join(format!("{}_video_rgb.bin", req.id)), &vid_tchw)?;
+        let mut stereo = Vec::with_capacity(left.len() * 2);
+        stereo.extend_from_slice(&left);
+        stereo.extend_from_slice(&right);
+        write_f32_bin(&d.join(format!("{}_audio_wav.bin", req.id)), &stereo)?;
+    }
+
+    // 3. GPU BT.709 Dual Conversion (10-bit 4:4:4 + 8-bit 4:2:0) -> Simultaneous Dual FFmpeg Pipe!
+    let t_enc = Instant::now();
+    let master_path = PathBuf::from(format!("{}_master_10bit444.mp4", req.out_prefix));
+    let preview_path = PathBuf::from(format!("{}_preview_8bit420.mp4", req.out_prefix));
+    let mut pipe = DualFfmpegPipe::spawn(
+        &master_path,
+        if req.export_preview {
+            Some(preview_path.as_path())
+        } else {
+            None
+        },
+        Some(wav_path.as_path()),
+        out_w,
+        out_h,
+        req.fps as u32,
+        out_t,
+        ctx.device_id,
+    )?;
+
+    let hw = out_h * out_w;
+    let rgb_frame_gpu = GpuBuf::alloc(3 * hw * 4);
+    let yuv444_10_gpu = GpuBuf::alloc(3 * hw * 2);
+    let yuv420_8_gpu = GpuBuf::alloc(hw + hw / 2);
+
+    let mut yuv444_host = vec![0u8; 3 * hw * 2];
+    let mut yuv420_host = vec![0u8; hw + hw / 2];
+    let stream = ctx.compute_stream();
+
+    let frame_elems = 3 * hw;
+    for t in 0..out_t {
+        // vid_tchw is already frame-major [T, 3, H, W] -> zero CPU transpose!
+        let frame_slice = &vid_tchw[t * frame_elems..(t + 1) * frame_elems];
+        rgb_frame_gpu.copy_from_host(
+            unsafe {
+                std::slice::from_raw_parts(
+                    frame_slice.as_ptr() as *const u8,
+                    frame_slice.len() * 4,
+                )
+            },
+            stream,
+        );
+        cuda_check(
+            unsafe {
+                ffi::h3_rgb_to_bt709_dual(
+                    ctx.raw,
+                    rgb_frame_gpu.ptr as *const f32,
+                    yuv444_10_gpu.ptr as *mut u16,
+                    yuv420_8_gpu.ptr as *mut u8,
+                    out_h as i32,
+                    out_w as i32,
+                )
+            },
+            "rgb_to_bt709_dual",
+        );
+        yuv444_10_gpu.copy_to_host(&mut yuv444_host, stream);
+        if req.export_preview {
+            yuv420_8_gpu.copy_to_host(&mut yuv420_host, stream);
+        }
+        ctx.sync();
+        pipe.write_frame(&yuv444_host, &yuv420_host)?;
+    }
+    pipe.finish()?;
+    println!(
+        "  [{}] Exported BT.709 Master ({:?}) + Preview in {:.3}s",
+        req.id,
+        master_path,
+        t_enc.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Execute a batch of 1 or more cuts with optimal RTX 5090 3-phase orchestration:
+///   - Phase 1: Qwen3-VL-32B + Video VAE Enc + Audio VAE Enc (loaded ONCE for all cuts, with ref/silence cache!)
+///              While Qwen reads disk, disk_busy=true prevents NVMe contention; immediately after Qwen disk load,
+///              background RAM preload stages the 19.53 GiB DiT weights during GPU conditioning!
+///   - Phase 2: MiniMax H3 DiT + LoRAs (loaded ONCE for all cuts -> 0.0s reload between cuts!)
+///   - Phase 3: Video VAE Dec + Audio VAE Dec (loaded ONCE for all cuts -> GPU BT.709 dual FFmpeg!)
+pub fn run_cuts(
+    models: &ModelPaths,
+    loras: &[LoraSpec],
+    cuts: &[CutRequest],
+    device: Option<i32>,
+) -> Result<(), String> {
+    if cuts.is_empty() {
+        return Err("No cuts specified".to_string());
+    }
+    for cut in cuts {
+        validate_cut(cut)?;
+    }
+    let t_total = Instant::now();
+    let ctx = GpuContext::create(device);
+    println!(
+        "=== h3rust Engine | GPU {}: {} (SM {}.{}, free VRAM {:.2} GiB) | {} cut(s) ===",
+        ctx.device_id,
+        ctx.device_name,
+        ctx.sm_major,
+        ctx.sm_minor,
+        ctx.free_vram() as f64 / (1024.0 * 1024.0 * 1024.0),
+        cuts.len()
+    );
+
+    let total_vram_gib = ctx.total_vram as f64 / (1024.0 * 1024.0 * 1024.0);
+    let mut ring = if total_vram_gib < 20.0 {
+        PinnedRingLoader::new_compact()
+    } else {
+        PinnedRingLoader::new_rtx5090_default()
+    };
+    let disk_busy = Arc::new(AtomicBool::new(true));
+
+    // ------------------------------------------------------------------------
+    // PHASE 1: Conditioning (check full PreparedCut disk cache first!)
+    // On 100% cache hit (e.g. seed retakes), skips Video VAE Enc, Audio VAE Enc,
+    // AND Qwen3-VL-32B completely -> Phase 1 completes in <0.2s!
+    // ------------------------------------------------------------------------
+    let t_p1 = Instant::now();
+    let mut prepared_slots: Vec<Option<PreparedCut>> = (0..cuts.len()).map(|_| None).collect();
+    let mut miss_entries: Vec<(usize, &CutRequest, Option<(String, String)>)> = Vec::new();
+    let mut cache_hits = 0usize;
+
+    for (idx, cut) in cuts.iter().enumerate() {
+        if let Some(ref cache_dir) = cut.cond_cache_dir {
+            let key = cond_cache::prepared_cut_cache_key(models, cut)?;
+            if let Some(payload) = cond_cache::load_prepared_cut_cache(cache_dir, &key) {
+                let (cond_video_rows, cond_audio_rows) = build_cond_rows(
+                    &payload.keyframes,
+                    &payload.refs,
+                    cut.visual_cond_noise_aug,
+                    cut.audio_cond_noise_aug,
+                    cut.seed,
+                );
+                println!(
+                    "  [{}] Phase 1 CACHE HIT (cond_{}...) -> skipping Media Enc & Qwen3-VL!",
+                    cut.id,
+                    &key[..12]
+                );
+                prepared_slots[idx] = Some(PreparedCut {
+                    req: cut.clone(),
+                    frame_count: payload.frame_count,
+                    latent_t: payload.latent_t,
+                    lat_h: payload.lat_h,
+                    lat_w: payload.lat_w,
+                    audio_t: payload.audio_t,
+                    qwen_pos_bf16: payload.qwen_pos_bf16,
+                    text_len_pos: payload.text_len_pos,
+                    tags_pos: payload.tags_pos,
+                    qwen_neg_bf16: payload.qwen_neg_bf16,
+                    text_len_neg: payload.text_len_neg,
+                    tags_neg: payload.tags_neg,
+                    keyframes: payload.keyframes,
+                    refs: payload.refs,
+                    cond_video_rows,
+                    cond_audio_rows,
+                    locked_audio_latent: payload.locked_audio_latent,
+                });
+                cache_hits += 1;
+                continue;
+            }
+            miss_entries.push((idx, cut, Some((cache_dir.clone(), key))));
+        } else {
+            miss_entries.push((idx, cut, None));
+        }
+    }
+
+    let dit_preload = if !miss_entries.is_empty() {
+        // Check whether any cache-miss cut needs Video VAE Encoder or Audio VAE Encoder
+        let need_vvae_enc = miss_entries.iter().any(|(_, c, _)| {
+            !c.ref_images.is_empty()
+                || !c.ref_videos.is_empty()
+                || c.first_key.is_some()
+                || c.last_key.is_some()
+                || !c.guide_keys.is_empty()
+        });
+        let need_avae_enc = miss_entries.iter().any(|(_, c, _)| {
+            c.dialogue_wav.is_some()
+                || c.lock_audio_wav.is_some()
+                || c.silence
+                || !c.ref_audios.is_empty()
+                || !c.ref_video_audios.is_empty()
+        });
+
+        // PHASE 1a: Media Encoders (Video VAE Enc + Audio VAE Enc only -> <2 GiB base VRAM!)
+        let vvae_enc = if need_vvae_enc {
+            let t = Instant::now();
+            let v = VideoVae::load(&ctx, &mut ring, &models.video_vae_path, true, false)?;
+            println!("[Phase 1a] Loaded Video VAE (encoder) in {:.3}s", t.elapsed().as_secs_f64());
+            Some(v)
+        } else {
+            None
+        };
+        let avae_enc = if need_avae_enc {
+            let t = Instant::now();
+            let a = AudioVae::load(&ctx, &mut ring, &models.audio_vae_path, true)?;
+            println!("[Phase 1a] Loaded Audio VAE (encoder) in {:.3}s", t.elapsed().as_secs_f64());
+            Some(a)
+        } else {
+            None
+        };
+
+        let mut cache = ConditionCache::default();
+        let mut media_preps: Vec<(usize, MediaPreparedCut, Option<(String, String)>)> =
+            Vec::with_capacity(miss_entries.len());
+        for (idx, cut, cache_info) in miss_entries {
+            let tc = Instant::now();
+            let m = prepare_cut_media(
+                &ctx,
+                vvae_enc.as_ref(),
+                avae_enc.as_ref(),
+                &models.video_vae_path,
+                &mut cache,
+                cut,
+            )?;
+            println!(
+                "  [{}] Encoded media (refs={}, keyframes={}) in {:.3}s",
+                cut.id,
+                m.refs.len(),
+                m.keyframes.len(),
+                tc.elapsed().as_secs_f64()
+            );
+            media_preps.push((idx, m, cache_info));
+        }
+        drop(vvae_enc);
+        drop(avae_enc);
+
+        // PHASE 1b: Qwen3-VL-32B Text + Vision Conditioning
+        let tok = QwenTokenizer::load(&models.tokenizer_dir)?;
+        let t_qload = Instant::now();
+        let qwen = Qwen3VL32B::load(&ctx, &mut ring, &models.qwen_path)?;
+        if qwen.offloaded_layers.is_empty() {
+            println!(
+                "[Phase 1b] Loaded Qwen3-VL-32B ({} layers, all VRAM resident) in {:.3}s",
+                qwen.num_layers,
+                t_qload.elapsed().as_secs_f64()
+            );
+        } else {
+            println!(
+                "[Phase 1b] Loaded Qwen3-VL-32B ({} layers: {} VRAM resident + {} pinned-RAM async offload) in {:.3}s",
+                qwen.num_layers,
+                qwen.resident_layers,
+                qwen.offloaded_layers.len(),
+                t_qload.elapsed().as_secs_f64()
+            );
+        }
+
+        disk_busy.store(false, Ordering::SeqCst);
+        let preload = if media_preps.len() > 1 {
+            Some(BackgroundRamPreload::spawn(
+                PathBuf::from(&models.dit_path),
+                Arc::clone(&disk_busy),
+                8,
+            ))
+        } else {
+            None
+        };
+
+        for (idx, m, cache_info) in media_preps {
+            let tc = Instant::now();
+            let p = encode_cut_qwen(&ctx, &qwen, &tok, m);
+            println!(
+                "  [{}] Qwen3-VL encoded (text_len={}) in {:.3}s",
+                p.req.id,
+                p.text_len_pos,
+                tc.elapsed().as_secs_f64()
+            );
+            if let Some((ref dir, ref key)) = cache_info {
+                let payload = cond_cache::CachedPreparedPayload {
+                    frame_count: p.frame_count,
+                    latent_t: p.latent_t,
+                    lat_h: p.lat_h,
+                    lat_w: p.lat_w,
+                    audio_t: p.audio_t,
+                    qwen_pos_bf16: p.qwen_pos_bf16.clone(),
+                    text_len_pos: p.text_len_pos,
+                    tags_pos: p.tags_pos.clone(),
+                    qwen_neg_bf16: p.qwen_neg_bf16.clone(),
+                    text_len_neg: p.text_len_neg,
+                    tags_neg: p.tags_neg.clone(),
+                    keyframes: p.keyframes.iter().map(|kf| KeyframeCond {
+                        resolved_frame_index: kf.resolved_frame_index,
+                        video_latent: kf.video_latent.clone(),
+                        audio_latent: kf.audio_latent.clone(),
+                    }).collect(),
+                    refs: p.refs.iter().map(|blk| match blk {
+                        RefBlock::Image { latent, lh, lw } => RefBlock::Image {
+                            latent: latent.clone(),
+                            lh: *lh,
+                            lw: *lw,
+                        },
+                        RefBlock::Audio { audio_latent, rt } => RefBlock::Audio {
+                            audio_latent: audio_latent.clone(),
+                            rt: *rt,
+                        },
+                        RefBlock::VideoAudio {
+                            latent,
+                            vt,
+                            lh,
+                            lw,
+                            audio_latent,
+                            rt,
+                        } => RefBlock::VideoAudio {
+                            latent: latent.clone(),
+                            vt: *vt,
+                            lh: *lh,
+                            lw: *lw,
+                            audio_latent: audio_latent.clone(),
+                            rt: *rt,
+                        },
+                    }).collect(),
+                    locked_audio_latent: p.locked_audio_latent.clone(),
+                };
+                match cond_cache::save_prepared_cut_cache(dir, key, &payload) {
+                    Ok(saved) => println!("  [{}] Saved Phase 1 cache -> {}", p.req.id, saved.display()),
+                    Err(e) => eprintln!("  [{}] Warning: failed to save Phase 1 cache: {}", p.req.id, e),
+                }
+            }
+            prepared_slots[idx] = Some(p);
+        }
+        drop(qwen);
+        preload
+    } else {
+        disk_busy.store(false, Ordering::SeqCst);
+        None
+    };
+
+    let prepared: Vec<PreparedCut> = prepared_slots.into_iter().map(|s| s.unwrap()).collect();
+    if cache_hits == cuts.len() {
+        println!(
+            "[Phase 1] Done in {:.3}s ({}/{} disk cache hit — skipped VAEs & Qwen3-VL!)",
+            t_p1.elapsed().as_secs_f64(),
+            cache_hits,
+            cuts.len()
+        );
+    } else {
+        println!(
+            "[Phase 1] Done in {:.3}s ({}/{} disk cache hit)",
+            t_p1.elapsed().as_secs_f64(),
+            cache_hits,
+            cuts.len()
+        );
+    }
+
+    crate::cuda_mem::check_cancelled("Phase 1 -> Phase 2")?;
+
+    // ------------------------------------------------------------------------
+    // PHASE 2: MiniMax H3 DiT Sampling (Resident across all cuts!)
+    // ------------------------------------------------------------------------
+    let t_p2 = Instant::now();
+    let t_dload = Instant::now();
+    let mut dit = if let Some(preload) = dit_preload {
+        match preload.join() {
+            Ok(host_model) => MiniMaxH3Dit::load_from_host_ram(&ctx, &mut ring, &host_model)?,
+            Err(_) => MiniMaxH3Dit::load(&ctx, &mut ring, &models.dit_path)?,
+        }
+    } else {
+        MiniMaxH3Dit::load(&ctx, &mut ring, &models.dit_path)?
+    };
+    if dit.offloaded_layers.is_empty() {
+        println!(
+            "[Phase 2] Loaded MiniMax H3 DiT [{}] ({} layers, all VRAM resident) in {:.3}s",
+            dit.weight_format.label(),
+            dit.num_layers,
+            t_dload.elapsed().as_secs_f64()
+        );
+    } else {
+        println!(
+            "[Phase 2] Loaded MiniMax H3 DiT [{}] ({} layers: {} VRAM resident + {} pinned-RAM async offload) in {:.3}s",
+            dit.weight_format.label(),
+            dit.num_layers,
+            dit.resident_layers,
+            dit.offloaded_layers.len(),
+            t_dload.elapsed().as_secs_f64()
+        );
+    }
+    if !loras.is_empty() {
+        let t_lora = Instant::now();
+        dit.apply_loras(&ctx, loras)?;
+        println!(
+            "[Phase 2] Applied {} LoRA(s) in {:.3}s",
+            loras.len(),
+            t_lora.elapsed().as_secs_f64()
+        );
+    }
+
+    let mut sampled: Vec<SampledCut> = Vec::with_capacity(prepared.len());
+    for prep in &prepared {
+        sampled.push(sample_cut(&ctx, &dit, prep)?);
+    }
+    drop(dit);
+    println!("[Phase 2] Done in {:.3}s", t_p2.elapsed().as_secs_f64());
+
+    crate::cuda_mem::check_cancelled("Phase 2 -> Phase 3")?;
+
+    // ------------------------------------------------------------------------
+    // PHASE 3: Decode & Simultaneous Dual BT.709 FFmpeg Export
+    // ------------------------------------------------------------------------
+    let any_decode = sampled.iter().any(|s| !s.req.skip_decode);
+    if any_decode {
+        let t_p3 = Instant::now();
+        let t_vdec_l = Instant::now();
+        let any_vae_int8 = sampled.iter().any(|s| !s.req.skip_decode && s.req.video_vae_int8);
+        let vvae_dec = VideoVae::load_with_opts(&ctx, &mut ring, &models.video_vae_path, false, true, any_vae_int8)?;
+        let avae_dec = AudioVae::load(&ctx, &mut ring, &models.audio_vae_path, false)?;
+        println!(
+            "[Phase 3] Loaded Video VAE (dec{}) + Audio VAE (dec) in {:.3}s",
+            if any_vae_int8 { ", INT8-W8A8 ready" } else { ", FP16" },
+            t_vdec_l.elapsed().as_secs_f64()
+        );
+        for s in &sampled {
+            decode_and_export_cut(&ctx, &vvae_dec, &avae_dec, s)?;
+        }
+        println!("[Phase 3] Done in {:.3}s", t_p3.elapsed().as_secs_f64());
+    }
+
+    println!(
+        "=== ALL {} CUT(S) COMPLETED IN {:.3}s ===",
+        cuts.len(),
+        t_total.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Parse a project JSON manifest (`h3rust run-manifest project.json`) for multi-cut warm execution!
+pub fn run_manifest(manifest_path: &str, device: Option<i32>) -> Result<(), String> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("read manifest {}: {}", manifest_path, e))?;
+    let root = json::parse_json(&raw)?;
+    let obj = root.as_object().ok_or("manifest root must be JSON object")?;
+
+    let get_str = |m: &HashMap<String, JsonValue>, k: &str| -> Option<String> {
+        m.get(k).and_then(|v| v.as_str()).map(|s| s.to_string())
+    };
+    let get_usize = |m: &HashMap<String, JsonValue>, k: &str| -> Option<usize> {
+        m.get(k).and_then(|v| v.as_i64()).map(|n| n as usize)
+    };
+    let get_f64 = |m: &HashMap<String, JsonValue>, k: &str| -> Option<f64> {
+        m.get(k).and_then(|v| v.as_f64())
+    };
+    let get_bool = |m: &HashMap<String, JsonValue>, k: &str| -> Option<bool> {
+        m.get(k).and_then(|v| v.as_bool())
+    };
+    let get_str_arr = |m: &HashMap<String, JsonValue>, k: &str| -> Vec<String> {
+        m.get(k)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let mut models = ModelPaths::default();
+    if let Some(m) = get_str(obj, "model") {
+        models.dit_path = resolve_model_path(&m);
+    }
+    if let Some(p) = get_str(obj, "qwen_path") {
+        models.qwen_path = p;
+    }
+    if let Some(p) = get_str(obj, "video_vae_path") {
+        models.video_vae_path = p;
+    }
+    if let Some(p) = get_str(obj, "audio_vae_path") {
+        models.audio_vae_path = p;
+    }
+    if let Some(p) = get_str(obj, "tokenizer_dir") {
+        models.tokenizer_dir = p;
+    }
+
+    let mut loras: Vec<LoraSpec> = Vec::new();
+    if let Some(arr) = obj.get("loras").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                loras.push(parse_lora_spec(s)?);
+            } else if let Some(lo) = item.as_object() {
+                let path = get_str(lo, "path").ok_or("lora object missing 'path'")?;
+                let strength = get_f64(lo, "strength").unwrap_or(1.0) as f32;
+                let mode = if let Some(m) = get_str(lo, "mode") {
+                    match m.as_str() {
+                        "comfy" | "merge" => LoraMode::ComfyMerge,
+                        "bypass" => LoraMode::Bypass,
+                        "f32merge" => LoraMode::F32Merge,
+                        other => return Err(format!("invalid lora mode '{}'", other)),
+                    }
+                } else if lo.get("merge").and_then(|v| v.as_bool()) == Some(false) {
+                    LoraMode::Bypass
+                } else {
+                    LoraMode::ComfyMerge
+                };
+                loras.push(LoraSpec {
+                    path,
+                    strength,
+                    mode,
+                });
+            }
+        }
+    }
+
+    let parse_sigmas_json = |m: &HashMap<String, JsonValue>| -> Result<Option<Vec<f64>>, String> {
+        let Some(v) = m.get("sigmas") else {
+            return Ok(None);
+        };
+        if let Some(s) = v.as_str() {
+            return Ok(Some(parse_sigmas_str(s)?));
+        }
+        if let Some(arr) = v.as_array() {
+            let mut out = Vec::with_capacity(arr.len());
+            for x in arr {
+                let f = x.as_f64().ok_or("sigmas array must contain numbers")?;
+                out.push(f);
+            }
+            if out.len() < 2 {
+                return Err("sigmas array must have at least 2 values".to_string());
+            }
+            return Ok(Some(out));
+        }
+        Err("'sigmas' must be a comma-separated string or array of numbers".to_string())
+    };
+
+    // Project-wide defaults (fixed project resolution & fps, e.g. 1280x704 @ 24fps, default Express 3!)
+    let mut base = CutRequest::default();
+    if let Some(p) = get_str(obj, "preset") {
+        base.apply_preset(&p)?;
+    }
+    if let Some(v) = get_usize(obj, "width") { base.width = v; }
+    if let Some(v) = get_usize(obj, "height") { base.height = v; }
+    if let Some(v) = get_usize(obj, "fps") { base.fps = v; }
+    if let Some(v) = get_usize(obj, "frames") { base.frames = v; }
+    if let Some(v) = get_usize(obj, "steps") {
+        base.steps = v;
+        if obj.get("sigmas").is_none() && obj.get("preset").is_none() {
+            base.manual_sigmas = None;
+            if base.scheduler == "manual" {
+                base.scheduler = "simple".to_string();
+            }
+        }
+    }
+    if let Some(v) = get_str(obj, "sampler") { base.sampler = v; }
+    if let Some(v) = get_str(obj, "scheduler") {
+        base.scheduler = v;
+        if base.scheduler != "manual" && obj.get("sigmas").is_none() {
+            base.manual_sigmas = None;
+        }
+    }
+    if let Some(ms) = parse_sigmas_json(obj)? {
+        base.steps = ms.len() - 1;
+        base.manual_sigmas = Some(ms);
+        base.scheduler = "manual".to_string();
+    }
+    if let Some(v) = get_f64(obj, "cfg") { base.cfg = v as f32; }
+    if let Some(v) = get_f64(obj, "shift_video") { base.shift_video = v; }
+    if let Some(v) = get_f64(obj, "shift_audio") { base.shift_audio = v; }
+    if let Some(v) = get_f64(obj, "visual_cond_noise_aug") { base.visual_cond_noise_aug = v; }
+    if let Some(v) = get_f64(obj, "audio_cond_noise_aug") { base.audio_cond_noise_aug = v; }
+    if get_bool(obj, "no_cond_noise_aug") == Some(true) {
+        base.visual_cond_noise_aug = 1.0;
+        base.audio_cond_noise_aug = 1.0;
+    }
+    if let Some(v) = get_str(obj, "ref_image_size") { base.ref_image_size = v; }
+    if let Some(v) = get_bool(obj, "use_sparse_attn") { base.use_sparse_attn = v; }
+    if let Some(v) = get_f64(obj, "sparse_tau") { base.sparse_tau = v as f32; }
+    if let Some(v) = get_usize(obj, "dense_head_blocks") { base.dense_head_blocks = v; }
+    if let Some(v) = get_bool(obj, "dense_first_step") { base.dense_first_step = v; }
+    if let Some(v) = get_bool(obj, "fp8_pv") {
+        base.fp8_pv_mode = if v { Fp8PvMode::All } else { Fp8PvMode::Off };
+    } else if let Some(s) = get_str(obj, "fp8_pv").or_else(|| get_str(obj, "fp8_pv_mode")) {
+        base.fp8_pv_mode = match s.to_ascii_lowercase().as_str() {
+            "step0" | "hybrid" => Fp8PvMode::Step0Only,
+            "all" | "on" | "true" => Fp8PvMode::All,
+            "off" | "none" | "false" => Fp8PvMode::Off,
+            "fp8++" | "fp8_attn" | "mma_fp8" | "fp8qkpv" => Fp8PvMode::Fp8QkPv,
+            "fp8++_hq" | "fp8_hq" | "dense_fp8_hq" | "fp8-hq" => Fp8PvMode::Fp8QkPvDetailBf16,
+            _ => return Err(format!("invalid fp8_pv_mode '{}'", s)),
+        };
+    }
+    if get_bool(obj, "dense_fp8") == Some(true) {
+        base.use_sparse_attn = true;
+        base.fp8_pv_mode = Fp8PvMode::Fp8QkPv;
+        base.sparse_tau = 0.0;
+        base.previz_band_sec = 0.0;
+        base.pv_skip_log2 = -1000.0;
+    }
+    if get_bool(obj, "dense_fp8_hq") == Some(true) {
+        base.use_sparse_attn = true;
+        base.fp8_pv_mode = Fp8PvMode::Fp8QkPvDetailBf16;
+        base.sparse_tau = 0.0;
+        base.previz_band_sec = 0.0;
+        base.pv_skip_log2 = -1000.0;
+    }
+    if let Some(v) = get_bool(obj, "torch_rng") { base.use_torch_rng = v; }
+    if let Some(v) = get_f64(obj, "pv_skip_log2") { base.pv_skip_log2 = v as f32; }
+    if let Some(v) = get_f64(obj, "previz_band_sec") { base.previz_band_sec = v as f32; }
+    if let Some(v) = get_f64(obj, "previz_scale") { base.previz_scale = v as f32; }
+    if let Some(v) = get_bool(obj, "video_vae_int8") { base.video_vae_int8 = v; }
+    if let Some(v) = get_str(obj, "cond_cache_dir") { base.cond_cache_dir = Some(v); }
+    if let Some(v) = get_bool(obj, "export_preview") { base.export_preview = v; }
+    let shared_ref_images = get_str_arr(obj, "shared_ref_images");
+
+    let cuts_arr = obj
+        .get("cuts")
+        .and_then(|v| v.as_array())
+        .ok_or("manifest missing 'cuts' array")?;
+
+    let mut cuts = Vec::with_capacity(cuts_arr.len());
+    for (idx, item) in cuts_arr.iter().enumerate() {
+        let co = item.as_object().ok_or("each cut must be a JSON object")?;
+        let mut c = base.clone();
+        c.id = get_str(co, "id").unwrap_or_else(|| format!("cut_{:03}", idx + 1));
+        c.prompt = crate::tokenizer::normalize_prompt_text(&get_str(co, "prompt").unwrap_or_default());
+        c.negative_prompt = get_str(co, "negative_prompt").map(|s| crate::tokenizer::normalize_prompt_text(&s));
+        if let Some(p) = get_str(co, "preset") { c.apply_preset(&p)?; }
+        if let Some(v) = get_usize(co, "width") { c.width = v; }
+        if let Some(v) = get_usize(co, "height") { c.height = v; }
+        if let Some(v) = get_usize(co, "frames") { c.frames = v; }
+        if let Some(v) = get_usize(co, "steps") {
+            c.steps = v;
+            if co.get("sigmas").is_none() && co.get("preset").is_none() {
+                c.manual_sigmas = None;
+                if c.scheduler == "manual" {
+                    c.scheduler = "simple".to_string();
+                }
+            }
+        }
+        if let Some(v) = get_str(co, "sampler") { c.sampler = v; }
+        if let Some(v) = get_str(co, "scheduler") {
+            c.scheduler = v;
+            if c.scheduler != "manual" && co.get("sigmas").is_none() {
+                c.manual_sigmas = None;
+            }
+        }
+        if let Some(ms) = parse_sigmas_json(co)? {
+            c.steps = ms.len() - 1;
+            c.manual_sigmas = Some(ms);
+            c.scheduler = "manual".to_string();
+        }
+        if let Some(v) = get_bool(co, "dense_first_step") { c.dense_first_step = v; }
+        if let Some(v) = get_bool(co, "fp8_pv") {
+            c.fp8_pv_mode = if v { Fp8PvMode::All } else { Fp8PvMode::Off };
+        } else if let Some(s) = get_str(co, "fp8_pv").or_else(|| get_str(co, "fp8_pv_mode")) {
+            c.fp8_pv_mode = match s.to_ascii_lowercase().as_str() {
+                "step0" | "hybrid" => Fp8PvMode::Step0Only,
+                "all" | "on" | "true" => Fp8PvMode::All,
+                "off" | "none" | "false" => Fp8PvMode::Off,
+                "fp8++" | "fp8_attn" | "mma_fp8" | "fp8qkpv" => Fp8PvMode::Fp8QkPv,
+                "fp8++_hq" | "fp8_hq" | "dense_fp8_hq" | "fp8-hq" => Fp8PvMode::Fp8QkPvDetailBf16,
+                _ => return Err(format!("invalid fp8_pv_mode '{}'", s)),
+            };
+        }
+        if get_bool(co, "dense_fp8") == Some(true) {
+            c.use_sparse_attn = true;
+            c.fp8_pv_mode = Fp8PvMode::Fp8QkPv;
+            c.sparse_tau = 0.0;
+            c.previz_band_sec = 0.0;
+            c.pv_skip_log2 = -1000.0;
+        }
+        if get_bool(co, "dense_fp8_hq") == Some(true) {
+            c.use_sparse_attn = true;
+            c.fp8_pv_mode = Fp8PvMode::Fp8QkPvDetailBf16;
+            c.sparse_tau = 0.0;
+            c.previz_band_sec = 0.0;
+            c.pv_skip_log2 = -1000.0;
+        }
+        if let Some(v) = get_bool(co, "torch_rng") { c.use_torch_rng = v; }
+        if let Some(v) = get_f64(co, "pv_skip_log2") { c.pv_skip_log2 = v as f32; }
+        if let Some(v) = get_f64(co, "previz_band_sec") { c.previz_band_sec = v as f32; }
+        if let Some(v) = get_f64(co, "previz_scale") { c.previz_scale = v as f32; }
+        if let Some(v) = get_bool(co, "video_vae_int8") { c.video_vae_int8 = v; }
+        if let Some(v) = get_str(co, "cond_cache_dir") { c.cond_cache_dir = Some(v); }
+        if let Some(v) = get_f64(co, "visual_cond_noise_aug") { c.visual_cond_noise_aug = v; }
+        if let Some(v) = get_f64(co, "audio_cond_noise_aug") { c.audio_cond_noise_aug = v; }
+        if get_bool(co, "no_cond_noise_aug") == Some(true) {
+            c.visual_cond_noise_aug = 1.0;
+            c.audio_cond_noise_aug = 1.0;
+        }
+        if let Some(v) = co.get("seed").and_then(|x| x.as_i64()) { c.seed = v as u64; }
+        c.ref_images = shared_ref_images.clone();
+        c.ref_images.extend(get_str_arr(co, "ref_images"));
+        c.ref_videos = get_str_arr(co, "ref_videos");
+        c.ref_audios = get_str_arr(co, "ref_audios");
+        c.first_key = get_str(co, "first_key");
+        c.last_key = get_str(co, "last_key");
+        if let Some(arr) = co.get("guide_keys").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(pair) = item.as_array() {
+                    if pair.len() == 2 {
+                        if let (Some(p), Some(f)) = (pair[0].as_str(), pair[1].as_i64()) {
+                            c.guide_keys.push((f as isize, p.to_string()));
+                        } else if let (Some(f), Some(p)) = (pair[0].as_i64(), pair[1].as_str()) {
+                            c.guide_keys.push((f as isize, p.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        c.dialogue_wav = get_str(co, "dialogue_wav");
+        c.lock_audio_wav = get_str(co, "lock_audio_wav");
+        c.silence = get_bool(co, "silence")
+            .unwrap_or(c.dialogue_wav.is_none() && c.lock_audio_wav.is_none());
+        c.out_prefix = get_str(co, "out_prefix")
+            .unwrap_or_else(|| format!("output/{}", c.id));
+        cuts.push(c);
+    }
+
+    run_cuts(&models, &loras, &cuts, device)
+}
+
+/// Parse `--lora <path>[:strength][:merge]` (Windows drive letters like `D:\...` handled safely!).
+pub fn parse_lora_spec(spec: &str) -> Result<LoraSpec, String> {
+    // Preserve Windows drive prefix `X:` before splitting optional `:strength[:merge]`
+    let (prefix, rest) = if spec.len() >= 2 && spec.as_bytes()[1] == b':' {
+        (&spec[..2], &spec[2..])
+    } else {
+        ("", spec)
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    let raw_path = format!("{}{}", prefix, parts[0]);
+    let path = if raw_path.eq_ignore_ascii_case("turbo") || raw_path.eq_ignore_ascii_case("turbo4") {
+        resolve_models_root()
+            .join("loras")
+            .join(DEFAULT_TURBO_LORA_FILENAME)
+            .to_string_lossy()
+            .to_string()
+    } else if Path::new(&raw_path).is_file() {
+        raw_path
+    } else {
+        let cand = resolve_models_root().join("loras").join(&raw_path);
+        if cand.is_file() {
+            cand.to_string_lossy().to_string()
+        } else {
+            raw_path
+        }
+    };
+    let mut strength = 1.0f32;
+    let mut mode = LoraMode::ComfyMerge;
+    for p in parts.iter().skip(1) {
+        if *p == "comfy" || *p == "merge" {
+            mode = LoraMode::ComfyMerge;
+        } else if *p == "bypass" {
+            mode = LoraMode::Bypass;
+        } else if *p == "f32merge" {
+            mode = LoraMode::F32Merge;
+        } else if let Ok(v) = p.parse::<f32>() {
+            strength = v;
+        } else {
+            return Err(format!("invalid lora option '{}' in '{}'", p, spec));
+        }
+    }
+    Ok(LoraSpec {
+        path,
+        strength,
+        mode,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_key_bounds_match_comfyui() {
+        assert_eq!(resolve_guide_frame_idx(0, 124).unwrap(), 0);
+        assert_eq!(resolve_guide_frame_idx(123, 124).unwrap(), 123);
+        assert_eq!(resolve_guide_frame_idx(-1, 124).unwrap(), 123);
+        assert_eq!(resolve_guide_frame_idx(-124, 124).unwrap(), 0);
+        assert!(resolve_guide_frame_idx(124, 124).is_err());
+        assert!(resolve_guide_frame_idx(-125, 124).is_err());
+    }
+
+    #[test]
+    fn validate_cut_rejects_conflicting_audio_and_bad_guide() {
+        let mut req = CutRequest::default();
+        req.lock_audio_wav = Some("a.wav".to_string());
+        req.silence = true;
+        assert!(validate_cut(&req).is_err());
+
+        req.silence = false;
+        req.dialogue_wav = Some("b.wav".to_string());
+        assert!(validate_cut(&req).is_err());
+
+        req.dialogue_wav = None;
+        assert!(validate_cut(&req).is_ok());
+
+        req.guide_keys.push((124, "k.png".to_string()));
+        assert!(validate_cut(&req).is_err());
+
+        req.guide_keys = vec![(-125, "k.png".to_string())];
+        assert!(validate_cut(&req).is_err());
+
+        req.guide_keys = vec![(-1, "k.png".to_string())];
+        assert!(validate_cut(&req).is_ok());
+    }
+
+    #[test]
+    fn cond_noise_aug_matches_pytorch_and_disables_at_one() {
+        let mut rows = vec![1.0f32; 96];
+        apply_cond_noise_aug(&mut rows, 1.0, 3101);
+        assert!(rows.iter().all(|&v| v == 1.0));
+
+        let mut aug_rows = vec![1.0f32; 96];
+        apply_cond_noise_aug(&mut aug_rows, 0.999, 3101);
+        let expected0 = 0.999f32 * 1.0 + 0.001f32 * (-0.16025127f32);
+        assert!((aug_rows[0] - expected0).abs() < 1e-7);
+    }
+
+    #[test]
+    fn dense_first_step_defaults_true_and_can_disable_in_manifest() {
+        let mut base = CutRequest::default();
+        assert!(base.dense_first_step);
+        let root = json::parse_json(r#"{"dense_first_step": false}"#).unwrap();
+        let obj = root.as_object().unwrap();
+        if let Some(v) = obj.get("dense_first_step").and_then(|x| x.as_bool()) {
+            base.dense_first_step = v;
+        }
+        assert!(!base.dense_first_step);
+    }
+
+    #[test]
+    fn turbo_lora_shorthand_resolves_to_models_loras_dir() {
+        let spec = parse_lora_spec("turbo:0.8:merge").unwrap();
+        assert!(spec.path.ends_with(DEFAULT_TURBO_LORA_FILENAME));
+        assert!((spec.strength - 0.8).abs() < 1e-6);
+        assert_eq!(spec.mode, LoraMode::ComfyMerge);
+        let spec_def = parse_lora_spec("turbo").unwrap();
+        assert_eq!(spec_def.mode, LoraMode::ComfyMerge);
+        let spec_byp = parse_lora_spec("turbo:1.0:bypass").unwrap();
+        assert_eq!(spec_byp.mode, LoraMode::Bypass);
+        let spec_f32 = parse_lora_spec("turbo:1.0:f32merge").unwrap();
+        assert_eq!(spec_f32.mode, LoraMode::F32Merge);
+    }
+
+    #[test]
+    fn scale_previz_dims_preserves_aspect_ratio_and_32px_alignment() {
+        assert_eq!(scale_previz_dims(1280, 704, 1.0), (1280, 704));
+        assert_eq!(scale_previz_dims(1280, 704, 0.5), (640, 352));
+        let (w75, h75) = scale_previz_dims(1280, 704, 0.75);
+        assert_eq!(w75 % 32, 0);
+        assert_eq!(h75 % 32, 0);
+        let orig_r = 1280.0 / 704.0;
+        let scaled_r = w75 as f64 / h75 as f64;
+        assert!((scaled_r / orig_r - 1.0).abs() < 0.005);
+    }
+
+    #[test]
+    fn default_cut_request_matches_quality_priority_preset_b() {
+        let req = CutRequest::default();
+        assert!(req.use_sparse_attn);
+        assert_eq!(req.fp8_pv_mode, Fp8PvMode::Fp8QkPvDetailBf16);
+        assert_eq!(req.sparse_tau, 0.0);
+        assert_eq!(req.previz_band_sec, 0.0);
+        assert!(req.pv_skip_log2 <= -100.0);
+        assert!((req.previz_scale - 0.5).abs() < 1e-6);
+        assert!(req.video_vae_int8);
+    }
+}
