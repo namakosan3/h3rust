@@ -235,6 +235,7 @@ pub struct CutRecord {
     pub name: String,
     pub active_take_id: Option<String>,
     pub link_source: Option<CutLinkSource>,
+    pub settings: Option<JsonValue>,
     pub created_at: u64,
 }
 
@@ -255,17 +256,26 @@ impl CutRecord {
                 .map(CutLinkSource::to_json)
                 .unwrap_or(JsonValue::Null),
         );
+        m.insert(
+            "settings".into(),
+            self.settings.clone().unwrap_or(JsonValue::Null),
+        );
         m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
         JsonValue::from_obj(m)
     }
 
     pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let settings = v.get("settings").and_then(|s| match s {
+            JsonValue::Object(_) => Some(s.clone()),
+            _ => None,
+        });
         Some(Self {
             id: v.get_str("id")?.to_string(),
             number: v.get_i64("number").unwrap_or(0) as i32,
             name: v.get_str("name").unwrap_or("").to_string(),
             active_take_id: v.get_str("active_take_id").map(String::from),
             link_source: v.get("link_source").and_then(CutLinkSource::from_json),
+            settings,
             created_at: v.get_u64("created_at").unwrap_or(0),
         })
     }
@@ -282,6 +292,7 @@ pub struct TakeRecord {
     pub status: String, // running | done | failed | cancelled
     pub error: Option<String>,
     pub gpu_pci_bus: String,
+    pub gpu_name: String,
     pub width: usize,
     pub height: usize,
     pub frames: usize,
@@ -297,8 +308,10 @@ pub struct TakeRecord {
     pub enhanced_prompt: Option<String>,
     pub negative_prompt: String,
     pub enhanced_negative_prompt: Option<String>,
+    pub auto_enhance: Option<bool>,
+    pub enhance_style: Option<String>,
     pub param_mode: String, // auto | manual
-    pub priority: String,   // speed | balanced | quality
+    pub priority: String,   // fastest | speed | balanced | quality
     pub manual_params: JsonValue,
     pub audio_mode: String, // auto | dialogue | lock | silence
     pub resolved_model: String,
@@ -306,6 +319,7 @@ pub struct TakeRecord {
     pub resolved_args: Vec<String>,
     pub assets: TakeAssets,
     pub link_source: Option<CutLinkSource>,
+    pub last_key_link_source: Option<CutLinkSource>,
     pub video_preview: Option<String>,
     pub video_master: Option<String>,
     pub audio_wav: Option<String>,
@@ -327,6 +341,7 @@ impl TakeRecord {
             self.error.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
         );
         m.insert("gpu_pci_bus".into(), JsonValue::Str(self.gpu_pci_bus.clone()));
+        m.insert("gpu_name".into(), JsonValue::Str(self.gpu_name.clone()));
         m.insert("width".into(), JsonValue::Number(self.width as f64));
         m.insert("height".into(), JsonValue::Number(self.height as f64));
         m.insert("frames".into(), JsonValue::Number(self.frames as f64));
@@ -351,6 +366,17 @@ impl TakeRecord {
                 .map(JsonValue::Str)
                 .unwrap_or(JsonValue::Null),
         );
+        m.insert(
+            "auto_enhance".into(),
+            self.auto_enhance.map(JsonValue::Bool).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "enhance_style".into(),
+            self.enhance_style
+                .clone()
+                .map(JsonValue::Str)
+                .unwrap_or(JsonValue::Null),
+        );
         m.insert("param_mode".into(), JsonValue::Str(self.param_mode.clone()));
         m.insert("priority".into(), JsonValue::Str(self.priority.clone()));
         m.insert("manual_params".into(), self.manual_params.clone());
@@ -365,6 +391,13 @@ impl TakeRecord {
         m.insert(
             "link_source".into(),
             self.link_source
+                .as_ref()
+                .map(CutLinkSource::to_json)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "last_key_link_source".into(),
+            self.last_key_link_source
                 .as_ref()
                 .map(CutLinkSource::to_json)
                 .unwrap_or(JsonValue::Null),
@@ -404,6 +437,7 @@ impl TakeRecord {
             status: v.get_str("status").unwrap_or("done").to_string(),
             error: v.get_str("error").map(String::from),
             gpu_pci_bus: v.get_str("gpu_pci_bus").unwrap_or("").to_string(),
+            gpu_name: v.get_str("gpu_name").unwrap_or("").to_string(),
             width: v.get_u64("width").unwrap_or(1280) as usize,
             height: v.get_u64("height").unwrap_or(704) as usize,
             frames: v.get_u64("frames").unwrap_or(124) as usize,
@@ -419,8 +453,13 @@ impl TakeRecord {
             enhanced_prompt: v.get_str("enhanced_prompt").map(String::from),
             negative_prompt: v.get_str("negative_prompt").unwrap_or("").to_string(),
             enhanced_negative_prompt: v.get_str("enhanced_negative_prompt").map(String::from),
+            auto_enhance: v.get_bool("auto_enhance"),
+            enhance_style: v
+                .get_str("enhance_style")
+                .filter(|s| !s.is_empty())
+                .map(String::from),
             param_mode: v.get_str("param_mode").unwrap_or("auto").to_string(),
-            priority: v.get_str("priority").unwrap_or("balanced").to_string(),
+            priority: v.get_str("priority").unwrap_or("speed").to_string(),
             manual_params: v
                 .get("manual_params")
                 .cloned()
@@ -434,6 +473,7 @@ impl TakeRecord {
                 .map(TakeAssets::from_json)
                 .unwrap_or_default(),
             link_source: v.get("link_source").and_then(CutLinkSource::from_json),
+            last_key_link_source: v.get("last_key_link_source").and_then(CutLinkSource::from_json),
             video_preview: v.get_str("video_preview").map(String::from),
             video_master: v.get_str("video_master").map(String::from),
             audio_wav: v.get_str("audio_wav").map(String::from),
@@ -494,6 +534,7 @@ pub struct ProjectData {
     pub default_width: usize,
     pub default_height: usize,
     pub default_fps: usize,
+    pub last_selected_cut_id: Option<String>,
     pub assets: BTreeMap<String, AssetMeta>,
     pub cuts: Vec<CutRecord>,
     pub takes: Vec<TakeRecord>,
@@ -510,6 +551,13 @@ impl ProjectData {
         m.insert("default_width".into(), JsonValue::Number(self.default_width as f64));
         m.insert("default_height".into(), JsonValue::Number(self.default_height as f64));
         m.insert("default_fps".into(), JsonValue::Number(self.default_fps as f64));
+        m.insert(
+            "last_selected_cut_id".into(),
+            self.last_selected_cut_id
+                .clone()
+                .map(JsonValue::Str)
+                .unwrap_or(JsonValue::Null),
+        );
 
         let mut amap = JsonValue::obj();
         for (k, v) in &self.assets {
@@ -563,6 +611,10 @@ impl ProjectData {
             default_width: v.get_u64("default_width").unwrap_or(1280) as usize,
             default_height: v.get_u64("default_height").unwrap_or(704) as usize,
             default_fps: v.get_u64("default_fps").unwrap_or(24) as usize,
+            last_selected_cut_id: v
+                .get_str("last_selected_cut_id")
+                .filter(|s| !s.is_empty())
+                .map(String::from),
             assets,
             cuts,
             takes,
@@ -648,6 +700,7 @@ impl ProjectStore {
         fs::create_dir_all(dir.join("outputs")).map_err(|e| format!("mkdir outputs: {}", e))?;
         fs::create_dir_all(dir.join("renders")).map_err(|e| format!("mkdir renders: {}", e))?;
         let now = now_unix_secs();
+        let initial_cut_id = make_unique_id("cut");
         let proj = ProjectData {
             id,
             name: if name.trim().is_empty() {
@@ -660,13 +713,15 @@ impl ProjectStore {
             default_width: width,
             default_height: height,
             default_fps: fps,
+            last_selected_cut_id: Some(initial_cut_id.clone()),
             assets: BTreeMap::new(),
             cuts: vec![CutRecord {
-                id: make_unique_id("cut"),
+                id: initial_cut_id,
                 number: 0,
                 name: "Cut 0".to_string(),
                 active_take_id: None,
                 link_source: None,
+                settings: None,
                 created_at: now,
             }],
             takes: Vec::new(),
@@ -755,9 +810,64 @@ impl ProjectStore {
         Ok((p, meta))
     }
 
+    /// Recover any stale `running`/`queued` takes left behind after a previous server restart/crash.
+    pub fn recover_stale_takes(&self) -> usize {
+        let Ok(projects) = self.list_projects() else {
+            return 0;
+        };
+        let mut recovered = 0usize;
+        for mut proj in projects {
+            let mut changed = false;
+            for t in &mut proj.takes {
+                if t.status == "running" || t.status == "queued" {
+                    t.status = "cancelled".to_string();
+                    if t.error.is_none() {
+                        t.error = Some("サーバー再起動により中断されました".to_string());
+                    }
+                    changed = true;
+                    recovered += 1;
+                }
+            }
+            if changed {
+                let _ = self.save_project(&proj);
+            }
+        }
+        recovered
+    }
+
     /// Delete selected takes and garbage-collect assets no longer referenced by any remaining take.
-    pub fn delete_takes(&self, proj: &mut ProjectData, take_ids: &[String]) -> Result<usize, String> {
-        let del_set: HashSet<&str> = take_ids.iter().map(|s| s.as_str()).collect();
+    /// Protects any take currently adopted by a Cut (`active_take_id`) or live `running`/`queued` in `JobManager`.
+    pub fn delete_takes(
+        &self,
+        proj: &mut ProjectData,
+        take_ids: &[String],
+        live_active_take_ids: &HashSet<String>,
+    ) -> Result<(usize, usize), String> {
+        let mut protected: HashSet<String> = HashSet::new();
+        for cut in &proj.cuts {
+            if let Some(ref aid) = cut.active_take_id {
+                protected.insert(aid.clone());
+            }
+        }
+        for tid in live_active_take_ids {
+            protected.insert(tid.clone());
+        }
+
+        let mut skipped_protected = 0usize;
+        let mut del_set: HashSet<&str> = HashSet::new();
+        for id in take_ids {
+            if protected.contains(id) {
+                skipped_protected += 1;
+            } else {
+                del_set.insert(id.as_str());
+            }
+        }
+        if del_set.is_empty() && skipped_protected > 0 {
+            return Err(
+                "カットで選択中（採用中）または生成中・キュー待機中の履歴は削除できません".to_string(),
+            );
+        }
+
         let odir = self.outputs_dir(&proj.id)?;
         let before = proj.takes.len();
         let mut removed = Vec::new();
@@ -776,7 +886,7 @@ impl ProjectStore {
                 }
             }
         }
-        // Repair cut active_take_id if deleted
+        // Repair cut active_take_id if somehow deleted
         for cut in &mut proj.cuts {
             if let Some(ref aid) = cut.active_take_id {
                 if del_set.contains(aid.as_str()) {
@@ -799,6 +909,14 @@ impl ProjectStore {
         for t in &proj.takes {
             t.assets.collect_ids(&mut still_referenced);
         }
+        // Also protect any asset currently referenced by a Cut's persisted Generation Settings
+        for c in &proj.cuts {
+            if let Some(ref settings) = c.settings {
+                if let Some(assets_v) = settings.get("assets") {
+                    TakeAssets::from_json(assets_v).collect_ids(&mut still_referenced);
+                }
+            }
+        }
         let adir = self.assets_dir(&proj.id)?;
         for cand in deleted_asset_candidates {
             if !still_referenced.contains(&cand) {
@@ -808,6 +926,6 @@ impl ProjectStore {
             }
         }
         self.save_project(proj)?;
-        Ok(before - proj.takes.len())
+        Ok((before - proj.takes.len(), skipped_protected))
     }
 }

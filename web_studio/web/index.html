@@ -8,11 +8,39 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <span class="logo-dot"></span>
-      <h1>h3rust Web Studio</h1>
-      <span id="engineStatus" class="badge badge-muted" data-i18n="engine_connecting">接続中...</span>
-      <span id="enhancerStatus" class="badge badge-muted clickable-badge" data-i18n="enh_checking" data-i18n-title="enh_open_tip" title="クリックでエンハンサー設定を開く">エンハンサー: 確認中...</span>
+    <div class="topbar-row-top">
+      <div class="brand">
+        <span class="logo-dot"></span>
+        <h1>h3rust Web Studio</h1>
+        <span id="engineStatus" class="badge badge-muted" data-i18n="engine_connecting">接続中...</span>
+        <span id="enhancerStatus" class="badge badge-muted clickable-badge" data-i18n="enh_checking" data-i18n-title="enh_open_tip" title="クリックでエンハンサー設定を開く">エンハンサー: 確認中...</span>
+      </div>
+      <div id="queueWidget" class="queue-widget">
+        <div class="queue-bar" id="queueBar">
+          <span id="queueDot" class="queue-dot idle"></span>
+          <div class="queue-bar-main" id="queueBarSummary">
+            <div class="queue-bar-top">
+              <span id="queueCurrentLabel" class="queue-cur-label" data-i18n="queue_idle">キュー: 待機なし</span>
+              <span id="queuePctText" class="queue-pct hidden">0%</span>
+            </div>
+            <div id="queueMiniTrack" class="queue-mini-track hidden">
+              <div id="queueMiniFill" class="queue-mini-fill" style="width: 0%"></div>
+            </div>
+          </div>
+          <button type="button" id="btnQueueCancelCurrent" class="btn btn-xs btn-danger hidden" data-i18n="btn_cancel">キャンセル</button>
+          <button type="button" id="btnQueueToggle" class="btn btn-xs queue-toggle-btn" aria-haspopup="true" aria-expanded="false">
+            <span id="queueCountBadge" class="queue-count-badge">残り 0</span>
+            <span class="queue-caret">▾</span>
+          </button>
+        </div>
+        <div id="queueDropdown" class="queue-dropdown hidden" role="menu">
+          <div class="queue-dd-head">
+            <span data-i18n="queue_dd_title">生成キュー</span>
+            <button type="button" id="btnQueueClearWaiting" class="btn btn-xs btn-danger hidden" data-i18n="queue_clear_waiting">待機をすべてキャンセル</button>
+          </div>
+          <div id="queueDropdownBody" class="queue-dd-body"></div>
+        </div>
+      </div>
     </div>
     <div class="topbar-controls">
       <div class="control-group">
@@ -310,15 +338,15 @@
                 <span data-i18n="prio_fastest_desc">疎FP8++・最速プレビュー向け</span>
               </div>
             </label>
-            <label class="prio-card">
-              <input type="radio" name="priority" value="speed" />
+            <label class="prio-card active">
+              <input type="radio" name="priority" value="speed" checked />
               <div>
                 <strong data-i18n="prio_speed">速度優先</strong>
                 <span data-i18n="prio_speed_desc">密FP8++・リテイク量産向け</span>
               </div>
             </label>
-            <label class="prio-card active">
-              <input type="radio" name="priority" value="balanced" checked />
+            <label class="prio-card">
+              <input type="radio" name="priority" value="balanced" />
               <div>
                 <strong data-i18n="prio_balanced">バランス（推奨）</strong>
                 <span data-i18n="prio_balanced_desc">高品質＋高速の標準設定</span>
@@ -554,6 +582,16 @@
             <input id="enhTopK" type="number" step="1" min="1" max="1000" data-i18n-placeholder="enh_top_k_ph" placeholder="空欄=既定 (例: 40)" />
           </div>
         </div>
+        <div class="row-2">
+          <div class="field">
+            <label for="enhMaxTokens" data-i18n="enh_max_tokens">Max Tokens（最大出力トークン数・既定 1536）</label>
+            <input id="enhMaxTokens" type="number" step="64" min="128" max="16384" value="1536" />
+          </div>
+          <div class="field">
+            <label for="enhTimeoutSec" data-i18n="enh_timeout_sec">タイムアウト秒数（既定 180 秒）</label>
+            <input id="enhTimeoutSec" type="number" step="10" min="10" max="1800" value="180" />
+          </div>
+        </div>
         <div class="field">
           <label for="enhApiUrl" data-i18n="enh_api_url">API エンドポイント URL</label>
           <input id="enhApiUrl" type="text" placeholder="http://127.0.0.1:1234/v1/chat/completions" />
@@ -572,6 +610,9 @@
         </div>
         <div class="field checkbox-field">
           <label><input id="enhVision" type="checkbox" /> <span data-i18n="enh_vision">開始キーフレーム/参照画像も Vision LLM に渡す（Vision 対応モデル用）</span></label>
+        </div>
+        <div class="field checkbox-field">
+          <label><input id="enhThinking" type="checkbox" /> <span data-i18n="enh_thinking">思考モード（Thinking / Reasoning）を有効にする（既定 OFF・ローカル LLM 用）</span></label>
         </div>
         <div class="field checkbox-field">
           <label><input id="enhDefaultOn" type="checkbox" checked /> <span data-i18n="enh_default_on">起動時に「プロンプト強化」を既定で ON にする</span></label>

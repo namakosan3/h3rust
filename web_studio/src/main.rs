@@ -8,7 +8,7 @@ mod sha256;
 mod store;
 
 use config::AppConfig;
-use engine::{JobManager, ModelInventory, align_h3_frames, detect_gpus, resolve_generation_plan, system_prompt_presets_json};
+use engine::{JobManager, JobMeta, ModelInventory, PendingEnhance, align_h3_frames, detect_gpus, resolve_generation_plan, system_prompt_presets_json};
 use enhancer::{EnhanceContext, EnhancerConfig};
 use http::{HttpRequest, read_request, send_bytes, send_error, send_file, send_json};
 use json::JsonValue;
@@ -37,10 +37,14 @@ fn main() {
         eprintln!("[ERROR] Failed to initialize studio_data: {}", e);
         std::process::exit(1);
     });
+    let recovered = store.recover_stale_takes();
+    if recovered > 0 {
+        println!("[Startup] Recovered {} interrupted running/queued take(s) -> cancelled", recovered);
+    }
     let state = Arc::new(AppState {
         cfg: Arc::clone(&cfg),
         store: Arc::new(Mutex::new(store)),
-        jobs: Arc::new(JobManager::new()),
+        jobs: JobManager::new(),
     });
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -168,6 +172,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         ("GET", ["api", "projects"]) => handle_list_projects(&mut stream, &state),
         ("POST", ["api", "projects"]) => handle_create_project(&mut stream, &req, &state),
         ("GET", ["api", "projects", pid]) => handle_get_project(&mut stream, pid, &state),
+        ("PATCH", ["api", "projects", pid]) => handle_update_project(&mut stream, pid, &req, &state),
         ("DELETE", ["api", "projects", pid]) => handle_delete_project(&mut stream, pid, &state),
         ("POST", ["api", "projects", pid, "cuts"]) => handle_create_cut(&mut stream, pid, &req, &state),
         ("PATCH", ["api", "projects", pid, "cuts", cid]) => handle_update_cut(&mut stream, pid, cid, &req, &state),
@@ -183,9 +188,21 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         ("POST", ["api", "projects", pid, "extract-frame"]) => handle_extract_frame(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "render-sequence"]) => handle_render_sequence(&mut stream, pid, &req, &state),
         ("DELETE", ["api", "projects", pid, "renders", rid]) => handle_delete_render(&mut stream, pid, rid, &state),
+        ("GET", ["api", "queue"]) => {
+            send_json(&mut stream, 200, &state.jobs.queue_snapshot_json());
+        }
+        ("POST", ["api", "queue", "clear"]) => {
+            let cleared = state.jobs.cancel_all_queued(&state.store);
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("cleared".into(), JsonValue::Number(cleared as f64));
+            m.insert("queue".into(), state.jobs.queue_snapshot_json());
+            send_json(&mut stream, 200, &JsonValue::from_obj(m));
+        }
         ("GET", ["api", "jobs"]) => {
             let mut m = JsonValue::obj();
             m.insert("jobs".into(), state.jobs.list_jobs_json());
+            m.insert("queue".into(), state.jobs.queue_snapshot_json());
             send_json(&mut stream, 200, &JsonValue::from_obj(m));
         }
         ("GET", ["api", "jobs", jid]) => {
@@ -195,10 +212,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 send_error(&mut stream, 404, "job not found");
             }
         }
-        ("POST", ["api", "jobs", jid, "cancel"]) => match state.jobs.cancel_job(jid) {
-            Ok(()) => {
+        ("POST", ["api", "jobs", jid, "cancel"]) => match state.jobs.cancel_job(jid, &state.store) {
+            Ok(immediate) => {
                 let mut m = JsonValue::obj();
                 m.insert("ok".into(), JsonValue::Bool(true));
+                m.insert("immediate".into(), JsonValue::Bool(immediate));
+                m.insert("queue".into(), state.jobs.queue_snapshot_json());
                 send_json(&mut stream, 200, &JsonValue::from_obj(m));
             }
             Err(e) => send_error(&mut stream, 404, &e),
@@ -249,6 +268,7 @@ fn handle_system(stream: &mut TcpStream, state: &AppState) {
     m.insert("system_prompts".into(), system_prompt_presets_json());
     m.insert("enhancer".into(), EnhancerConfig::load(&state.cfg).to_public_json());
     m.insert("worker".into(), state.jobs.worker_status_json());
+    m.insert("queue".into(), state.jobs.queue_snapshot_json());
     m.insert(
         "running_job_id".into(),
         state
@@ -306,10 +326,66 @@ fn handle_get_project(stream: &mut TcpStream, pid: &str, state: &AppState) {
     match st.load_project(pid) {
         Ok(mut p) => {
             p.cuts.sort_by_key(|c| c.number);
+            // Ensure each cut's active_take_id falls back to its latest completed take if unset/missing
+            let mut repaired = false;
+            for cut in &mut p.cuts {
+                let valid = cut.active_take_id.as_ref().is_some_and(|aid| {
+                    p.takes.iter().any(|t| t.id == *aid && t.status == "done")
+                });
+                if !valid {
+                    if let Some(latest) = p
+                        .takes
+                        .iter()
+                        .rev()
+                        .find(|t| (t.cut_id == cut.id || t.cut_number == cut.number) && t.status == "done")
+                    {
+                        cut.active_take_id = Some(latest.id.clone());
+                        repaired = true;
+                    }
+                }
+            }
+            if repaired {
+                let _ = st.save_project(&p);
+            }
             send_json(stream, 200, &p.to_json());
         }
         Err(e) => send_error(stream, 404, &e),
     }
+}
+
+fn handle_update_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: &AppState) {
+    let body = match parse_body_json(req) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(pid) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(stream, 404, &e);
+            return;
+        }
+    };
+    if let Some(sel_v) = body.get("last_selected_cut_id") {
+        proj.last_selected_cut_id = sel_v.as_str().filter(|s| !s.is_empty()).map(String::from);
+    }
+    if let Err(e) = st.save_project(&proj) {
+        send_error(stream, 500, &e);
+        return;
+    }
+    let mut m = JsonValue::obj();
+    m.insert("ok".into(), JsonValue::Bool(true));
+    m.insert(
+        "last_selected_cut_id".into(),
+        proj.last_selected_cut_id
+            .clone()
+            .map(JsonValue::Str)
+            .unwrap_or(JsonValue::Null),
+    );
+    send_json(stream, 200, &JsonValue::from_obj(m));
 }
 
 fn handle_delete_project(stream: &mut TcpStream, pid: &str, state: &AppState) {
@@ -348,14 +424,20 @@ fn handle_create_cut(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| format!("Cut {}", number));
     let link_source = body.get("link_source").and_then(CutLinkSource::from_json);
+    let settings = body.get("settings").and_then(|s| match s {
+        JsonValue::Object(_) => Some(s.clone()),
+        _ => None,
+    });
     let cut = CutRecord {
         id: make_unique_id("cut"),
         number,
         name,
         active_take_id: None,
         link_source,
+        settings,
         created_at: now_unix_secs(),
     };
+    proj.last_selected_cut_id = Some(cut.id.clone());
     proj.cuts.push(cut.clone());
     proj.cuts.sort_by_key(|c| c.number);
     if let Err(e) = st.save_project(&proj) {
@@ -401,7 +483,16 @@ fn handle_update_cut(stream: &mut TcpStream, pid: &str, cid: &str, req: &HttpReq
     if let Some(ls_v) = body.get("link_source") {
         cut.link_source = CutLinkSource::from_json(ls_v);
     }
+    if let Some(settings_v) = body.get("settings") {
+        cut.settings = match settings_v {
+            JsonValue::Object(_) => Some(settings_v.clone()),
+            _ => None,
+        };
+    }
     let updated = cut.clone();
+    if body.get_bool("select").unwrap_or(false) {
+        proj.last_selected_cut_id = Some(updated.id.clone());
+    }
     // Keep take cut_number / cut_name synchronized when a cut is renumbered or renamed
     for t in &mut proj.takes {
         if t.cut_id == updated.id {
@@ -559,6 +650,7 @@ fn build_take_from_body(body: &JsonValue, cut: &CutRecord) -> TakeRecord {
         status: "running".to_string(),
         error: None,
         gpu_pci_bus: body.get_str("gpu_pci_bus").unwrap_or("").to_string(),
+        gpu_name: body.get_str("gpu_name").unwrap_or("").to_string(),
         width,
         height,
         frames: raw_frames,
@@ -580,8 +672,13 @@ fn build_take_from_body(body: &JsonValue, cut: &CutRecord) -> TakeRecord {
             .get_str("enhanced_negative_prompt")
             .filter(|s| !s.trim().is_empty())
             .map(String::from),
+        auto_enhance: body.get_bool("auto_enhance"),
+        enhance_style: body
+            .get_str("enhance_style")
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
         param_mode: body.get_str("param_mode").unwrap_or("auto").to_string(),
-        priority: body.get_str("priority").unwrap_or("balanced").to_string(),
+        priority: body.get_str("priority").unwrap_or("speed").to_string(),
         manual_params: body
             .get("manual_params")
             .cloned()
@@ -592,6 +689,9 @@ fn build_take_from_body(body: &JsonValue, cut: &CutRecord) -> TakeRecord {
         resolved_args: Vec::new(),
         assets: body.get("assets").map(TakeAssets::from_json).unwrap_or_default(),
         link_source: body.get("link_source").and_then(CutLinkSource::from_json),
+        last_key_link_source: body
+            .get("last_key_link_source")
+            .and_then(CutLinkSource::from_json),
         video_preview: None,
         video_master: None,
         audio_wav: None,
@@ -622,6 +722,7 @@ fn handle_preview_plan(stream: &mut TcpStream, pid: &str, req: &HttpRequest, sta
         name: body.get_str("cut_name").unwrap_or("Cut 0").to_string(),
         active_take_id: None,
         link_source: None,
+        settings: None,
         created_at: 0,
     };
     let take = build_take_from_body(&body, &dummy_cut);
@@ -651,6 +752,7 @@ fn handle_preview_plan(stream: &mut TcpStream, pid: &str, req: &HttpRequest, sta
         JsonValue::Number(((take.aligned_frames as f64 / take.fps as f64) * 100.0).round() / 100.0),
     );
     m.insert("summary".into(), JsonValue::Str(plan.summary));
+    m.insert("manual_params".into(), plan.manual_params);
     m.insert(
         "warning".into(),
         plan.warning.map(JsonValue::Str).unwrap_or(JsonValue::Null),
@@ -670,17 +772,10 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
             return;
         }
     };
-    if let Some(running) = state.jobs.has_running_job() {
-        send_error(
-            stream,
-            409,
-            &format!("現在別の生成ジョブ ({}) が実行中です。完了またはキャンセル後に実行してください。", running),
-        );
-        return;
-    }
+    let will_queue = state.jobs.has_active_jobs();
 
     let inv = ModelInventory::scan(&state.cfg);
-    let (take, plan, out_prefix, cancel_file) = {
+    let (take, plan, out_prefix, cancel_file, pending_enhance) = {
         let st = state.store.lock().unwrap();
         let mut proj = match st.load_project(pid) {
             Ok(p) => p,
@@ -712,8 +807,8 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
                     proj.cuts[idx].name = cname.clone();
                 }
             }
-            if let Some(ls) = body.get("link_source").and_then(CutLinkSource::from_json) {
-                proj.cuts[idx].link_source = Some(ls);
+            if let Some(ls_v) = body.get("link_source") {
+                proj.cuts[idx].link_source = CutLinkSource::from_json(ls_v);
             }
             proj.cuts[idx].clone()
         } else {
@@ -727,6 +822,7 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
                 name,
                 active_take_id: None,
                 link_source: body.get("link_source").and_then(CutLinkSource::from_json),
+                settings: None,
                 created_at: now_unix_secs(),
             };
             proj.cuts.push(c.clone());
@@ -735,25 +831,25 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
 
         let mut take = build_take_from_body(&body, &cut);
 
-        // Optional: auto-enhance prompt & negative prompt right before generation
-        // (If UI already passed pre-enhanced text from preview/edit, reuse it without double-calling LLM!)
+        // Optional: schedule LLM auto-enhance asynchronously in the background queue dispatcher
+        // so POST /generate returns immediately (< 10ms) and never blocks switching/queueing other cuts!
         let auto_enhance = body.get_bool("auto_enhance").unwrap_or(false);
         let enhance_style = body.get_str("enhance_style").unwrap_or("h3_enhance").to_string();
         let need_llm_enhance = auto_enhance
             && !take.prompt.trim().is_empty()
             && take.enhanced_prompt.is_none();
-        if need_llm_enhance {
+        let pending_enhance_ctx = if need_llm_enhance {
             let ecfg = EnhancerConfig::load(&state.cfg);
-            let vision_bytes = if ecfg.send_vision {
-                load_vision_image_for_enhance(&st, &proj, &take.assets)
+            let vision_images = if ecfg.send_vision {
+                load_vision_images_for_enhance(&st, &proj, &take.assets)
             } else {
-                None
+                Vec::new()
             };
             let ectx = EnhanceContext {
                 prompt: take.prompt.clone(),
                 system_prompt: take.system_prompt.clone(),
                 negative_prompt: take.negative_prompt.clone(),
-                style: enhance_style,
+                style: enhance_style.clone(),
                 duration_sec: take.aligned_frames as f64 / take.fps.max(1) as f64,
                 fps: take.fps,
                 has_first_key: take.assets.first_key.is_some(),
@@ -762,20 +858,65 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
                 ref_video_count: take.assets.ref_videos.len(),
                 has_audio: take.assets.audio.is_some(),
                 is_silence: take.audio_mode == "silence",
-                vision_image_bytes: vision_bytes,
+                vision_images,
             };
-            match enhancer::enhance_prompt(&ecfg, &ectx) {
-                Ok(er) => {
-                    take.enhanced_prompt = Some(er.enhanced_prompt);
-                    if let Some(en_neg) = er.enhanced_negative {
-                        take.enhanced_negative_prompt = Some(en_neg);
-                    }
-                }
-                Err(e) => {
-                    send_error(stream, 400, &format!("プロンプト強化失敗: {}", e));
-                    return;
-                }
+            Some((ecfg, ectx))
+        } else {
+            None
+        };
+
+        // Persist the submitted Generation Settings on the Cut itself so switching cuts
+        // or restarting the server restores this cut's exact settings & keyframes!
+        {
+            let mut sm = JsonValue::obj();
+            sm.insert("width".into(), JsonValue::Number(take.width as f64));
+            sm.insert("height".into(), JsonValue::Number(take.height as f64));
+            if let Some(rp) = body.get_str("res_preset") {
+                sm.insert("res_preset".into(), JsonValue::Str(rp.to_string()));
             }
+            sm.insert("duration_mode".into(), JsonValue::Str(take.duration_mode.clone()));
+            sm.insert("frames".into(), JsonValue::Number(take.frames as f64));
+            sm.insert("duration_sec".into(), JsonValue::Number(take.duration_sec));
+            sm.insert("fps".into(), JsonValue::Number(take.fps as f64));
+            sm.insert("seed".into(), JsonValue::Number(take.seed as f64));
+            sm.insert("cfg".into(), JsonValue::Number(take.cfg));
+            sm.insert("system_prompt_id".into(), JsonValue::Str(take.system_prompt_id.clone()));
+            sm.insert("system_prompt".into(), JsonValue::Str(take.system_prompt.clone()));
+            sm.insert("prompt".into(), JsonValue::Str(take.prompt.clone()));
+            sm.insert("negative_prompt".into(), JsonValue::Str(take.negative_prompt.clone()));
+            sm.insert("auto_enhance".into(), JsonValue::Bool(auto_enhance));
+            sm.insert("enhance_style".into(), JsonValue::Str(enhance_style.clone()));
+            sm.insert(
+                "enhanced_prompt".into(),
+                take.enhanced_prompt.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+            );
+            sm.insert(
+                "enhanced_negative_prompt".into(),
+                take.enhanced_negative_prompt
+                    .clone()
+                    .map(JsonValue::Str)
+                    .unwrap_or(JsonValue::Null),
+            );
+            sm.insert("param_mode".into(), JsonValue::Str(take.param_mode.clone()));
+            sm.insert("priority".into(), JsonValue::Str(take.priority.clone()));
+            sm.insert("audio_mode".into(), JsonValue::Str(take.audio_mode.clone()));
+            sm.insert("manual_params".into(), take.manual_params.clone());
+            sm.insert("assets".into(), take.assets.to_json());
+            sm.insert(
+                "link_source".into(),
+                take.link_source
+                    .as_ref()
+                    .map(CutLinkSource::to_json)
+                    .unwrap_or(JsonValue::Null),
+            );
+            if let Some(lk) = body.get("last_key_link_source") {
+                sm.insert("last_key_link_source".into(), lk.clone());
+            }
+            if let Some(target_cut) = proj.cuts.iter_mut().find(|c| c.id == cut.id) {
+                target_cut.settings = Some(JsonValue::from_obj(sm));
+                target_cut.link_source = take.link_source.clone();
+            }
+            proj.last_selected_cut_id = Some(cut.id.clone());
         }
 
         let odir = match st.outputs_dir(&proj.id) {
@@ -819,6 +960,11 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
             }
         };
 
+        take.status = if will_queue {
+            "queued".to_string()
+        } else {
+            "running".to_string()
+        };
         take.resolved_model = plan.model.clone();
         take.resolved_lora = plan.lora.clone();
         take.resolved_args = plan.args.clone();
@@ -828,25 +974,65 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
             send_error(stream, 500, &e);
             return;
         }
-        (take, plan, out_prefix, cancel_file)
+        let pending_enhance = pending_enhance_ctx.map(|(ecfg, ectx)| PendingEnhance {
+            ecfg,
+            ectx,
+            prompt_file,
+            take_snapshot: take.clone(),
+        });
+        (take, plan, out_prefix, cancel_file, pending_enhance)
     };
 
     let keep_model = body.get_bool("keep_model").unwrap_or(false);
-    match state.jobs.spawn_generation(
+    let raw_prompt_one_line: String = take
+        .prompt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prompt_preview: String = if raw_prompt_one_line.chars().count() > 96 {
+        let mut s: String = raw_prompt_one_line.chars().take(95).collect();
+        s.push('…');
+        s
+    } else {
+        raw_prompt_one_line
+    };
+    let gpu_label = if take.gpu_pci_bus.is_empty() {
+        "auto".to_string()
+    } else {
+        format!("PCI {}", take.gpu_pci_bus)
+    };
+    let specs = format!(
+        "{}×{} · {}f@{}fps · seed {} · CFG {:.1} · {}",
+        take.width, take.height, take.aligned_frames, take.fps, take.seed, take.cfg, gpu_label
+    );
+    let meta = JobMeta {
+        cut_id: take.cut_id.clone(),
+        cut_number: take.cut_number,
+        cut_name: take.cut_name.clone(),
+        prompt_preview,
+        summary: plan.summary.clone(),
+        specs,
+        gpu_pci_bus: take.gpu_pci_bus.clone(),
+        model_label: plan.model.clone(),
+    };
+    match state.jobs.enqueue_generation(
         Arc::clone(&state.cfg),
         Arc::clone(&state.store),
         pid.to_string(),
         take.id.clone(),
+        meta,
         plan.args.clone(),
         out_prefix,
         cancel_file,
-        take.gpu_pci_bus.clone(),
-        plan.model.clone(),
         keep_model,
+        pending_enhance,
     ) {
-        Ok(job_id) => {
+        Ok((job_id, queued, queue_position)) => {
             let mut m = JsonValue::obj();
             m.insert("job_id".into(), JsonValue::Str(job_id));
+            m.insert("queued".into(), JsonValue::Bool(queued));
+            m.insert("queue_position".into(), JsonValue::Number(queue_position as f64));
+            m.insert("queue".into(), state.jobs.queue_snapshot_json());
             m.insert("take".into(), take.to_json());
             m.insert("summary".into(), JsonValue::Str(plan.summary));
             m.insert(
@@ -891,13 +1077,18 @@ fn handle_delete_takes(stream: &mut TcpStream, pid: &str, req: &HttpRequest, sta
             return;
         }
     };
-    match st.delete_takes(&mut proj, &ids) {
-        Ok(deleted) => {
+    let live_active = state.jobs.active_take_ids();
+    match st.delete_takes(&mut proj, &ids, &live_active) {
+        Ok((deleted, skipped_protected)) => {
             let mut m = JsonValue::obj();
             m.insert("deleted".into(), JsonValue::Number(deleted as f64));
+            m.insert(
+                "skipped_protected".into(),
+                JsonValue::Number(skipped_protected as f64),
+            );
             send_json(stream, 200, &JsonValue::from_obj(m));
         }
-        Err(e) => send_error(stream, 500, &e),
+        Err(e) => send_error(stream, 400, &e),
     }
 }
 
@@ -1078,22 +1269,49 @@ fn handle_delete_render(stream: &mut TcpStream, pid: &str, rid: &str, state: &Ap
     send_json(stream, 200, &JsonValue::from_obj(m));
 }
 
-fn load_vision_image_for_enhance(
+fn load_vision_images_for_enhance(
     st: &ProjectStore,
     proj: &store::ProjectData,
     assets: &TakeAssets,
-) -> Option<(Vec<u8>, String)> {
-    let aid = assets
-        .first_key
-        .as_deref()
-        .or_else(|| assets.ref_images.first().map(|s| s.as_str()))?;
-    let (path, meta) = st.asset_file_path(proj, aid).ok()?;
-    let bytes = fs::read(&path).ok()?;
-    if bytes.len() > 8 * 1024 * 1024 {
-        return None;
+) -> Vec<(String, Vec<u8>, String)> {
+    // Collect all attached keyframes and reference images (up to 4 unique images, max 8 MiB each)
+    let mut candidates: Vec<(String, &str)> = Vec::new();
+    if let Some(ref aid) = assets.first_key {
+        candidates.push(("Start Keyframe".to_string(), aid.as_str()));
     }
-    let mime = store::mime_from_ext(&meta.ext).to_string();
-    Some((bytes, mime))
+    if let Some(ref aid) = assets.last_key {
+        candidates.push(("End Keyframe".to_string(), aid.as_str()));
+    }
+    for (idx, aid) in assets.ref_images.iter().enumerate() {
+        candidates.push((format!("<Picture {}>", idx + 1), aid.as_str()));
+    }
+
+    // Deduplicate identical asset IDs while combining their role labels
+    let mut ordered: Vec<(String, String)> = Vec::new();
+    for (role, aid) in candidates {
+        if let Some(entry) = ordered.iter_mut().find(|(id, _)| id == aid) {
+            entry.1.push_str(" / ");
+            entry.1.push_str(&role);
+        } else if ordered.len() < 4 {
+            ordered.push((aid.to_string(), role));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (aid, role) in ordered {
+        let Ok((path, meta)) = st.asset_file_path(proj, &aid) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.len() > 8 * 1024 * 1024 {
+            continue;
+        }
+        let mime = store::mime_from_ext(&meta.ext).to_string();
+        out.push((role, bytes, mime));
+    }
+    out
 }
 
 fn build_enhancer_cfg_override(base: &EnhancerConfig, body: &JsonValue) -> EnhancerConfig {
@@ -1120,6 +1338,19 @@ fn build_enhancer_cfg_override(base: &EnhancerConfig, body: &JsonValue) -> Enhan
     }
     if let Some(b) = body.get_bool("send_vision") {
         c.send_vision = b;
+    }
+    if let Some(b) = body.get_bool("enable_thinking") {
+        c.enable_thinking = b;
+    }
+    if let Some(mt) = body.get_f64("max_tokens") {
+        if mt >= 1.0 {
+            c.max_tokens = (mt.round() as u32).clamp(128, 16384);
+        }
+    }
+    if let Some(ts) = body.get_f64("timeout_sec") {
+        if ts >= 1.0 {
+            c.timeout_sec = (ts.round() as u32).clamp(10, 1800);
+        }
     }
     if let Some(t) = body.get_f64("temperature") {
         c.temperature = t.clamp(0.0, 1.5);
@@ -1214,13 +1445,14 @@ fn handle_enhance_prompt(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
     };
     let aligned_frames = align_h3_frames(raw_frames).min(362);
 
-    let vision_bytes = if ecfg.send_vision {
+    let vision_images = if ecfg.send_vision {
         let st = state.store.lock().unwrap();
         st.load_project(pid)
             .ok()
-            .and_then(|proj| load_vision_image_for_enhance(&st, &proj, &assets))
+            .map(|proj| load_vision_images_for_enhance(&st, &proj, &assets))
+            .unwrap_or_default()
     } else {
-        None
+        Vec::new()
     };
 
     let ectx = EnhanceContext {
@@ -1236,7 +1468,7 @@ fn handle_enhance_prompt(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
         ref_video_count: assets.ref_videos.len(),
         has_audio: assets.audio.is_some(),
         is_silence: body.get_str("audio_mode").unwrap_or("auto") == "silence",
-        vision_image_bytes: vision_bytes,
+        vision_images,
     };
 
     match enhancer::enhance_prompt(&ecfg, &ectx) {

@@ -1,13 +1,13 @@
 use crate::config::AppConfig;
 use crate::json::JsonValue;
-use crate::store::{ProjectData, ProjectStore, TakeRecord};
-use std::collections::HashMap;
+use crate::store::{ProjectData, ProjectStore, TakeRecord, now_unix_secs};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -330,6 +330,7 @@ pub struct ResolvedPlan {
     pub args: Vec<String>,
     pub summary: String,
     pub warning: Option<String>,
+    pub manual_params: JsonValue,
 }
 
 /// Resolve CLI arguments for `h3rust.exe generate` from a TakeRecord + ModelInventory.
@@ -568,9 +569,24 @@ pub fn resolve_generation_plan(
 
     // 3. Schedule, attention, previz-scale, VAE INT8
     let summary: String;
+    let eff_preset: String;
+    let eff_steps: u64;
+    let mut eff_sampler = String::from("euler");
+    let mut eff_scheduler = String::from("simple");
+    let mut eff_attn: String;
+    let mut eff_previz_scale: f64 = 0.5;
+    let mut eff_offload_layers: i64 = -1;
+    let mut eff_sigmas = String::new();
+    let eff_vae_int8: bool;
+
     if is_manual {
         let preset = mp.get_str("preset").unwrap_or("express3");
         let sigmas = mp.get_str("sigmas").unwrap_or("").trim();
+        eff_preset = preset.to_string();
+        eff_steps = mp.get_u64("steps").unwrap_or(4).max(1);
+        eff_sampler = mp.get_str("sampler").unwrap_or("euler").to_string();
+        eff_scheduler = mp.get_str("scheduler").unwrap_or("simple").to_string();
+        eff_sigmas = sigmas.to_string();
         if !sigmas.is_empty() {
             args.push("--sigmas".into());
             args.push(sigmas.to_string());
@@ -579,21 +595,19 @@ pub fn resolve_generation_plan(
                 args.push(smp.to_string());
             }
         } else if preset == "custom" {
-            let steps = mp.get_u64("steps").unwrap_or(4).max(1);
-            let sampler = mp.get_str("sampler").unwrap_or("euler");
-            let scheduler = mp.get_str("scheduler").unwrap_or("simple");
             args.push("--steps".into());
-            args.push(steps.to_string());
+            args.push(eff_steps.to_string());
             args.push("--sampler".into());
-            args.push(sampler.to_string());
+            args.push(eff_sampler.clone());
             args.push("--scheduler".into());
-            args.push(scheduler.to_string());
+            args.push(eff_scheduler.clone());
         } else {
             args.push("--preset".into());
             args.push(preset.to_string());
         }
 
         let attn = mp.get_str("attn").unwrap_or("dense-fp8-hq");
+        eff_attn = attn.to_string();
         match attn {
             "dense-fp8" => args.push("--dense-fp8".into()),
             "dense-fp8-hq" => args.push("--dense-fp8-hq".into()),
@@ -609,20 +623,25 @@ pub fn resolve_generation_plan(
                     args.push(format!("{:.2}", tau));
                 }
             }
-            _ => args.push("--dense-fp8-hq".into()),
+            _ => {
+                eff_attn = "dense-fp8-hq".to_string();
+                args.push("--dense-fp8-hq".into());
+            }
         }
 
+        eff_previz_scale = mp.get_f64("previz_scale").unwrap_or(0.5);
         if has_ref_videos {
-            let ps = mp.get_f64("previz_scale").unwrap_or(0.5);
             args.push("--previz-scale".into());
-            args.push(format!("{:.2}", ps));
+            args.push(format!("{:.2}", eff_previz_scale));
         }
-        if mp.get_bool("video_vae_int8").unwrap_or(true) {
+        eff_vae_int8 = mp.get_bool("video_vae_int8").unwrap_or(true);
+        if eff_vae_int8 {
             args.push("--video-vae-int8".into());
         } else {
             args.push("--no-video-vae-int8".into());
         }
         if let Some(off) = mp.get_i64("offload_layers") {
+            eff_offload_layers = off;
             if off >= 0 {
                 args.push("--offload-layers".into());
                 args.push(off.to_string());
@@ -640,12 +659,14 @@ pub fn resolve_generation_plan(
     } else {
         // Smart Auto Mode
         if use_cfg {
-            let steps = match take.priority.as_str() {
+            let steps: u64 = match take.priority.as_str() {
                 "fastest" => 8,
                 "speed" => 12,
                 "quality" => 24,
                 _ => 16,
             };
+            eff_preset = "custom".to_string();
+            eff_steps = steps;
             args.push("--steps".into());
             args.push(steps.to_string());
             args.push("--sampler".into());
@@ -654,6 +675,9 @@ pub fn resolve_generation_plan(
             args.push("simple".into());
             match take.priority.as_str() {
                 "fastest" => {
+                    eff_attn = "sparse".to_string();
+                    eff_previz_scale = 0.5;
+                    eff_vae_int8 = true;
                     args.push("--fp8-attn".into());
                     args.push("--sparse-tau".into());
                     args.push("0.85".into());
@@ -669,6 +693,9 @@ pub fn resolve_generation_plan(
                     args.push("--video-vae-int8".into());
                 }
                 "speed" => {
+                    eff_attn = "dense-fp8".to_string();
+                    eff_previz_scale = 0.5;
+                    eff_vae_int8 = true;
                     args.push("--dense-fp8".into());
                     if has_ref_videos {
                         args.push("--previz-scale".into());
@@ -677,6 +704,9 @@ pub fn resolve_generation_plan(
                     args.push("--video-vae-int8".into());
                 }
                 "quality" => {
+                    eff_attn = "dense-fp8-hq".to_string();
+                    eff_previz_scale = 0.75;
+                    eff_vae_int8 = false;
                     args.push("--dense-fp8-hq".into());
                     if has_ref_videos {
                         args.push("--previz-scale".into());
@@ -685,6 +715,9 @@ pub fn resolve_generation_plan(
                     args.push("--no-video-vae-int8".into());
                 }
                 _ => {
+                    eff_attn = "dense-fp8-hq".to_string();
+                    eff_previz_scale = 0.5;
+                    eff_vae_int8 = true;
                     args.push("--dense-fp8-hq".into());
                     if has_ref_videos {
                         args.push("--previz-scale".into());
@@ -708,6 +741,10 @@ pub fn resolve_generation_plan(
         } else if is_fl2va_model {
             match take.priority.as_str() {
                 "fastest" => {
+                    eff_preset = "express3".to_string();
+                    eff_steps = 3;
+                    eff_attn = "sparse".to_string();
+                    eff_vae_int8 = true;
                     args.push("--express3".into());
                     args.push("--fp8-attn".into());
                     args.push("--sparse-tau".into());
@@ -719,6 +756,10 @@ pub fn resolve_generation_plan(
                     summary = format!("自動・最速 [{} / Express3 / 疎FP8++(tau=0.85) / INT8-VAE]", model_arg);
                 }
                 "speed" => {
+                    eff_preset = "express3".to_string();
+                    eff_steps = 3;
+                    eff_attn = "dense-fp8".to_string();
+                    eff_vae_int8 = true;
                     args.push("--express3".into());
                     args.push("--dense-fp8".into());
                     args.push("--video-vae-int8".into());
@@ -726,29 +767,43 @@ pub fn resolve_generation_plan(
                 }
                 "quality" => {
                     if inv.fl2v_turbo_8step.is_some() {
+                        eff_preset = "turbo8".to_string();
+                        eff_steps = 8;
                         args.push("--preset".into());
                         args.push("turbo8".into());
                     } else {
+                        eff_preset = "turbo4".to_string();
+                        eff_steps = 4;
                         args.push("--preset".into());
                         args.push("turbo4".into());
                     }
+                    eff_attn = "dense-fp8-hq".to_string();
+                    eff_vae_int8 = false;
                     args.push("--dense-fp8-hq".into());
                     args.push("--no-video-vae-int8".into());
                     summary = format!("自動・品質優先 [{} / {} / FP8++HQ / FP16-VAE]", model_arg, lora_label);
                 }
                 _ => {
-                    args.push("--preset".into());
-                    args.push("turbo4".into());
+                    eff_preset = "express3".to_string();
+                    eff_steps = 3;
+                    eff_attn = "dense-fp8-hq".to_string();
+                    eff_vae_int8 = true;
+                    args.push("--express3".into());
                     args.push("--dense-fp8-hq".into());
                     args.push("--video-vae-int8".into());
-                    summary = format!("自動・バランス [{} / Turbo4 / FP8++HQ / INT8-VAE]", model_arg);
+                    summary = format!("自動・バランス [{} / Express3 / FP8++HQ / INT8-VAE]", model_arg);
                 }
             }
         } else {
             // Ref2VA
-            args.push("--express3".into());
             match take.priority.as_str() {
                 "fastest" => {
+                    eff_preset = "express3".to_string();
+                    eff_steps = 3;
+                    eff_attn = "sparse".to_string();
+                    eff_previz_scale = 0.5;
+                    eff_vae_int8 = true;
+                    args.push("--express3".into());
                     args.push("--fp8-attn".into());
                     args.push("--sparse-tau".into());
                     args.push("0.85".into());
@@ -765,39 +820,108 @@ pub fn resolve_generation_plan(
                     summary = format!("自動・最速 [{} / Express3 / 疎FP8++(tau=0.85) / scale 0.5 / INT8-VAE]", model_arg);
                 }
                 "speed" => {
+                    eff_preset = "express3".to_string();
+                    eff_steps = 3;
+                    eff_attn = "dense-fp8".to_string();
+                    eff_previz_scale = 0.5;
+                    eff_vae_int8 = true;
+                    args.push("--express3".into());
                     args.push("--dense-fp8".into());
                     if has_ref_videos {
                         args.push("--previz-scale".into());
                         args.push("0.5".into());
                     }
                     args.push("--video-vae-int8".into());
-                    summary = format!("自動・速度優先 [{} / Preset A / 密FP8++ / scale 0.5]", model_arg);
+                    summary = format!("自動・速度優先 [{} / Express3 / 密FP8++ / INT8-VAE]", model_arg);
                 }
                 "quality" => {
                     if has_ref_videos {
+                        eff_preset = "express3".to_string();
+                        eff_steps = 3;
+                        eff_attn = "dense-fp8".to_string();
+                        eff_previz_scale = 0.75;
+                        eff_vae_int8 = true;
+                        args.push("--express3".into());
                         args.push("--dense-fp8".into());
                         args.push("--previz-scale".into());
                         args.push("0.75".into());
                         args.push("--video-vae-int8".into());
-                        summary = format!("自動・品質優先 [{} / Preset F / FP8++ / scale 0.75]", model_arg);
+                        summary = format!("自動・品質優先 [{} / Preset F / Express3 / FP8++ / scale 0.75]", model_arg);
                     } else {
+                        eff_preset = "turbo4".to_string();
+                        eff_steps = 4;
+                        eff_attn = "dense-fp8-hq".to_string();
+                        eff_previz_scale = 0.75;
+                        eff_vae_int8 = false;
+                        args.push("--preset".into());
+                        args.push("turbo4".into());
                         args.push("--dense-fp8-hq".into());
                         args.push("--no-video-vae-int8".into());
-                        summary = format!("自動・品質優先 [{} / FP8++HQ / FP16-VAE]", model_arg);
+                        summary = format!("自動・品質優先 [{} / Turbo4(4段) / FP8++HQ / FP16-VAE]", model_arg);
                     }
                 }
                 _ => {
-                    args.push("--dense-fp8-hq".into());
                     if has_ref_videos {
+                        eff_preset = "express3".to_string();
+                        eff_steps = 3;
+                        eff_attn = "dense-fp8-hq".to_string();
+                        eff_previz_scale = 0.5;
+                        eff_vae_int8 = true;
+                        args.push("--express3".into());
+                        args.push("--dense-fp8-hq".into());
                         args.push("--previz-scale".into());
                         args.push("0.5".into());
+                        args.push("--video-vae-int8".into());
+                        summary = format!("自動・バランス [{} / Preset B / Express3 / FP8++HQ / scale 0.5]", model_arg);
+                    } else {
+                        eff_preset = "turbo4".to_string();
+                        eff_steps = 4;
+                        eff_attn = "dense-fp8-hq".to_string();
+                        eff_previz_scale = 0.5;
+                        eff_vae_int8 = true;
+                        args.push("--preset".into());
+                        args.push("turbo4".into());
+                        args.push("--dense-fp8-hq".into());
+                        args.push("--video-vae-int8".into());
+                        summary = format!("自動・バランス [{} / Turbo4(4段) / FP8++HQ / INT8-VAE]", model_arg);
                     }
-                    args.push("--video-vae-int8".into());
-                    summary = format!("自動・バランス [{} / Preset B / FP8++HQ / scale 0.5]", model_arg);
                 }
             }
         }
     }
+
+    let mut eff_mp = JsonValue::obj();
+    eff_mp.insert("model".into(), JsonValue::Str(model_arg.clone()));
+    eff_mp.insert(
+        "lora".into(),
+        JsonValue::Str(if lora_spec.is_some() {
+            lora_label.clone()
+        } else {
+            "none".to_string()
+        }),
+    );
+    eff_mp.insert(
+        "lora_strength".into(),
+        JsonValue::Number(if is_manual { manual_lora_strength } else { 1.0 }),
+    );
+    eff_mp.insert(
+        "lora_mode".into(),
+        JsonValue::Str(if is_manual {
+            manual_lora_mode.to_string()
+        } else {
+            "comfy".to_string()
+        }),
+    );
+    eff_mp.insert("preset".into(), JsonValue::Str(eff_preset));
+    eff_mp.insert("steps".into(), JsonValue::Number(eff_steps as f64));
+    eff_mp.insert("sampler".into(), JsonValue::Str(eff_sampler));
+    eff_mp.insert("scheduler".into(), JsonValue::Str(eff_scheduler));
+    eff_mp.insert("attn".into(), JsonValue::Str(eff_attn));
+    eff_mp.insert("previz_scale".into(), JsonValue::Number(eff_previz_scale));
+    eff_mp.insert("offload_layers".into(), JsonValue::Number(eff_offload_layers as f64));
+    eff_mp.insert("sigmas".into(), JsonValue::Str(eff_sigmas));
+    eff_mp.insert("video_vae_int8".into(), JsonValue::Bool(eff_vae_int8));
+    eff_mp.insert("fl2va_mode".into(), JsonValue::Bool(fl2va_mode));
 
     let _ = fs::create_dir_all(&cfg.cond_cache_dir);
     args.push("--cond-cache-dir".into());
@@ -814,7 +938,20 @@ pub fn resolve_generation_plan(
         args,
         summary,
         warning,
+        manual_params: JsonValue::from_obj(eff_mp),
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct JobMeta {
+    pub cut_id: String,
+    pub cut_number: i32,
+    pub cut_name: String,
+    pub prompt_preview: String,
+    pub summary: String,
+    pub specs: String,
+    pub gpu_pci_bus: String,
+    pub model_label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -822,7 +959,16 @@ pub struct JobState {
     pub job_id: String,
     pub project_id: String,
     pub take_id: String,
-    pub status: String, // running | done | failed | cancelled
+    pub cut_id: String,
+    pub cut_number: i32,
+    pub cut_name: String,
+    pub prompt_preview: String,
+    pub summary: String,
+    pub specs: String,
+    pub gpu_pci_bus: String,
+    pub model_label: String,
+    pub created_at: u64,
+    pub status: String, // queued | running | done | failed | cancelled
     pub phase: String,
     pub progress_pct: u32,
     pub elapsed_sec: f64,
@@ -833,18 +979,38 @@ pub struct JobState {
 
 impl JobState {
     pub fn to_json(&self) -> JsonValue {
+        self.to_json_with_opts(true, None)
+    }
+
+    pub fn to_json_with_opts(&self, include_logs: bool, queue_position: Option<usize>) -> JsonValue {
         let mut m = JsonValue::obj();
         m.insert("job_id".into(), JsonValue::Str(self.job_id.clone()));
         m.insert("project_id".into(), JsonValue::Str(self.project_id.clone()));
         m.insert("take_id".into(), JsonValue::Str(self.take_id.clone()));
+        m.insert("cut_id".into(), JsonValue::Str(self.cut_id.clone()));
+        m.insert("cut_number".into(), JsonValue::Number(self.cut_number as f64));
+        m.insert("cut_name".into(), JsonValue::Str(self.cut_name.clone()));
+        m.insert("prompt_preview".into(), JsonValue::Str(self.prompt_preview.clone()));
+        m.insert("summary".into(), JsonValue::Str(self.summary.clone()));
+        m.insert("specs".into(), JsonValue::Str(self.specs.clone()));
+        m.insert("gpu_pci_bus".into(), JsonValue::Str(self.gpu_pci_bus.clone()));
+        m.insert("model_label".into(), JsonValue::Str(self.model_label.clone()));
+        m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
         m.insert("status".into(), JsonValue::Str(self.status.clone()));
         m.insert("phase".into(), JsonValue::Str(self.phase.clone()));
         m.insert("progress_pct".into(), JsonValue::Number(self.progress_pct as f64));
         m.insert("elapsed_sec".into(), JsonValue::Number((self.elapsed_sec * 10.0).round() / 10.0));
-        m.insert(
-            "logs".into(),
-            JsonValue::Array(self.logs.iter().cloned().map(JsonValue::Str).collect()),
-        );
+        if let Some(pos) = queue_position {
+            m.insert("queue_position".into(), JsonValue::Number(pos as f64));
+        } else {
+            m.insert("queue_position".into(), JsonValue::Null);
+        }
+        if include_logs {
+            m.insert(
+                "logs".into(),
+                JsonValue::Array(self.logs.iter().cloned().map(JsonValue::Str).collect()),
+            );
+        }
         m.insert(
             "error".into(),
             self.error.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
@@ -1019,18 +1185,380 @@ impl Drop for PersistentWorker {
     }
 }
 
+pub struct PendingEnhance {
+    pub ecfg: crate::enhancer::EnhancerConfig,
+    pub ectx: crate::enhancer::EnhanceContext,
+    pub prompt_file: PathBuf,
+    pub take_snapshot: TakeRecord,
+}
+
+struct QueuedTask {
+    job_id: String,
+    cfg: Arc<AppConfig>,
+    store: Arc<Mutex<ProjectStore>>,
+    project_id: String,
+    take_id: String,
+    args: Vec<String>,
+    out_prefix: PathBuf,
+    cancel_file: PathBuf,
+    gpu_pci_bus: String,
+    model_label: String,
+    keep_model: bool,
+    pending_enhance: Option<PendingEnhance>,
+}
+
 pub struct JobManager {
     pub jobs: Mutex<HashMap<String, JobState>>,
+    queue: Mutex<VecDeque<QueuedTask>>,
+    queue_cv: Condvar,
     worker: Mutex<Option<PersistentWorker>>,
     worker_meta: Mutex<WorkerStatus>,
 }
 
 impl JobManager {
-    pub fn new() -> Self {
-        Self {
+    pub fn new() -> Arc<Self> {
+        let mgr = Arc::new(Self {
             jobs: Mutex::new(HashMap::new()),
+            queue: Mutex::new(VecDeque::new()),
+            queue_cv: Condvar::new(),
             worker: Mutex::new(None),
             worker_meta: Mutex::new(WorkerStatus::default()),
+        });
+        let bg = Arc::clone(&mgr);
+        thread::spawn(move || bg.dispatcher_loop());
+        mgr
+    }
+
+    fn dispatcher_loop(self: Arc<Self>) {
+        loop {
+            let task = {
+                let mut q = self.queue.lock().unwrap();
+                while q.is_empty() {
+                    q = self.queue_cv.wait(q).unwrap();
+                }
+                q.pop_front().unwrap()
+            };
+
+            // Skip if cancelled while waiting in the queue
+            {
+                let mut guard = self.jobs.lock().unwrap();
+                let Some(job) = guard.get_mut(&task.job_id) else {
+                    continue;
+                };
+                if job.status == "cancelled" {
+                    continue;
+                }
+                job.status = "running".to_string();
+                job.progress_pct = 2;
+                job.phase = if task.keep_model {
+                    "常駐ワーカーへジョブ送信中...".to_string()
+                } else {
+                    "h3rust.exe 起動中...".to_string()
+                };
+            }
+
+            // Mark corresponding take as running in persisted ProjectData
+            if let Ok(st) = task.store.lock() {
+                if let Ok(mut proj) = st.load_project(&task.project_id) {
+                    if let Some(t) = proj.takes.iter_mut().find(|x| x.id == task.take_id) {
+                        if t.status == "queued" {
+                            t.status = "running".to_string();
+                            let _ = st.save_project(&proj);
+                        }
+                    }
+                }
+            }
+
+            self.execute_task(&task);
+        }
+    }
+
+    fn execute_task(self: &Arc<Self>, task: &QueuedTask) {
+        let t0 = Instant::now();
+        let mut args = task.args.clone();
+
+        // Run LLM prompt enhancement asynchronously inside the background queue dispatcher
+        // so POST /generate returns immediately and never blocks switching/queueing other cuts!
+        if let Some(ref pe) = task.pending_enhance {
+            {
+                let mut guard = self.jobs.lock().unwrap();
+                if let Some(job) = guard.get_mut(&task.job_id) {
+                    job.phase = "✨ プロンプト強化中...".to_string();
+                    job.progress_pct = 3;
+                }
+            }
+            self.push_log(
+                &task.job_id,
+                "[Enhancer] プロンプト強化を実行中...".to_string(),
+                t0.elapsed().as_secs_f64(),
+            );
+            match crate::enhancer::enhance_prompt(&pe.ecfg, &pe.ectx) {
+                Ok(er) => {
+                    if task.cancel_file.is_file() {
+                        let _ = fs::remove_file(&task.cancel_file);
+                        self.finish_job(
+                            &task.store,
+                            &task.job_id,
+                            &task.project_id,
+                            &task.take_id,
+                            "cancelled",
+                            Some("ユーザーによりキャンセルされました".to_string()),
+                            t0.elapsed().as_secs_f64(),
+                            &task.cfg,
+                            &task.out_prefix,
+                        );
+                        return;
+                    }
+                    let mut updated_take = pe.take_snapshot.clone();
+                    updated_take.enhanced_prompt = Some(er.enhanced_prompt.clone());
+                    if let Some(ref en_neg) = er.enhanced_negative {
+                        updated_take.enhanced_negative_prompt = Some(en_neg.clone());
+                    }
+
+                    let eff_prompt = updated_take.enhanced_prompt.as_deref().unwrap_or(&updated_take.prompt);
+                    let combined_prompt = match (
+                        updated_take.system_prompt.trim().is_empty(),
+                        eff_prompt.trim().is_empty(),
+                    ) {
+                        (true, _) => eff_prompt.to_string(),
+                        (false, true) => updated_take.system_prompt.clone(),
+                        (false, false) => format!("{}\n\n{}", updated_take.system_prompt.trim(), eff_prompt.trim()),
+                    };
+                    if let Err(e) = fs::write(&pe.prompt_file, combined_prompt.as_bytes()) {
+                        self.finish_job(
+                            &task.store,
+                            &task.job_id,
+                            &task.project_id,
+                            &task.take_id,
+                            "failed",
+                            Some(format!("write enhanced prompt file: {}", e)),
+                            t0.elapsed().as_secs_f64(),
+                            &task.cfg,
+                            &task.out_prefix,
+                        );
+                        return;
+                    }
+
+                    let inv = ModelInventory::scan(&task.cfg);
+                    let plan_res = {
+                        let st = task.store.lock().unwrap();
+                        match st.load_project(&task.project_id) {
+                            Ok(mut proj) => {
+                                let res = resolve_generation_plan(
+                                    &task.cfg,
+                                    &inv,
+                                    &proj,
+                                    &st,
+                                    &updated_take,
+                                    &pe.prompt_file,
+                                    &task.out_prefix,
+                                    &task.cancel_file,
+                                );
+                                if let Ok(ref plan) = res {
+                                    if let Some(t) = proj.takes.iter_mut().find(|x| x.id == task.take_id) {
+                                        t.enhanced_prompt = updated_take.enhanced_prompt.clone();
+                                        t.enhanced_negative_prompt = updated_take.enhanced_negative_prompt.clone();
+                                        t.resolved_args = plan.args.clone();
+                                    }
+                                    if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == updated_take.cut_id) {
+                                        if let Some(JsonValue::Object(ref mut sm)) = cut.settings {
+                                            if let Some(ref ep) = updated_take.enhanced_prompt {
+                                                sm.insert("enhanced_prompt".into(), JsonValue::Str(ep.clone()));
+                                            }
+                                            if let Some(ref en) = updated_take.enhanced_negative_prompt {
+                                                sm.insert(
+                                                    "enhanced_negative_prompt".into(),
+                                                    JsonValue::Str(en.clone()),
+                                                );
+                                            }
+                                            sm.remove("enhanced_source_key");
+                                        }
+                                    }
+                                    let _ = st.save_project(&proj);
+                                }
+                                res
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                    match plan_res {
+                        Ok(plan) => {
+                            args = plan.args;
+                            self.push_log(
+                                &task.job_id,
+                                format!(
+                                    "[Enhancer] プロンプト強化完了 ({}) -> {} {}",
+                                    er.model_used,
+                                    task.cfg.h3rust_exe.display(),
+                                    args.join(" ")
+                                ),
+                                t0.elapsed().as_secs_f64(),
+                            );
+                        }
+                        Err(e) => {
+                            self.finish_job(
+                                &task.store,
+                                &task.job_id,
+                                &task.project_id,
+                                &task.take_id,
+                                "failed",
+                                Some(format!("プラン再解決失敗: {}", e)),
+                                t0.elapsed().as_secs_f64(),
+                                &task.cfg,
+                                &task.out_prefix,
+                            );
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&task.cancel_file);
+                    self.finish_job(
+                        &task.store,
+                        &task.job_id,
+                        &task.project_id,
+                        &task.take_id,
+                        "failed",
+                        Some(format!("プロンプト強化失敗: {}", e)),
+                        t0.elapsed().as_secs_f64(),
+                        &task.cfg,
+                        &task.out_prefix,
+                    );
+                    return;
+                }
+            }
+        }
+
+        if task.keep_model {
+            self.run_on_persistent_worker(
+                &task.cfg,
+                &task.store,
+                &task.job_id,
+                &task.project_id,
+                &task.take_id,
+                &args,
+                &task.out_prefix,
+                &task.cancel_file,
+                &task.gpu_pci_bus,
+                &task.model_label,
+                t0,
+            );
+            return;
+        }
+
+        // Non-resident mode: ensure any previously held worker is unloaded first to free VRAM
+        if let Some(old) = self.worker.lock().unwrap().take() {
+            *self.worker_meta.lock().unwrap() = WorkerStatus::default();
+            self.push_log(
+                &task.job_id,
+                format!(
+                    "[Resident] モデル維持OFFのため常駐ワーカー (PCI {}) をアンロード中...",
+                    old.gpu_pci_bus
+                ),
+                t0.elapsed().as_secs_f64(),
+            );
+            old.shutdown();
+        }
+
+        let mut cmd = Command::new(&task.cfg.h3rust_exe);
+        cmd.args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(ref mdir) = task.cfg.models_dir {
+            cmd.env("H3_MODELS_DIR", mdir);
+        }
+        if let Some(parent) = task.cfg.h3rust_exe.parent() {
+            cmd.current_dir(parent);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("h3rust.exe 起動失敗: {}", e);
+                self.finish_job(
+                    &task.store,
+                    &task.job_id,
+                    &task.project_id,
+                    &task.take_id,
+                    "failed",
+                    Some(msg),
+                    t0.elapsed().as_secs_f64(),
+                    &task.cfg,
+                    &task.out_prefix,
+                );
+                return;
+            }
+        };
+
+        let stderr_mgr = Arc::clone(self);
+        let stderr_jid = task.job_id.clone();
+        let stderr_handle = child.stderr.take().map(|se| {
+            thread::spawn(move || {
+                let reader = BufReader::new(se);
+                for line in reader.lines().map_while(Result::ok) {
+                    stderr_mgr.push_log(&stderr_jid, format!("[stderr] {}", line), t0.elapsed().as_secs_f64());
+                }
+            })
+        });
+
+        if let Some(so) = child.stdout.take() {
+            let reader = BufReader::new(so);
+            for line in reader.lines().map_while(Result::ok) {
+                self.push_log(&task.job_id, line, t0.elapsed().as_secs_f64());
+            }
+        }
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+
+        let exit = child.wait();
+        let elapsed = t0.elapsed().as_secs_f64();
+        let was_cancelled = task.cancel_file.is_file();
+        let _ = fs::remove_file(&task.cancel_file);
+
+        match exit {
+            Ok(st) if st.success() => {
+                self.finish_job(&task.store, &task.job_id, &task.project_id, &task.take_id, "done", None, elapsed, &task.cfg, &task.out_prefix);
+            }
+            Ok(_) if was_cancelled => {
+                self.finish_job(
+                    &task.store,
+                    &task.job_id,
+                    &task.project_id,
+                    &task.take_id,
+                    "cancelled",
+                    Some("ユーザーによりキャンセルされました".to_string()),
+                    elapsed,
+                    &task.cfg,
+                    &task.out_prefix,
+                );
+            }
+            Ok(st) => {
+                self.finish_job(
+                    &task.store,
+                    &task.job_id,
+                    &task.project_id,
+                    &task.take_id,
+                    "failed",
+                    Some(format!("h3rust.exe が終了コード {:?} で終了しました", st.code())),
+                    elapsed,
+                    &task.cfg,
+                    &task.out_prefix,
+                );
+            }
+            Err(e) => {
+                self.finish_job(
+                    &task.store,
+                    &task.job_id,
+                    &task.project_id,
+                    &task.take_id,
+                    "failed",
+                    Some(format!("プロセス待機エラー: {}", e)),
+                    elapsed,
+                    &task.cfg,
+                    &task.out_prefix,
+                );
+            }
         }
     }
 
@@ -1065,6 +1593,61 @@ impl JobManager {
             .map(|j| j.job_id.clone())
     }
 
+    pub fn has_active_jobs(&self) -> bool {
+        let q_nonempty = !self.queue.lock().unwrap().is_empty();
+        q_nonempty || self.has_running_job().is_some()
+    }
+
+    pub fn active_take_ids(&self) -> std::collections::HashSet<String> {
+        let guard = self.jobs.lock().unwrap();
+        guard
+            .values()
+            .filter(|j| j.status == "running" || j.status == "queued")
+            .map(|j| j.take_id.clone())
+            .collect()
+    }
+
+    pub fn queue_snapshot_json(&self) -> JsonValue {
+        let queued_ids: Vec<String> = {
+            let q = self.queue.lock().unwrap();
+            q.iter().map(|t| t.job_id.clone()).collect()
+        };
+        let guard = self.jobs.lock().unwrap();
+        let running = guard
+            .values()
+            .find(|j| j.status == "running")
+            .map(|j| j.to_json_with_opts(true, None));
+        let mut queued_arr = Vec::with_capacity(queued_ids.len());
+        for (idx, jid) in queued_ids.iter().enumerate() {
+            if let Some(j) = guard.get(jid) {
+                if j.status == "queued" {
+                    queued_arr.push(j.to_json_with_opts(false, Some(idx + 1)));
+                }
+            }
+        }
+        let mut recent: Vec<&JobState> = guard
+            .values()
+            .filter(|j| j.status != "running" && j.status != "queued")
+            .collect();
+        recent.sort_by(|a, b| b.job_id.cmp(&a.job_id));
+        let recent_arr: Vec<JsonValue> = recent
+            .into_iter()
+            .take(12)
+            .map(|j| j.to_json_with_opts(false, None))
+            .collect();
+
+        let queued_count = queued_arr.len();
+        let active_count = queued_count + if running.is_some() { 1 } else { 0 };
+        let mut m = JsonValue::obj();
+        m.insert("running".into(), running.unwrap_or(JsonValue::Null));
+        m.insert("queued".into(), JsonValue::Array(queued_arr));
+        m.insert("queued_count".into(), JsonValue::Number(queued_count as f64));
+        m.insert("active_count".into(), JsonValue::Number(active_count as f64));
+        m.insert("recent".into(), JsonValue::Array(recent_arr));
+        m.insert("worker".into(), self.worker_status_json());
+        JsonValue::from_obj(m)
+    }
+
     pub fn list_jobs_json(&self) -> JsonValue {
         let guard = self.jobs.lock().unwrap();
         let mut list: Vec<&JobState> = guard.values().collect();
@@ -1077,36 +1660,103 @@ impl JobManager {
         guard.get(job_id).map(JobState::to_json)
     }
 
-    pub fn cancel_job(&self, job_id: &str) -> Result<(), String> {
+    /// Cancel either a waiting queued job (immediately removed) or the currently running job.
+    /// Returns Ok(true) if cancelled immediately from the queue, Ok(false) if stop signal sent to running job.
+    pub fn cancel_job(&self, job_id: &str, store: &Arc<Mutex<ProjectStore>>) -> Result<bool, String> {
+        // 1. Check if waiting in queue
+        let removed_queued = {
+            let mut q = self.queue.lock().unwrap();
+            if let Some(pos) = q.iter().position(|t| t.job_id == job_id) {
+                q.remove(pos)
+            } else {
+                None
+            }
+        };
+        if let Some(task) = removed_queued {
+            {
+                let mut guard = self.jobs.lock().unwrap();
+                if let Some(job) = guard.get_mut(job_id) {
+                    job.status = "cancelled".to_string();
+                    job.phase = "キャンセル済み（待機キューから削除）".to_string();
+                    job.error = Some("キューからキャンセルされました".to_string());
+                }
+            }
+            if let Ok(st) = store.lock() {
+                if let Ok(mut proj) = st.load_project(&task.project_id) {
+                    if let Some(t) = proj.takes.iter_mut().find(|x| x.id == task.take_id) {
+                        t.status = "cancelled".to_string();
+                        t.error = Some("キューからキャンセルされました".to_string());
+                        let _ = st.save_project(&proj);
+                    }
+                }
+            }
+            return Ok(true);
+        }
+
+        // 2. Otherwise check running job
         let cancel_path = {
             let mut guard = self.jobs.lock().unwrap();
             let job = guard
                 .get_mut(job_id)
                 .ok_or_else(|| "job not found".to_string())?;
             if job.status != "running" {
-                return Ok(());
+                return Ok(true);
             }
             job.phase = "キャンセル要求中（現在の層が完了次第停止）...".to_string();
             job.cancel_file.clone()
         };
         fs::write(&cancel_path, b"cancel").map_err(|e| format!("write cancel file: {}", e))?;
-        Ok(())
+        Ok(false)
+    }
+
+    /// Cancel all waiting jobs currently in the queue (leaves any currently running job untouched).
+    pub fn cancel_all_queued(&self, store: &Arc<Mutex<ProjectStore>>) -> usize {
+        let removed: Vec<QueuedTask> = {
+            let mut q = self.queue.lock().unwrap();
+            q.drain(..).collect()
+        };
+        let count = removed.len();
+        if count == 0 {
+            return 0;
+        }
+        {
+            let mut guard = self.jobs.lock().unwrap();
+            for task in &removed {
+                if let Some(job) = guard.get_mut(&task.job_id) {
+                    job.status = "cancelled".to_string();
+                    job.phase = "キャンセル済み（待機キューから削除）".to_string();
+                    job.error = Some("キューからキャンセルされました".to_string());
+                }
+            }
+        }
+        if let Ok(st) = store.lock() {
+            for task in &removed {
+                if let Ok(mut proj) = st.load_project(&task.project_id) {
+                    if let Some(t) = proj.takes.iter_mut().find(|x| x.id == task.take_id) {
+                        t.status = "cancelled".to_string();
+                        t.error = Some("キューからキャンセルされました".to_string());
+                        let _ = st.save_project(&proj);
+                    }
+                }
+            }
+        }
+        count
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_generation(
+    pub fn enqueue_generation(
         self: &Arc<Self>,
         cfg: Arc<AppConfig>,
         store: Arc<Mutex<ProjectStore>>,
         project_id: String,
         take_id: String,
+        meta: JobMeta,
         args: Vec<String>,
         out_prefix: PathBuf,
         cancel_file: PathBuf,
-        gpu_pci_bus: String,
-        model_label: String,
         keep_model: bool,
-    ) -> Result<String, String> {
+        pending_enhance: Option<PendingEnhance>,
+    ) -> Result<(String, bool, usize), String> {
         if !cfg.h3rust_exe.is_file() {
             return Err(format!(
                 "h3rust.exe が見つかりません: {}（.env の H3RUST_EXE を確認してください）",
@@ -1115,6 +1765,8 @@ impl JobManager {
         }
 
         let job_id = crate::store::make_unique_id("job");
+        let was_busy = self.has_active_jobs();
+        let has_enhance = pending_enhance.is_some();
         {
             let mut guard = self.jobs.lock().unwrap();
             guard.insert(
@@ -1123,150 +1775,60 @@ impl JobManager {
                     job_id: job_id.clone(),
                     project_id: project_id.clone(),
                     take_id: take_id.clone(),
-                    status: "running".to_string(),
-                    phase: if keep_model {
+                    cut_id: meta.cut_id.clone(),
+                    cut_number: meta.cut_number,
+                    cut_name: meta.cut_name.clone(),
+                    prompt_preview: meta.prompt_preview.clone(),
+                    summary: meta.summary.clone(),
+                    specs: meta.specs.clone(),
+                    gpu_pci_bus: meta.gpu_pci_bus.clone(),
+                    model_label: meta.model_label.clone(),
+                    created_at: now_unix_secs(),
+                    status: "queued".to_string(),
+                    phase: if was_busy {
+                        "キュー待機中...".to_string()
+                    } else if has_enhance {
+                        "✨ プロンプト強化中...".to_string()
+                    } else if keep_model {
                         "常駐ワーカーへジョブ送信中...".to_string()
                     } else {
                         "h3rust.exe 起動中...".to_string()
                     },
-                    progress_pct: 2,
+                    progress_pct: if was_busy { 0 } else { 2 },
                     elapsed_sec: 0.0,
-                    logs: vec![format!("> {} {}", cfg.h3rust_exe.display(), args.join(" "))],
+                    logs: if has_enhance {
+                        vec!["[Enhancer] プロンプト強化をキュー先頭で実行予定...".to_string()]
+                    } else {
+                        vec![format!("> {} {}", cfg.h3rust_exe.display(), args.join(" "))]
+                    },
                     cancel_file: cancel_file.clone(),
                     error: None,
                 },
             );
         }
 
-        let mgr = Arc::clone(self);
-        let jid = job_id.clone();
-        thread::spawn(move || {
-            let t0 = Instant::now();
-            if keep_model {
-                mgr.run_on_persistent_worker(
-                    &cfg,
-                    &store,
-                    &jid,
-                    &project_id,
-                    &take_id,
-                    &args,
-                    &out_prefix,
-                    &cancel_file,
-                    &gpu_pci_bus,
-                    &model_label,
-                    t0,
-                );
-                return;
-            }
-
-            // Non-resident mode: ensure any previously held worker is unloaded first to free VRAM
-            if let Some(old) = mgr.worker.lock().unwrap().take() {
-                *mgr.worker_meta.lock().unwrap() = WorkerStatus::default();
-                mgr.push_log(
-                    &jid,
-                    format!(
-                        "[Resident] モデル維持OFFのため常駐ワーカー (PCI {}) をアンロード中...",
-                        old.gpu_pci_bus
-                    ),
-                    t0.elapsed().as_secs_f64(),
-                );
-                old.shutdown();
-            }
-
-            let mut cmd = Command::new(&cfg.h3rust_exe);
-            cmd.args(&args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            if let Some(ref mdir) = cfg.models_dir {
-                cmd.env("H3_MODELS_DIR", mdir);
-            }
-            if let Some(parent) = cfg.h3rust_exe.parent() {
-                cmd.current_dir(parent);
-            }
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    let msg = format!("h3rust.exe 起動失敗: {}", e);
-                    mgr.finish_job(&store, &jid, &project_id, &take_id, "failed", Some(msg), t0.elapsed().as_secs_f64(), &cfg, &out_prefix);
-                    return;
-                }
-            };
-
-            // Drain stderr on a helper thread
-            let stderr_mgr = Arc::clone(&mgr);
-            let stderr_jid = jid.clone();
-            let stderr_handle = child.stderr.take().map(|se| {
-                thread::spawn(move || {
-                    let reader = BufReader::new(se);
-                    for line in reader.lines().map_while(Result::ok) {
-                        stderr_mgr.push_log(&stderr_jid, format!("[stderr] {}", line), t0.elapsed().as_secs_f64());
-                    }
-                })
+        let queue_pos = {
+            let mut q = self.queue.lock().unwrap();
+            q.push_back(QueuedTask {
+                job_id: job_id.clone(),
+                cfg,
+                store,
+                project_id,
+                take_id,
+                args,
+                out_prefix,
+                cancel_file,
+                gpu_pci_bus: meta.gpu_pci_bus,
+                model_label: meta.model_label,
+                keep_model,
+                pending_enhance,
             });
+            let pos = q.len();
+            self.queue_cv.notify_one();
+            pos
+        };
 
-            if let Some(so) = child.stdout.take() {
-                let reader = BufReader::new(so);
-                for line in reader.lines().map_while(Result::ok) {
-                    mgr.push_log(&jid, line, t0.elapsed().as_secs_f64());
-                }
-            }
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
-
-            let exit = child.wait();
-            let elapsed = t0.elapsed().as_secs_f64();
-            let was_cancelled = cancel_file.is_file();
-            let _ = fs::remove_file(&cancel_file);
-
-            match exit {
-                Ok(st) if st.success() => {
-                    mgr.finish_job(&store, &jid, &project_id, &take_id, "done", None, elapsed, &cfg, &out_prefix);
-                }
-                Ok(_) if was_cancelled => {
-                    mgr.finish_job(
-                        &store,
-                        &jid,
-                        &project_id,
-                        &take_id,
-                        "cancelled",
-                        Some("ユーザーによりキャンセルされました".to_string()),
-                        elapsed,
-                        &cfg,
-                        &out_prefix,
-                    );
-                }
-                Ok(st) => {
-                    mgr.finish_job(
-                        &store,
-                        &jid,
-                        &project_id,
-                        &take_id,
-                        "failed",
-                        Some(format!("h3rust.exe が終了コード {:?} で終了しました", st.code())),
-                        elapsed,
-                        &cfg,
-                        &out_prefix,
-                    );
-                }
-                Err(e) => {
-                    mgr.finish_job(
-                        &store,
-                        &jid,
-                        &project_id,
-                        &take_id,
-                        "failed",
-                        Some(format!("プロセス待機エラー: {}", e)),
-                        elapsed,
-                        &cfg,
-                        &out_prefix,
-                    );
-                }
-            }
-        });
-
-        Ok(job_id)
+        Ok((job_id, was_busy, queue_pos))
     }
 
     #[allow(clippy::too_many_arguments)]

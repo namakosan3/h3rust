@@ -28,7 +28,8 @@ Rules:
 1. Output ONLY the final structured English prompt text using the exact section headers below (no preamble, no explanations, no markdown code fences).
 2. Stay strictly faithful to the user's core intent, characters, emotions, and timing beats. Do NOT invent new characters or scene cuts.
 3. Preserve all reference tags verbatim (<Picture 1>, <Picture 2>, <Video 1>, <Audio 1>, etc.).
-4. Use these exact sections (omit subject_definitions only if no references or keyframes exist):
+4. Keep the entire output concise and information-dense (around 220-380 words total) so MiniMax H3 tracks every beat accurately without verbosity.
+5. Use these exact sections (omit subject_definitions only if no references or keyframes exist):
 
 subject_definitions:
 (Define each attached <Picture N>, <Video N>, or keyframe role briefly.)
@@ -40,7 +41,7 @@ retention_analysis:
 (What must stay strictly consistent from the keyframes/references: character identity, clothes, lighting, art style, background.)
 
 detailed_description:
-(Camera framing & movement, spatial layout, lighting/atmosphere, fine secondary motion, and explicit second-by-second TIMING AND CAMERA beats covering 0s to the end of the clip. Explicitly state mouth closed during silent beats if applicable. No subtitles or readable text.)
+(Camera framing & movement, spatial layout, lighting/atmosphere, fine secondary motion, and concise second-by-second TIMING AND CAMERA beats covering 0s to the end of the clip. Explicitly state mouth closed during silent beats if applicable. No subtitles or readable text.)
 
 overall_soundscape:
 (Coherent environmental sounds, foley, and voice/dialogue cues matching the visuals, or Silence if silent mode is active.)
@@ -85,6 +86,9 @@ pub struct EnhancerConfig {
     pub model: String,
     pub api_key: String,
     pub send_vision: bool,
+    pub enable_thinking: bool,
+    pub max_tokens: u32,
+    pub timeout_sec: u32,
     pub temperature: f64,
     pub top_p: Option<f64>,
     pub top_k: Option<u32>,
@@ -106,6 +110,9 @@ impl EnhancerConfig {
             model: cfg.enhancer_model.clone(),
             api_key: cfg.enhancer_api_key.clone(),
             send_vision: cfg.enhancer_vision,
+            enable_thinking: false,
+            max_tokens: 1536,
+            timeout_sec: 180,
             temperature: 0.4,
             top_p: None,
             top_k: None,
@@ -135,6 +142,19 @@ impl EnhancerConfig {
                 }
                 if let Some(b) = v.get_bool("send_vision") {
                     c.send_vision = b;
+                }
+                if let Some(b) = v.get_bool("enable_thinking") {
+                    c.enable_thinking = b;
+                }
+                if let Some(mt) = v.get_f64("max_tokens") {
+                    if mt >= 1.0 {
+                        c.max_tokens = (mt.round() as u32).clamp(128, 16384);
+                    }
+                }
+                if let Some(ts) = v.get_f64("timeout_sec") {
+                    if ts >= 1.0 {
+                        c.timeout_sec = (ts.round() as u32).clamp(10, 1800);
+                    }
                 }
                 if let Some(t) = v.get_f64("temperature") {
                     c.temperature = t.clamp(0.0, 1.5);
@@ -193,6 +213,9 @@ impl EnhancerConfig {
         m.insert("model".into(), JsonValue::Str(self.model.clone()));
         m.insert("api_key".into(), JsonValue::Str(self.api_key.clone()));
         m.insert("send_vision".into(), JsonValue::Bool(self.send_vision));
+        m.insert("enable_thinking".into(), JsonValue::Bool(self.enable_thinking));
+        m.insert("max_tokens".into(), JsonValue::Number(self.max_tokens as f64));
+        m.insert("timeout_sec".into(), JsonValue::Number(self.timeout_sec as f64));
         m.insert("temperature".into(), JsonValue::Number(self.temperature));
         m.insert(
             "top_p".into(),
@@ -226,6 +249,9 @@ impl EnhancerConfig {
         m.insert("model".into(), JsonValue::Str(self.model.clone()));
         m.insert("has_api_key".into(), JsonValue::Bool(!self.api_key.trim().is_empty()));
         m.insert("send_vision".into(), JsonValue::Bool(self.send_vision));
+        m.insert("enable_thinking".into(), JsonValue::Bool(self.enable_thinking));
+        m.insert("max_tokens".into(), JsonValue::Number(self.max_tokens as f64));
+        m.insert("timeout_sec".into(), JsonValue::Number(self.timeout_sec as f64));
         m.insert("temperature".into(), JsonValue::Number(self.temperature));
         m.insert(
             "top_p".into(),
@@ -262,7 +288,8 @@ pub struct EnhanceContext {
     pub ref_video_count: usize,
     pub has_audio: bool,
     pub is_silence: bool,
-    pub vision_image_bytes: Option<(Vec<u8>, String)>, // (bytes, mime)
+    /// Attached vision images in order: (role_label, raw_bytes, mime_type)
+    pub vision_images: Vec<(String, Vec<u8>, String)>,
 }
 
 pub struct EnhanceResult {
@@ -317,7 +344,7 @@ fn strip_think_tags(raw: &str) -> String {
     s.to_string()
 }
 
-fn run_curl_json(url: &str, headers: &[String], body_json: &str) -> Result<String, String> {
+fn run_curl_json(url: &str, headers: &[String], body_json: &str, timeout_sec: u32) -> Result<String, String> {
     let tmp_body = std::env::temp_dir().join(format!("{}.json", make_unique_id("enh_req")));
     let tmp_cfg = std::env::temp_dir().join(format!("{}.cfg", make_unique_id("enh_hdr")));
     fs::write(&tmp_body, body_json.as_bytes()).map_err(|e| format!("write req tmp: {}", e))?;
@@ -330,8 +357,9 @@ fn run_curl_json(url: &str, headers: &[String], body_json: &str) -> Result<Strin
     }
     fs::write(&tmp_cfg, cfg_txt.as_bytes()).map_err(|e| format!("write hdr tmp: {}", e))?;
 
+    let timeout_str = timeout_sec.clamp(10, 1800).to_string();
     let out = Command::new("curl.exe")
-        .args(["-sS", "--max-time", "90", "-X", "POST", "-K"])
+        .args(["-sS", "--max-time", &timeout_str, "-X", "POST", "-K"])
         .arg(&tmp_cfg)
         .arg("--data-binary")
         .arg(format!("@{}", tmp_body.display()))
@@ -429,7 +457,19 @@ fn build_meta_instructions(ecfg: &EnhancerConfig, ctx: &EnhanceContext) -> (Stri
         cond_lines.push("Mode: Start keyframe (I2V). Retain the character, setting, lighting, and art style of the start keyframe.".to_string());
     }
     if ctx.ref_image_count > 0 {
-        cond_lines.push(format!("Reference images attached: {} (<Picture 1>..<{}>)", ctx.ref_image_count, ctx.ref_image_count));
+        cond_lines.push(format!("Reference images attached: {} (<Picture 1>..<Picture {}>)", ctx.ref_image_count, ctx.ref_image_count));
+    }
+    if ecfg.send_vision && !ctx.vision_images.is_empty() {
+        let labels: Vec<String> = ctx
+            .vision_images
+            .iter()
+            .enumerate()
+            .map(|(i, (role, _, _))| format!("Image {} = {}", i + 1, role))
+            .collect();
+        cond_lines.push(format!(
+            "Vision images attached to this message in order: {}. Inspect ALL attached images carefully and reflect every attached reference/keyframe accurately.",
+            labels.join(", ")
+        ));
     }
     if ctx.ref_video_count > 0 {
         cond_lines.push(format!("Reference guide video attached: {} (<Video 1>)", ctx.ref_video_count));
@@ -455,7 +495,8 @@ fn call_llm_text(
     ecfg: &EnhancerConfig,
     sys_prompt: &str,
     user_text: &str,
-    vision: Option<&(Vec<u8>, String)>,
+    vision_images: &[(String, Vec<u8>, String)],
+    max_tokens: u32,
 ) -> Result<(String, String), String> {
     match ecfg.provider.as_str() {
         "gemini" => {
@@ -477,7 +518,7 @@ fn call_llm_text(
             };
 
             let mut parts = Vec::new();
-            if let Some((bytes, mime)) = vision {
+            for (_role, bytes, mime) in vision_images {
                 let mut idata = JsonValue::obj();
                 idata.insert("mime_type".into(), JsonValue::Str(mime.clone()));
                 idata.insert("data".into(), JsonValue::Str(base64_encode(bytes)));
@@ -500,6 +541,7 @@ fn call_llm_text(
 
             let mut gcfg = JsonValue::obj();
             gcfg.insert("temperature".into(), JsonValue::Number(ecfg.temperature));
+            gcfg.insert("maxOutputTokens".into(), JsonValue::Number(max_tokens as f64));
             if let Some(p) = ecfg.top_p {
                 gcfg.insert("topP".into(), JsonValue::Number(p));
             }
@@ -516,7 +558,12 @@ fn call_llm_text(
                 "Content-Type: application/json".to_string(),
                 format!("x-goog-api-key: {}", ecfg.api_key.trim()),
             ];
-            let resp = run_curl_json(&url, &headers, &JsonValue::from_obj(root).to_json_string())?;
+            let resp = run_curl_json(
+                &url,
+                &headers,
+                &JsonValue::from_obj(root).to_json_string(),
+                ecfg.timeout_sec,
+            )?;
             let v = json::parse_json(&resp).map_err(|_| format!("Gemini 応答解析エラー: {}", resp.chars().take(240).collect::<String>()))?;
             if let Some(err) = v.get("error").and_then(|e| e.get_str("message")) {
                 return Err(format!("Gemini API エラー: {}", err));
@@ -548,7 +595,7 @@ fn call_llm_text(
             };
 
             let mut blocks = Vec::new();
-            if let Some((bytes, mime)) = vision {
+            for (_role, bytes, mime) in vision_images {
                 let mut src = JsonValue::obj();
                 src.insert("type".into(), JsonValue::Str("base64".into()));
                 src.insert("media_type".into(), JsonValue::Str(mime.clone()));
@@ -569,7 +616,7 @@ fn call_llm_text(
 
             let mut root = JsonValue::obj();
             root.insert("model".into(), JsonValue::Str(model.to_string()));
-            root.insert("max_tokens".into(), JsonValue::Number(1024.0));
+            root.insert("max_tokens".into(), JsonValue::Number(max_tokens as f64));
             root.insert("temperature".into(), JsonValue::Number(ecfg.temperature));
             if let Some(p) = ecfg.top_p {
                 root.insert("top_p".into(), JsonValue::Number(p));
@@ -585,7 +632,12 @@ fn call_llm_text(
                 format!("x-api-key: {}", ecfg.api_key.trim()),
                 "anthropic-version: 2023-06-01".to_string(),
             ];
-            let resp = run_curl_json(&url, &headers, &JsonValue::from_obj(root).to_json_string())?;
+            let resp = run_curl_json(
+                &url,
+                &headers,
+                &JsonValue::from_obj(root).to_json_string(),
+                ecfg.timeout_sec,
+            )?;
             let v = json::parse_json(&resp).map_err(|_| format!("Anthropic 応答解析エラー: {}", resp.chars().take(240).collect::<String>()))?;
             if let Some(err) = v.get("error").and_then(|e| e.get_str("message")) {
                 return Err(format!("Anthropic API エラー: {}", err));
@@ -628,22 +680,24 @@ fn call_llm_text(
 
             let mut usr_m = JsonValue::obj();
             usr_m.insert("role".into(), JsonValue::Str("user".into()));
-            if let Some((bytes, mime)) = vision {
+            if !vision_images.is_empty() {
+                let mut content_parts = Vec::with_capacity(1 + vision_images.len());
                 let mut tpart = JsonValue::obj();
                 tpart.insert("type".into(), JsonValue::Str("text".into()));
                 tpart.insert("text".into(), JsonValue::Str(user_text.to_string()));
-                let mut url_obj = JsonValue::obj();
-                url_obj.insert(
-                    "url".into(),
-                    JsonValue::Str(format!("data:{};base64,{}", mime, base64_encode(bytes))),
-                );
-                let mut ipart = JsonValue::obj();
-                ipart.insert("type".into(), JsonValue::Str("image_url".into()));
-                ipart.insert("image_url".into(), JsonValue::from_obj(url_obj));
-                usr_m.insert(
-                    "content".into(),
-                    JsonValue::Array(vec![JsonValue::from_obj(tpart), JsonValue::from_obj(ipart)]),
-                );
+                content_parts.push(JsonValue::from_obj(tpart));
+                for (_role, bytes, mime) in vision_images {
+                    let mut url_obj = JsonValue::obj();
+                    url_obj.insert(
+                        "url".into(),
+                        JsonValue::Str(format!("data:{};base64,{}", mime, base64_encode(bytes))),
+                    );
+                    let mut ipart = JsonValue::obj();
+                    ipart.insert("type".into(), JsonValue::Str("image_url".into()));
+                    ipart.insert("image_url".into(), JsonValue::from_obj(url_obj));
+                    content_parts.push(JsonValue::from_obj(ipart));
+                }
+                usr_m.insert("content".into(), JsonValue::Array(content_parts));
             } else {
                 usr_m.insert("content".into(), JsonValue::Str(user_text.to_string()));
             }
@@ -651,11 +705,19 @@ fn call_llm_text(
             let mut root = JsonValue::obj();
             root.insert("model".into(), JsonValue::Str(model.clone()));
             root.insert("temperature".into(), JsonValue::Number(ecfg.temperature));
+            root.insert("max_tokens".into(), JsonValue::Number(max_tokens as f64));
             if let Some(p) = ecfg.top_p {
                 root.insert("top_p".into(), JsonValue::Number(p));
             }
             if let Some(k) = ecfg.top_k {
                 root.insert("top_k".into(), JsonValue::Number(k as f64));
+            }
+            // Pass enable_thinking on local/OpenAI-compat servers (oMLX / vLLM / llama-server / LM Studio)
+            // Defaults to false (OFF) so reasoning models don't burn thousands of hidden thinking tokens.
+            if !url.contains("api.openai.com") {
+                let mut ctk = JsonValue::obj();
+                ctk.insert("enable_thinking".into(), JsonValue::Bool(ecfg.enable_thinking));
+                root.insert("chat_template_kwargs".into(), JsonValue::from_obj(ctk));
             }
             root.insert(
                 "messages".into(),
@@ -666,7 +728,12 @@ fn call_llm_text(
             if !ecfg.api_key.trim().is_empty() {
                 headers.push(format!("Authorization: Bearer {}", ecfg.api_key.trim()));
             }
-            let resp = run_curl_json(&url, &headers, &JsonValue::from_obj(root).to_json_string())?;
+            let resp = run_curl_json(
+                &url,
+                &headers,
+                &JsonValue::from_obj(root).to_json_string(),
+                ecfg.timeout_sec,
+            )?;
             let v = json::parse_json(&resp).map_err(|_| {
                 format!(
                     "LLM API 応答解析失敗 ({}): {}",
@@ -699,21 +766,27 @@ pub fn enhance_prompt(ecfg: &EnhancerConfig, ctx: &EnhanceContext) -> Result<Enh
         return Err("プロンプトが空です。日本語または英語の指示を入力してください。".to_string());
     }
     let (sys, user_msg) = build_meta_instructions(ecfg, ctx);
-    let vision_ref = if ecfg.send_vision {
-        ctx.vision_image_bytes.as_ref()
+    let vision_slice: &[(String, Vec<u8>, String)] = if ecfg.send_vision {
+        &ctx.vision_images
     } else {
-        None
+        &[]
     };
-    let (enhanced_prompt, model_used) = call_llm_text(ecfg, &sys, &user_msg, vision_ref)?;
+    let main_max_tokens = ecfg.max_tokens.clamp(128, 16384);
+    let (enhanced_prompt, model_used) = call_llm_text(ecfg, &sys, &user_msg, vision_slice, main_max_tokens)?;
 
     // Always enhance/translate negative prompt when provided (Japanese or English)
+    let neg_max_tokens = if ecfg.enable_thinking {
+        main_max_tokens
+    } else {
+        main_max_tokens.min(512)
+    };
     let enhanced_negative = if !ctx.negative_prompt.trim().is_empty() {
         let neg_sys = if ctx.style == "translate_faithful" {
             "Translate this negative prompt for MiniMax H3 video generation faithfully into concise comma-separated English keywords. Output ONLY the English comma-separated list, no commentary."
         } else {
             "Translate (if Japanese/non-English) and refine this negative prompt for MiniMax H3 video generation into a concise, effective comma-separated list of English negative keywords while staying faithful to the user's intent. Output ONLY the final English comma-separated list, no preamble or commentary."
         };
-        match call_llm_text(ecfg, neg_sys, ctx.negative_prompt.trim(), None) {
+        match call_llm_text(ecfg, neg_sys, ctx.negative_prompt.trim(), &[], neg_max_tokens) {
             Ok((neg_en, _)) if !neg_en.is_empty() => Some(neg_en),
             _ => None,
         }
