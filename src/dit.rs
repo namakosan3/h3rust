@@ -619,39 +619,48 @@ impl MiniMaxH3Dit {
         self.arena.buf.bytes == 0
     }
 
-    /// Park the resident GPU weight arena (already LoRA-merged) into pinned host RAM so
-    /// Phase 1b (Qwen3-VL-32B) or Phase 3 (Video/Audio VAE) can use full VRAM without
-    /// discarding DiT weights or re-merging LoRAs.
-    pub fn park_arena_to_pinned(&mut self, ctx: &GpuContext) -> Result<Option<PinnedBuf>, String> {
-        if self.arena.buf.bytes == 0 {
-            return Ok(None);
-        }
-        let bytes = self.arena.buf.bytes;
-        let mut pinned = PinnedBuf::try_alloc(bytes)?;
-        self.arena
-            .buf
-            .copy_to_host(pinned.as_mut_slice(), ctx.transfer_stream());
-        ctx.sync_transfer();
-        // Drop GPU buffer immediately to release VRAM
-        self.arena.buf = GpuBuf::alloc(0);
-        Ok(Some(pinned))
-    }
-
-    /// Restore the previously parked weight arena from pinned host RAM back into GPU VRAM
-    /// (zero disk I/O, zero LoRA re-merge), freeing the pinned host buffer afterwards.
-    pub fn unpark_arena_from_pinned(
+    /// Park the resident GPU weight arena (already LoRA-merged and immutable during sampling)
+    /// using an immutable pinned-RAM snapshot.
+    /// - 1st park: allocates pinned RAM and copies D2H once.
+    /// - 2nd+ park: snapshot is already identical -> simply frees GPU VRAM in ~5 ms (zero D2H)!
+    pub fn park_arena_with_snapshot(
         &mut self,
         ctx: &GpuContext,
-        pinned: PinnedBuf,
+        snapshot: &mut Option<PinnedBuf>,
+    ) -> Result<(bool, usize), String> {
+        if self.arena.buf.bytes == 0 {
+            return Ok((false, 0));
+        }
+        let bytes = self.arena.buf.bytes;
+        let mut copied = false;
+        if snapshot.as_ref().map(|p| p.bytes) != Some(bytes) {
+            let mut pinned = PinnedBuf::try_alloc(bytes)?;
+            self.arena
+                .buf
+                .copy_to_host(pinned.as_mut_slice(), ctx.transfer_stream());
+            ctx.sync_transfer();
+            *snapshot = Some(pinned);
+            copied = true;
+        }
+        // Release GPU VRAM immediately (snapshot retains the exact LoRA-merged bytes!)
+        self.arena.buf = GpuBuf::alloc(0);
+        Ok((copied, bytes))
+    }
+
+    /// Restore the GPU weight arena from the already-pinned host snapshot (pure H2D DMA,
+    /// zero disk I/O, zero LoRA re-merge, zero cudaMallocHost/cudaFreeHost overhead!).
+    pub fn unpark_arena_from_snapshot(
+        &mut self,
+        ctx: &GpuContext,
+        snapshot: &PinnedBuf,
     ) -> Result<(), String> {
-        if pinned.bytes == 0 {
+        if self.arena.buf.bytes > 0 || snapshot.bytes == 0 {
             return Ok(());
         }
-        let gpu_buf = GpuBuf::alloc(pinned.bytes);
-        gpu_buf.copy_from_host(pinned.as_slice(), ctx.transfer_stream());
+        let gpu_buf = GpuBuf::alloc(snapshot.bytes);
+        gpu_buf.copy_from_host(snapshot.as_slice(), ctx.transfer_stream());
         ctx.sync_transfer();
         self.arena.buf = gpu_buf;
-        drop(pinned);
         Ok(())
     }
 

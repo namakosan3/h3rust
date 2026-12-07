@@ -1667,13 +1667,13 @@ fn decode_and_export_cut(
 ///   - Phase 2: MiniMax H3 DiT + LoRAs (loaded ONCE for all cuts -> 0.0s reload between cuts!)
 ///   - Phase 3: Video VAE Dec + Audio VAE Dec (loaded ONCE for all cuts -> GPU BT.709 dual FFmpeg!)
 /// Persistent DiT + LoRA cache held across jobs by `h3rust worker`.
-/// Keeps the LoRA-merged DiT hot in GPU VRAM at idle and parks its single contiguous
-/// weight arena to pinned host RAM (~0.5s D2H/H2D) only when Phase 1b (Qwen3-VL-32B)
-/// or Phase 3 (Video/Audio VAE) needs full GPU VRAM.
+/// Keeps the LoRA-merged DiT hot in GPU VRAM and retains an immutable pinned-RAM snapshot
+/// lazily on first park so subsequent VRAM evictions (for Phase 1 Qwen3-VL) take ~5 ms
+/// (zero D2H copy, zero cudaMallocHost) and restores are pure H2D DMA!
 pub struct PersistentDitCache {
     pub key: String,
     pub dit: MiniMaxH3Dit,
-    pub parked: Option<PinnedBuf>,
+    pub snapshot: Option<PinnedBuf>,
 }
 
 impl PersistentDitCache {
@@ -1694,27 +1694,44 @@ impl PersistentDitCache {
         if self.dit.is_arena_parked() {
             return Ok(false);
         }
-        let bytes = self.dit.arena.buf.bytes;
         let t0 = Instant::now();
-        let parked = self.dit.park_arena_to_pinned(ctx)?;
-        self.parked = parked;
-        println!(
-            "[Resident] Parked DiT arena ({:.2} GiB) to pinned RAM in {:.3}s ({})",
-            bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            t0.elapsed().as_secs_f64(),
-            reason
-        );
-        Ok(true)
+        let (copied, bytes) = self
+            .dit
+            .park_arena_with_snapshot(ctx, &mut self.snapshot)?;
+        if bytes > 0 {
+            let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            if copied {
+                println!(
+                    "[Resident] Snapshotted & parked DiT arena ({:.2} GiB) to pinned RAM in {:.3}s ({})",
+                    gib,
+                    t0.elapsed().as_secs_f64(),
+                    reason
+                );
+            } else {
+                println!(
+                    "[Resident] Released DiT VRAM ({:.2} GiB) in {:.3}s via cached RAM snapshot ({})",
+                    gib,
+                    t0.elapsed().as_secs_f64(),
+                    reason
+                );
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn ensure_on_gpu(&mut self, ctx: &GpuContext) -> Result<f64, String> {
-        if let Some(pinned) = self.parked.take() {
-            let t0 = Instant::now();
-            self.dit.unpark_arena_from_pinned(ctx, pinned)?;
-            Ok(t0.elapsed().as_secs_f64())
-        } else {
-            Ok(0.0)
+        if !self.dit.is_arena_parked() {
+            return Ok(0.0);
         }
+        let snap = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| "resident DiT arena parked without snapshot".to_string())?;
+        let t0 = Instant::now();
+        self.dit.unpark_arena_from_snapshot(ctx, snap)?;
+        Ok(t0.elapsed().as_secs_f64())
     }
 }
 
@@ -2083,7 +2100,7 @@ pub fn run_cuts_with_cache(
         *dit_cache = Some(PersistentDitCache {
             key: wanted_dit_key,
             dit,
-            parked: None,
+            snapshot: None,
         });
     }
 
@@ -2106,9 +2123,11 @@ pub fn run_cuts_with_cache(
     // ------------------------------------------------------------------------
     let any_decode = sampled.iter().any(|s| !s.req.skip_decode);
     if any_decode {
+        let any_vae_int8 = sampled.iter().any(|s| !s.req.skip_decode && s.req.video_vae_int8);
         if keep_resident {
             let free_gib = ctx.free_vram() as f64 / (1024.0 * 1024.0 * 1024.0);
-            if free_gib < 12.0 {
+            let needed_gib = if any_vae_int8 { 9.5 } else { 10.5 };
+            if free_gib < needed_gib {
                 if let Some(cached) = dit_cache.as_mut() {
                     if let Err(e) = cached.park_if_resident(ctx, "Phase 3 VAE Decode") {
                         println!(
@@ -2122,7 +2141,6 @@ pub fn run_cuts_with_cache(
         }
         let t_p3 = Instant::now();
         let t_vdec_l = Instant::now();
-        let any_vae_int8 = sampled.iter().any(|s| !s.req.skip_decode && s.req.video_vae_int8);
         let vvae_dec = VideoVae::load_with_opts(ctx, ring, &models.video_vae_path, false, true, any_vae_int8)?;
         let avae_dec = AudioVae::load(ctx, ring, &models.audio_vae_path, false)?;
         println!(
@@ -2137,16 +2155,13 @@ pub fn run_cuts_with_cache(
         drop(avae_dec);
         println!("[Phase 3] Done in {:.3}s", t_p3.elapsed().as_secs_f64());
 
-        // Restore DiT back to GPU VRAM immediately after Phase 3 so it sits hot for the next job!
+        // Lazy unpark: if DiT had to park for Phase 3 (e.g. 16 GiB GPU), keep it parked in
+        // pinned RAM until the next Phase 2 so prompt edits never bounce VRAM->RAM->VRAM!
         if keep_resident {
-            if let Some(cached) = dit_cache.as_mut() {
-                if cached.parked.is_some() {
-                    let bytes = cached.parked.as_ref().map(|p| p.bytes).unwrap_or(0);
-                    let dt = cached.ensure_on_gpu(ctx)?;
+            if let Some(cached) = dit_cache.as_ref() {
+                if cached.dit.is_arena_parked() {
                     println!(
-                        "[Resident] Restored DiT arena ({:.2} GiB) to GPU VRAM in {:.3}s (ready for next cut)",
-                        bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                        dt
+                        "[Resident] Keeping DiT arena parked in pinned RAM until next Phase 2 (avoids redundant bounce)"
                     );
                 }
             }
