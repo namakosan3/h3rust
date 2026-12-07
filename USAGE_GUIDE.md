@@ -1,6 +1,6 @@
 # h3rust 利用手引き（パラメーター・運用リファレンス）
 
-最終更新: 2026-12-06  
+最終更新: 2026-12-07  
 対象バイナリ: `C:\work\h3rust\target\release\h3rust.exe`（RTX 5090 / 5070 Ti / 5060 Ti `sm_120a`・RTX 4090 `sm_89` 両対応ファットバイナリ）
 
 ---
@@ -126,6 +126,7 @@ VRAM 16 GiB 環境では **Qwen3-VL-32B** と **MiniMax H3 DiT** の両方が空
 | `h3rust info` | 認識している CUDA GPU・PCI バス ID・SM・空き VRAM を一覧表示 |
 | `h3rust reset-gpu <--pci-bus <hex> \| --device <id>>` | 対象 GPU のみへ軽量カーネル＋同期＋`cudaDeviceReset()` を実行（強制終了後の 100% 張り付きを約 0.1 秒で解除） |
 | `h3rust generate [options]` | 単発カット生成（Phase 1 → 2 → 3 一括実行） |
+| `h3rust worker [--pci-bus <hex> \| --device <id>]` | **常駐ワーカーモード**（DiT＋LoRA を GPU に維持し、stdin/stdout 経由で複数ジョブを連続実行。Web Studio・LLM ハーネス／MCP 連携向け） |
 | `h3rust run-manifest <project.json> [--device <id> \| --pci-bus <hex>] [--cancel-file <path>]` | 複数カット一括ウォーム実行（モデル再ロード 0 秒・共通参照自動キャッシュ） |
 | `h3rust bench-attn [--pci-bus <hex> \| --device <id>]` | Exact BF16 / BF16-PV / FP8-PV / PV-Skip の精度・TF/s ベンチマーク |
 | `h3rust bench-encode [options]` | Video VAE エンコーダ単体ベンチ（`H3_VAE_ENC_LEGACY=1` で旧版比較可） |
@@ -282,6 +283,114 @@ VRAM 16 GiB 環境では **Qwen3-VL-32B** と **MiniMax H3 DiT** の両方が空
 - `video_vae_int8`: `true`（既定）で Phase 3 Video VAE デコーダを融合 W8A8 CUTLASS INT8 実行（`false` で厳密 FP16）
 - `guide_keys`: `[frame_idx, path]`（または `[path, frame_idx]`）の配列
 - `cuts[]` 内で指定できるカット別上書き：`preset`, `width`, `height`, `frames`, `steps`, `sampler`, `scheduler`, `sigmas`, `dense_first_step`, `fp8_pv` / `fp8_pv_mode`, `dense_fp8`, `dense_fp8_hq`, `previz_scale`, `video_vae_int8`, `torch_rng`, `pv_skip_log2`, `previz_band_sec`, `cond_cache_dir`, `visual_cond_noise_aug`, `audio_cond_noise_aug`, `no_cond_noise_aug`, `seed`, `ref_images`（`shared_ref_images` に追加）, `ref_videos`, `ref_audios`, `first_key`, `last_key`, `guide_keys`, `dialogue_wav`, `lock_audio_wav`, `silence`, `out_prefix`
+
+---
+
+## 6-2. `worker` 常駐モード（GPU モデル維持・LLM ハーネス／MCP 連携）
+
+`h3rust worker` は **1 プロセス常駐して LoRA マージ済み MiniMax H3 DiT モデルを GPU VRAM に保持**し、2 回目以降の DiT ディスク読込（約 7 秒）＋ LoRA 適用（約 8.5 秒）＝ **計約 15〜16 秒のオーバーヘッドを省く**ための常駐モードです。  
+外部依存ゼロの **1 行テキスト＋JSON（stdin/stdout パイプ）プロトコル**で動作するため、`h3rust Web Studio` だけでなく Python / Node.js / Rust 製の **LLM エージェントハーネスや MCP サーバー**からもそのまま呼び出せます。
+
+### 起動方法
+```powershell
+# 指定 PCI バスの GPU にピン留めして常駐起動（他 GPU の CUDA コンテキストは一切作成しません）
+C:\work\h3rust\target\release\h3rust.exe worker --pci-bus 07
+
+# またはデバイス番号指定
+C:\work\h3rust\target\release\h3rust.exe worker --device 0
+```
+起動して GPU コンテキストの準備が整うと、stdout に以下の 1 行を出力してコマンド待ちに入ります。
+```text
+@@H3_WORKER_READY 0 NVIDIA GeForce RTX 4090
+```
+
+### stdin / stdout プロトコル仕様
+1 コマンド = 1 行（UTF-8・改行＋flush）で送信します。
+
+| stdin コマンド | 動作 | stdout 応答（終了マーカー） |
+|---|---|---|
+| `RUN <JSON配列>` | `h3rust generate` と同一の CLI 引数配列で 1 カット生成を実行（先頭の `"generate"` は省略可）。実行中は通常ログが逐次 stdout に出力される | `@@H3_JOB_DONE ok`<br>`@@H3_JOB_DONE cancelled`（`--cancel-file` 停止時）<br>`@@H3_JOB_DONE err <メッセージ>` |
+| `UNLOAD` | 常駐中の DiT モデル全ウェイト（GPU VRAM＋オフロード層／退避ピン留め RAM）を即時解放し GPU 同期 | `@@H3_UNLOADED` |
+| `PING` | ワーカーの死活確認 | `@@H3_PONG` |
+| `QUIT`（または stdin EOF） | 全モデル解放 → `cudaDeviceSynchronize()` → **`cudaDeviceReset()`** を実行してプロセス終了 | プロセス終了（終了コード `0`） |
+
+### モデルの維持・自動退避・モデル解放の仕組み
+- **Phase 1 キャッシュヒット時（シード変更・ステップ調整等）**：Qwen3-VL を起動しないため、GPU 上の DiT を **0.000 秒でそのまま再利用**して即サンプリングを開始します。
+- **Phase 1 キャッシュミス時（新規プロンプト・画像変更）や VRAM 余裕 12 GiB 未満の Phase 3 デコード時**：LoRA マージ済み DiT の連続ウェイト領域（`arena.buf`）だけをピン留めホスト RAM へ一瞬退避（非同期 D2H 約 0.5 秒）→ Qwen3-VL / VAE を安全に実行 → 終了後に GPU VRAM へ即復帰（非同期 H2D 約 0.5 秒）します。これにより **16 GiB / 24 GiB GPU でも OOM を起こさず、ディスク再読込と LoRA 再適用を完全にスキップ**します（ホスト RAM が不足する環境では自動で破棄→再読込にフォールバックします）。
+- **モデル／LoRA／`--offload-layers` を変えた場合**：キャッシュキー不一致を検出して古い DiT を自動アンロードし、新しいモデルをロード・常駐します。
+- **明示的なモデル解放（`UNLOAD` と `QUIT` の使い分け）**：
+  - **`UNLOAD`**：DiT の GPU VRAM（11〜20 GiB）およびピン留め RAM を `cudaFree` / `cudaFreeHost` で全解放します。同じ GPU で後ほど別ジョブを投げる前提で、CUDA コンテキスト（約 300〜500 MiB）のみ残します。
+  - **`QUIT`（または stdin クローズ）**：ワーカープロセスごと終了し `h3_ctx_destroy()` → `cudaDeviceReset()` を実行するため、**CUDA コンテキストを含めて VRAM 0 MiB・WDDM P8（使用率 0%）まで完全に解放**します。別 GPU へ切り替える場合や他アプリへ GPU を完全に明け渡す場合は `QUIT` を使ってください（`h3rust Web Studio` で「モデルを維持する」を OFF にしたとき・GPU を切り替えたときは自動的に `QUIT` が実行されます）。
+- **キャンセル後の再利用**：`--cancel-file <path>` でジョブを中断した場合も、キャンセルフラグはジョブ完了時に自動リセットされるため、ワーカーを再起動せず次の `RUN` をそのまま実行できます。
+
+### Python（LLM ハーネス / MCP ツール）からの呼び出し例
+```python
+import json, subprocess
+
+class H3Worker:
+    def __init__(self, exe_path: str, pci_bus: str = "07"):
+        self.proc = subprocess.Popen(
+            [exe_path, "worker", "--pci-bus", pci_bus],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        ready = self.proc.stdout.readline().strip()
+        if not ready.startswith("@@H3_WORKER_READY"):
+            raise RuntimeError(f"Worker startup failed: {ready}")
+
+    def run(self, args: list[str]) -> list[str]:
+        self.proc.stdin.write("RUN " + json.dumps(args, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+        logs = []
+        for line in self.proc.stdout:
+            line = line.rstrip("\r\n")
+            if line.startswith("@@H3_JOB_DONE "):
+                if line != "@@H3_JOB_DONE ok":
+                    raise RuntimeError(line)
+                return logs
+            logs.append(line)
+        raise RuntimeError("Worker exited unexpectedly")
+
+    def unload(self):
+        self.proc.stdin.write("UNLOAD\n")
+        self.proc.stdin.flush()
+        for line in self.proc.stdout:
+            if line.strip() == "@@H3_UNLOADED":
+                return
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.stdin.write("QUIT\n")
+            self.proc.stdin.flush()
+            self.proc.wait(timeout=10)
+
+# 使用例
+w = H3Worker(r"C:\work\h3rust\target\release\h3rust.exe", pci_bus="07")
+try:
+    w.run([
+        "--model", "ref2va", "--lora", "turbo:1.0",
+        "--width", "1280", "--height", "704", "--frames", "124", "--fps", "24",
+        "--prompt", "A cinematic anime shot...",
+        "--cond-cache-dir", r"D:\work\h3_cond_cache",
+        "--seed", "3101", "--out", r"output\cut01",
+    ])
+    # 2回目（シード違い等）は DiT 読込・LoRA 適用 0.0s で即開始！
+    w.run([
+        "--model", "ref2va", "--lora", "turbo:1.0",
+        "--width", "1280", "--height", "704", "--frames", "124", "--fps", "24",
+        "--prompt", "A cinematic anime shot...",
+        "--cond-cache-dir", r"D:\work\h3_cond_cache",
+        "--seed", "4202", "--out", r"output\cut01_v2",
+    ])
+finally:
+    w.close()  # QUIT -> cudaDeviceReset() で VRAM 0 MiB まで完全解放
+```
+
+> **単発コマンドしか叩けないハーネスの場合**：`h3rust-web.exe` をローカル起動しておき、HTTP API（`POST /api/projects/{pid}/generate` に `"keep_model": true`、解放時は `POST /api/worker/unload`）を呼ぶことで同等のモデル常駐・自動解放を利用できます。
 
 ---
 

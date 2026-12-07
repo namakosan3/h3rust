@@ -182,5 +182,6 @@ The 5060 Ti sat on PCIe 4.0 x4, yet doubling the VRAM-resident layers with W6A8 
 ## Usage
 
 - **Build & implementation notes:** [docs/BUILD.md](docs/BUILD.md)
-- **Full CLI options, manifest batch mode & setup guide:** [USAGE_GUIDE.md](USAGE_GUIDE.md)
+- **Full CLI options, persistent GPU `worker` mode, manifest batch mode & setup guide:** [USAGE_GUIDE.md](USAGE_GUIDE.md)
+- **Web Studio (standalone browser UI & local HTTP server):** [web_studio/README_WEB.md](web_studio/README_WEB.md)
 - **Japanese README:** [README_ja.md](README_ja.md)
