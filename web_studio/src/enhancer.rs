@@ -77,6 +77,7 @@ pub fn default_system_prompts_json() -> JsonValue {
 
 #[derive(Debug, Clone)]
 pub struct EnhancerConfig {
+    pub configured: bool,
     pub enabled_by_default: bool,
     /// "openai_compat" (LM Studio / Ollama / llama.cpp / OpenAI) | "gemini" | "anthropic"
     pub provider: String,
@@ -94,8 +95,12 @@ pub struct EnhancerConfig {
 
 impl EnhancerConfig {
     pub fn load(cfg: &AppConfig) -> Self {
+        let env_configured = cfg.enhancer_enabled
+            || !cfg.enhancer_model.trim().is_empty()
+            || !cfg.enhancer_api_key.trim().is_empty();
         let mut c = Self {
-            enabled_by_default: cfg.enhancer_enabled,
+            configured: env_configured,
+            enabled_by_default: env_configured,
             provider: cfg.enhancer_provider.clone(),
             api_url: cfg.enhancer_api_url.clone(),
             model: cfg.enhancer_model.clone(),
@@ -110,9 +115,8 @@ impl EnhancerConfig {
         let p = Self::config_path(cfg);
         if let Ok(raw) = fs::read_to_string(&p) {
             if let Ok(v) = json::parse_json(&raw) {
-                if let Some(b) = v.get_bool("enabled_by_default") {
-                    c.enabled_by_default = b;
-                }
+                c.configured = true;
+                c.enabled_by_default = v.get_bool("enabled_by_default").unwrap_or(true);
                 if let Some(s) = v.get_str("provider") {
                     if !s.is_empty() {
                         c.provider = s.to_string();
@@ -160,6 +164,9 @@ impl EnhancerConfig {
                     }
                 }
             }
+        }
+        if !c.model.trim().is_empty() || !c.api_key.trim().is_empty() {
+            c.configured = true;
         }
         c
     }
@@ -212,6 +219,7 @@ impl EnhancerConfig {
 
     pub fn to_public_json(&self) -> JsonValue {
         let mut m = JsonValue::obj();
+        m.insert("configured".into(), JsonValue::Bool(self.configured));
         m.insert("enabled_by_default".into(), JsonValue::Bool(self.enabled_by_default));
         m.insert("provider".into(), JsonValue::Str(self.provider.clone()));
         m.insert("api_url".into(), JsonValue::Str(self.api_url.clone()));
@@ -698,11 +706,13 @@ pub fn enhance_prompt(ecfg: &EnhancerConfig, ctx: &EnhanceContext) -> Result<Enh
     };
     let (enhanced_prompt, model_used) = call_llm_text(ecfg, &sys, &user_msg, vision_ref)?;
 
-    // Also translate Japanese negative prompt if present and contains non-ASCII characters
-    let enhanced_negative = if !ctx.negative_prompt.trim().is_empty()
-        && ctx.negative_prompt.chars().any(|c| !c.is_ascii())
-    {
-        let neg_sys = "Translate this negative prompt for video generation into concise comma-separated English keywords. Output ONLY the English comma-separated list, no commentary.";
+    // Always enhance/translate negative prompt when provided (Japanese or English)
+    let enhanced_negative = if !ctx.negative_prompt.trim().is_empty() {
+        let neg_sys = if ctx.style == "translate_faithful" {
+            "Translate this negative prompt for MiniMax H3 video generation faithfully into concise comma-separated English keywords. Output ONLY the English comma-separated list, no commentary."
+        } else {
+            "Translate (if Japanese/non-English) and refine this negative prompt for MiniMax H3 video generation into a concise, effective comma-separated list of English negative keywords while staying faithful to the user's intent. Output ONLY the final English comma-separated list, no preamble or commentary."
+        };
         match call_llm_text(ecfg, neg_sys, ctx.negative_prompt.trim(), None) {
             Ok((neg_en, _)) if !neg_en.is_empty() => Some(neg_en),
             _ => None,

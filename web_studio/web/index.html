@@ -12,6 +12,7 @@
       <span class="logo-dot"></span>
       <h1>h3rust Web Studio</h1>
       <span id="engineStatus" class="badge badge-muted">接続中...</span>
+      <span id="enhancerStatus" class="badge badge-muted clickable-badge" title="クリックでエンハンサー設定を開く">エンハンサー: 確認中...</span>
     </div>
     <div class="topbar-controls">
       <div class="control-group">
@@ -147,18 +148,17 @@
 
         <div class="field">
           <div class="label-row">
-            <label for="promptText">プロンプト（日本語OK）</label>
+            <label for="promptText">プロンプト（元の入力・日本語OK）</label>
             <div class="inline-controls">
-              <select id="enhanceStyleSelect" class="select-xs" title="エンハンス方式">
-                <option value="h3_enhance">H3向け英語強化（標準）</option>
-                <option value="h3_structured">H3構造化テンプレート (summary/detailed/sound)</option>
-                <option value="translate_faithful">忠実な英訳のみ</option>
-              </select>
-              <button type="button" id="btnEnhanceNow" class="btn btn-xs btn-accent">✨ 英語へ強化・変換</button>
-              <button type="button" id="btnUndoEnhance" class="btn btn-xs hidden">↩ 元に戻す</button>
-              <label class="enh-check-label" title="生成ボタン押下時に自動で英語へ変換・強化してエンジンへ渡します（履歴には元の日本語も残ります）">
-                <input type="checkbox" id="autoEnhanceCheck" /> 生成時に自動英語化
+              <label class="enh-check-label" title="チェック時は生成時にプロンプト強化（英語化＆H3向け最適化・ネガティブ含む）を自動適用します">
+                <input type="checkbox" id="autoEnhanceCheck" /> <strong>プロンプト強化</strong>
               </label>
+              <select id="enhanceStyleSelect" class="select-xs" title="プロンプト強化テンプレート">
+                <option value="h3_enhance">H3向け強化（標準）</option>
+                <option value="h3_structured">H3構造化テンプレート (summary/detailed/sound)</option>
+                <option value="translate_faithful">英訳のみ（忠実）</option>
+              </select>
+              <button type="button" id="btnEnhanceNow" class="btn btn-xs btn-accent" title="生成前に強化結果を別枠で確認">✨ 事前確認</button>
             </div>
           </div>
           <textarea id="promptText" rows="4" placeholder="日本語または英語でシーン描写・動き・カメラワーク・音声などを入力（参照画像がある場合は <Picture 1>、参照動画は <Video 1> を使用可）"></textarea>
@@ -166,10 +166,29 @@
 
         <div class="field">
           <div class="label-row">
-            <label for="negPromptText">ネガティブプロンプト（CFG &gt; 1.0 で有効）</label>
+            <label for="negPromptText">ネガティブプロンプト（元の入力・CFG &gt; 1.0 で有効）</label>
             <button type="button" id="btnEnableCfgForNeg" class="btn btn-xs hidden">CFG を 4.0 に設定</button>
           </div>
-          <textarea id="negPromptText" rows="2" placeholder="避けたい要素（例: blurry, distorted hands, extra fingers, text, watermark）"></textarea>
+          <textarea id="negPromptText" rows="2" placeholder="避けたい要素（日本語OK。プロンプト強化 ON 時はネガティブも自動で英語強化されます）"></textarea>
+        </div>
+
+        <!-- Separate Display Area for Enhanced Prompt & Enhanced Negative Prompt -->
+        <div id="enhancedResultBox" class="enhanced-box hidden">
+          <div class="enhanced-head">
+            <span class="enhanced-title">✨ 強化されたプロンプト（実際にエンジンへ渡す英語内容・編集可）</span>
+            <div class="head-actions">
+              <span id="enhancedMetaBadge" class="badge badge-accent">強化済</span>
+              <button type="button" id="btnClearEnhanced" class="btn btn-xs">クリア</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="enhancedPromptText">強化プロンプト（英語）</label>
+            <textarea id="enhancedPromptText" rows="4" placeholder="「✨ 事前確認」または「プロンプト強化 ON で生成」するとここに英語強化結果が表示されます（元のプロンプトは上書きされません）"></textarea>
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <label for="enhancedNegPromptText">強化ネガティブプロンプト（英語）</label>
+            <textarea id="enhancedNegPromptText" rows="2" placeholder="ネガティブプロンプト入力時、強化・英訳結果がここに表示されます"></textarea>
+          </div>
         </div>
 
         <div class="row-2">
@@ -516,7 +535,7 @@
           <label><input id="enhVision" type="checkbox" /> 開始キーフレーム/参照画像も Vision LLM に渡す（Vision 対応モデル用）</label>
         </div>
         <div class="field checkbox-field">
-          <label><input id="enhDefaultOn" type="checkbox" /> 起動時に「生成時に自動英語化」を既定で ON にする</label>
+          <label><input id="enhDefaultOn" type="checkbox" checked /> 起動時に「プロンプト強化」を既定で ON にする</label>
         </div>
 
         <div class="subhead">エンハンサー用システムプロンプト（確認・カスタマイズ）</div>

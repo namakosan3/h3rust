@@ -20,8 +20,7 @@ const state = {
   planTimer: null,
   enhancer: null,
   enhDraftPrompts: {},
-  prevPromptBeforeEnhance: null,
-  prevNegBeforeEnhance: null,
+  enhancedSourceKey: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -146,15 +145,83 @@ function populateSystemUI() {
 
   if (sys.enhancer) {
     state.enhancer = sys.enhancer;
-    $("autoEnhanceCheck").checked = !!sys.enhancer.enabled_by_default;
+    $("autoEnhanceCheck").checked = !!(sys.enhancer.configured && sys.enhancer.enabled_by_default);
     if (sys.enhancer.default_style) {
       $("enhanceStyleSelect").value = sys.enhancer.default_style;
     }
     populateEnhancerForm(sys.enhancer);
+    refreshEnhancerStatusBadge();
   }
 
   if (sys.running_job_id) {
     startJobPolling(sys.running_job_id);
+  }
+}
+
+async function refreshEnhancerStatusBadge() {
+  const el = $("enhancerStatus");
+  const ec = state.enhancer;
+  if (!el || !ec) return;
+  if (ec.provider === "gemini" || ec.provider === "anthropic") {
+    const label = ec.provider === "gemini" ? "Gemini" : "Claude";
+    if (ec.has_api_key) {
+      el.textContent = `エンハンサー: ${label} 設定済`;
+      el.className = "badge badge-ok clickable-badge";
+    } else {
+      el.textContent = `エンハンサー: ${label} キー未設定`;
+      el.className = "badge badge-warn clickable-badge";
+    }
+    return;
+  }
+  el.textContent = "エンハンサー: 接続確認中...";
+  el.className = "badge badge-muted clickable-badge";
+  try {
+    const res = await api("/api/enhancer/probe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const models = res.models || [];
+    const chosen = ec.model || models[0] || "";
+    if (models.length > 0 || chosen) {
+      const shortName = chosen.length > 24 ? chosen.slice(0, 22) + "…" : chosen;
+      el.textContent = shortName ? `エンハンサー: 接続OK (${shortName})` : "エンハンサー: 接続OK";
+      el.className = "badge badge-ok clickable-badge";
+    } else {
+      el.textContent = "エンハンサー: 接続OK (モデル未ロード)";
+      el.className = "badge badge-warn clickable-badge";
+    }
+  } catch {
+    if (ec.configured) {
+      el.textContent = "エンハンサー: 未接続";
+      el.className = "badge badge-err clickable-badge";
+    } else {
+      el.textContent = "エンハンサー: 未設定";
+      el.className = "badge badge-muted clickable-badge";
+    }
+  }
+}
+
+function currentEnhanceSourceKey() {
+  return JSON.stringify([
+    $("promptText").value.trim(),
+    $("negPromptText").value.trim(),
+    $("enhanceStyleSelect").value,
+  ]);
+}
+
+function setEnhancedDisplay(enPrompt, enNeg, metaLabel) {
+  const box = $("enhancedResultBox");
+  const p = (enPrompt || "").trim();
+  const n = (enNeg || "").trim();
+  $("enhancedPromptText").value = p;
+  $("enhancedNegPromptText").value = n;
+  if (p || n) {
+    box.classList.remove("hidden");
+    $("enhancedMetaBadge").textContent = metaLabel || "強化済";
+    $("enhancedMetaBadge").className = "badge badge-accent";
+  } else {
+    box.classList.add("hidden");
   }
 }
 
@@ -189,7 +256,7 @@ function populateEnhancerForm(ec) {
   $("enhTopP").value = ec.top_p !== undefined && ec.top_p !== null ? ec.top_p : "";
   $("enhTopK").value = ec.top_k !== undefined && ec.top_k !== null ? ec.top_k : "";
   $("enhVision").checked = !!ec.send_vision;
-  $("enhDefaultOn").checked = !!ec.enabled_by_default;
+  $("enhDefaultOn").checked = ec.configured ? !!ec.enabled_by_default : true;
   $("enhDefaultStyle").value = ec.default_style || "h3_enhance";
   $("enhApiKey").value = "";
   $("enhApiKey").placeholder = ec.has_api_key
@@ -435,7 +502,7 @@ function renderHistory() {
           <span>${escapeHtml(t.cut_name || "Cut " + t.cut_number)}</span>
           <span class="badge ${statusCls}">${t.status}</span>
           ${isActive ? `<span class="badge badge-ok">採用中</span>` : ""}
-          ${t.enhanced_prompt ? `<span class="badge badge-accent">✨英語強化済</span>` : ""}
+          ${t.enhanced_prompt || t.enhanced_negative_prompt ? `<span class="badge badge-accent">✨強化済</span>` : ""}
         </div>
         <div class="hist-prompt">${escapeHtml(t.prompt || "(プロンプトなし)")}</div>
         <div class="hist-meta">
@@ -444,7 +511,7 @@ function renderHistory() {
         <div class="hist-btns">
           ${t.status === "done" ? `<button class="btn btn-xs btn-accent" data-act="play">▶ 再生</button>` : ""}
           <button class="btn btn-xs" data-act="load">↺ 設定を呼び出す</button>
-          ${t.enhanced_prompt ? `<button class="btn btn-xs" data-act="show_en">英語プロンプト表示</button>` : ""}
+          ${t.enhanced_prompt || t.enhanced_negative_prompt ? `<button class="btn btn-xs" data-act="show_en">強化結果表示</button>` : ""}
           ${t.status === "done" && !isActive ? `<button class="btn btn-xs" data-act="adopt">採用</button>` : ""}
         </div>
       </div>
@@ -463,7 +530,18 @@ function renderHistory() {
     const sen = div.querySelector('[data-act="show_en"]');
     if (sen) {
       sen.addEventListener("click", () => {
-        openTextModal(`英語強化プロンプト (Cut #${t.cut_number} / seed ${t.seed})`, t.enhanced_prompt);
+        const parts = [];
+        parts.push("【元のプロンプト】\n" + (t.prompt || "(なし)"));
+        if (t.enhanced_prompt) {
+          parts.push("【✨ 強化されたプロンプト（英語）】\n" + t.enhanced_prompt);
+        }
+        if (t.negative_prompt) {
+          parts.push("【元のネガティブプロンプト】\n" + t.negative_prompt);
+        }
+        if (t.enhanced_negative_prompt) {
+          parts.push("【✨ 強化されたネガティブプロンプト（英語）】\n" + t.enhanced_negative_prompt);
+        }
+        openTextModal(`プロンプト比較 (Cut #${t.cut_number} / seed ${t.seed})`, parts.join("\n\n----------------------------------------\n\n"));
       });
     }
     const ab = div.querySelector('[data-act="adopt"]');
@@ -604,6 +682,13 @@ function loadTakeIntoForm(t) {
   $("sysPromptText").value = t.system_prompt || "";
   $("promptText").value = t.prompt || "";
   $("negPromptText").value = t.negative_prompt || "";
+  if (t.enhanced_prompt || t.enhanced_negative_prompt) {
+    setEnhancedDisplay(t.enhanced_prompt, t.enhanced_negative_prompt, "履歴から復元");
+    state.enhancedSourceKey = currentEnhanceSourceKey();
+  } else {
+    setEnhancedDisplay("", "", "");
+    state.enhancedSourceKey = null;
+  }
   $("cfgInput").value = t.cfg || 1.0;
   $("seedInput").value = t.seed || 42;
   if (t.gpu_pci_bus && [...$("gpuSelect").options].some((o) => o.value === t.gpu_pci_bus)) {
@@ -786,6 +871,18 @@ function collectRequestPayload() {
     negative_prompt: $("negPromptText").value || "",
     auto_enhance: $("autoEnhanceCheck").checked,
     enhance_style: $("enhanceStyleSelect").value || "h3_enhance",
+    enhanced_prompt:
+      $("autoEnhanceCheck").checked &&
+      state.enhancedSourceKey === currentEnhanceSourceKey() &&
+      $("enhancedPromptText").value.trim()
+        ? $("enhancedPromptText").value.trim()
+        : null,
+    enhanced_negative_prompt:
+      $("autoEnhanceCheck").checked &&
+      state.enhancedSourceKey === currentEnhanceSourceKey() &&
+      $("enhancedNegPromptText").value.trim()
+        ? $("enhancedNegPromptText").value.trim()
+        : null,
     param_mode: state.paramMode,
     priority: priorityEl ? priorityEl.value : "balanced",
     audio_mode: $("audioModeSelect").value || "auto",
@@ -1163,6 +1260,8 @@ function bindEvents() {
     $("cutNameInput").value = "";
     $("promptText").value = "";
     $("negPromptText").value = "";
+    setEnhancedDisplay("", "", "");
+    state.enhancedSourceKey = null;
     $("cfgInput").value = "1.0";
     $("sysPromptSelect").value = "none";
     $("sysPromptText").value = "";
@@ -1177,7 +1276,7 @@ function bindEvents() {
     const origText = btn.textContent;
     if ($("autoEnhanceCheck").checked) {
       btn.disabled = true;
-      btn.textContent = "✨ 英語プロンプトへ自動強化中...";
+      btn.textContent = "✨ プロンプト強化中...";
     }
     try {
       const payload = collectRequestPayload();
@@ -1186,9 +1285,13 @@ function bindEvents() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      if (res.take && (res.take.enhanced_prompt || res.take.enhanced_negative_prompt)) {
+        setEnhancedDisplay(res.take.enhanced_prompt, res.take.enhanced_negative_prompt, "自動強化済");
+        state.enhancedSourceKey = currentEnhanceSourceKey();
+      }
       await loadProject(state.project.id);
       startJobPolling(res.job_id);
-      showToast(payload.auto_enhance ? "英語へ自動強化して生成を開始しました" : "生成を開始しました");
+      showToast(payload.auto_enhance ? "プロンプトを強化して生成を開始しました" : "生成を開始しました");
     } catch (e) {
       btn.disabled = false;
       showToast(`生成開始エラー: ${e.message}`, 6000);
@@ -1197,52 +1300,59 @@ function bindEvents() {
     }
   });
 
-  // Prompt Enhancer immediate preview & undo
+  // Mark enhanced preview stale when user edits original prompt/negative/style
+  const markEnhancedStale = () => {
+    if (state.enhancedSourceKey && state.enhancedSourceKey !== currentEnhanceSourceKey()) {
+      $("enhancedMetaBadge").textContent = "元の入力を変更（生成時に再強化）";
+      $("enhancedMetaBadge").className = "badge badge-warn";
+    }
+  };
+  $("promptText").addEventListener("input", markEnhancedStale);
+  $("negPromptText").addEventListener("input", markEnhancedStale);
+  $("enhanceStyleSelect").addEventListener("change", markEnhancedStale);
+
+  $("btnClearEnhanced").addEventListener("click", () => {
+    setEnhancedDisplay("", "", "");
+    state.enhancedSourceKey = null;
+  });
+
+  // Prompt Enhancer immediate preview into separate box (never overwrites original!)
   $("btnEnhanceNow").addEventListener("click", async () => {
     if (!state.project) return;
     const rawPrompt = $("promptText").value.trim();
     if (!rawPrompt) return showToast("プロンプトを入力してください");
     const btn = $("btnEnhanceNow");
     btn.disabled = true;
-    btn.textContent = "✨ 変換・強化中...";
+    btn.textContent = "✨ 強化中...";
     try {
-      state.prevPromptBeforeEnhance = $("promptText").value;
-      state.prevNegBeforeEnhance = $("negPromptText").value;
       const payload = collectRequestPayload();
       const res = await api(`/api/projects/${state.project.id}/enhance-prompt`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      $("promptText").value = res.enhanced_prompt;
-      if (res.enhanced_negative) $("negPromptText").value = res.enhanced_negative;
-      $("btnUndoEnhance").classList.remove("hidden");
-      showToast(`英語へ強化しました (${res.model_used})`);
+      setEnhancedDisplay(res.enhanced_prompt, res.enhanced_negative || "", `強化済 (${res.model_used})`);
+      state.enhancedSourceKey = currentEnhanceSourceKey();
+      $("autoEnhanceCheck").checked = true;
+      showToast(`プロンプト強化完了 (${res.model_used}) — 下の別枠に表示しました`);
     } catch (e) {
-      showToast(`エンハンス失敗: ${e.message}`, 6000);
+      showToast(`プロンプト強化失敗: ${e.message}`, 6000);
     } finally {
       btn.disabled = false;
-      btn.textContent = "✨ 英語へ強化・変換";
-    }
-  });
-
-  $("btnUndoEnhance").addEventListener("click", () => {
-    if (state.prevPromptBeforeEnhance !== null) {
-      $("promptText").value = state.prevPromptBeforeEnhance;
-      if (state.prevNegBeforeEnhance !== null) $("negPromptText").value = state.prevNegBeforeEnhance;
-      $("btnUndoEnhance").classList.add("hidden");
-      showToast("元のプロンプトに戻しました");
+      btn.textContent = "✨ 事前確認";
     }
   });
 
   // Enhancer settings modal
-  const closeEnh = () => $("enhancerModal").classList.add("hidden");
-  $("btnEnhancerSettings").addEventListener("click", () => {
+  const openEnhModal = () => {
     populateEnhancerForm(state.enhancer);
     $("enhProbeStatus").textContent = "";
     $("enhModelList").classList.add("hidden");
     $("enhancerModal").classList.remove("hidden");
-  });
+  };
+  const closeEnh = () => $("enhancerModal").classList.add("hidden");
+  $("btnEnhancerSettings").addEventListener("click", openEnhModal);
+  $("enhancerStatus").addEventListener("click", openEnhModal);
   $("btnCloseEnhModal").addEventListener("click", closeEnh);
   $("enhancerModal").addEventListener("click", (e) => {
     if (e.target === $("enhancerModal")) closeEnh();
@@ -1349,11 +1459,12 @@ function bindEvents() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(readEnhForm()),
       });
-      $("autoEnhanceCheck").checked = !!state.enhancer.enabled_by_default;
+      $("autoEnhanceCheck").checked = !!(state.enhancer.configured && state.enhancer.enabled_by_default);
       if (state.enhancer.default_style) {
         $("enhanceStyleSelect").value = state.enhancer.default_style;
       }
       closeEnh();
+      refreshEnhancerStatusBadge();
       showToast("エンハンサー設定を保存しました");
     } catch (e) {
       $("enhProbeStatus").textContent = `保存失敗: ${e.message}`;

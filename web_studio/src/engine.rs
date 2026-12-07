@@ -501,7 +501,12 @@ pub fn resolve_generation_plan(
     args.push("--prompt-file".into());
     args.push(prompt_file_path.to_string_lossy().to_string());
 
-    if !take.negative_prompt.trim().is_empty() {
+    let eff_neg = take
+        .enhanced_negative_prompt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&take.negative_prompt);
+    if !eff_neg.trim().is_empty() {
         if !use_cfg {
             warning = Some(
                 "ネガティブプロンプトが入力されていますが CFG=1.0 のため適用されません（有効にするには CFG > 1.0 を指定してください）。"
@@ -509,7 +514,7 @@ pub fn resolve_generation_plan(
             );
         } else {
             args.push("--negative-prompt".into());
-            args.push(take.negative_prompt.clone());
+            args.push(eff_neg.to_string());
         }
     }
 

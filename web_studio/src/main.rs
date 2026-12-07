@@ -545,8 +545,15 @@ fn build_take_from_body(body: &JsonValue, cut: &CutRecord) -> TakeRecord {
         system_prompt_id: body.get_str("system_prompt_id").unwrap_or("none").to_string(),
         system_prompt: body.get_str("system_prompt").unwrap_or("").to_string(),
         prompt: body.get_str("prompt").unwrap_or("").to_string(),
-        enhanced_prompt: body.get_str("enhanced_prompt").map(String::from),
+        enhanced_prompt: body
+            .get_str("enhanced_prompt")
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
         negative_prompt: body.get_str("negative_prompt").unwrap_or("").to_string(),
+        enhanced_negative_prompt: body
+            .get_str("enhanced_negative_prompt")
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
         param_mode: body.get_str("param_mode").unwrap_or("auto").to_string(),
         priority: body.get_str("priority").unwrap_or("balanced").to_string(),
         manual_params: body
@@ -702,10 +709,14 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
 
         let mut take = build_take_from_body(&body, &cut);
 
-        // Optional: auto-enhance prompt (JP->EN + MiniMax H3 enhancement) right before generation
+        // Optional: auto-enhance prompt & negative prompt right before generation
+        // (If UI already passed pre-enhanced text from preview/edit, reuse it without double-calling LLM!)
         let auto_enhance = body.get_bool("auto_enhance").unwrap_or(false);
         let enhance_style = body.get_str("enhance_style").unwrap_or("h3_enhance").to_string();
-        if auto_enhance && !take.prompt.trim().is_empty() {
+        let need_llm_enhance = auto_enhance
+            && !take.prompt.trim().is_empty()
+            && take.enhanced_prompt.is_none();
+        if need_llm_enhance {
             let ecfg = EnhancerConfig::load(&state.cfg);
             let vision_bytes = if ecfg.send_vision {
                 load_vision_image_for_enhance(&st, &proj, &take.assets)
@@ -731,11 +742,11 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
                 Ok(er) => {
                     take.enhanced_prompt = Some(er.enhanced_prompt);
                     if let Some(en_neg) = er.enhanced_negative {
-                        take.negative_prompt = en_neg;
+                        take.enhanced_negative_prompt = Some(en_neg);
                     }
                 }
                 Err(e) => {
-                    send_error(stream, 400, &format!("プロンプトエンハンス失敗: {}", e));
+                    send_error(stream, 400, &format!("プロンプト強化失敗: {}", e));
                     return;
                 }
             }
@@ -1125,7 +1136,8 @@ fn handle_save_enhancer_config(stream: &mut TcpStream, req: &HttpRequest, state:
         }
     };
     let current = EnhancerConfig::load(&state.cfg);
-    let next = build_enhancer_cfg_override(&current, &body);
+    let mut next = build_enhancer_cfg_override(&current, &body);
+    next.configured = true;
     if let Err(e) = next.save(&state.cfg) {
         send_error(stream, 500, &e);
         return;

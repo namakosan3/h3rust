@@ -296,6 +296,7 @@ pub struct TakeRecord {
     pub prompt: String,
     pub enhanced_prompt: Option<String>,
     pub negative_prompt: String,
+    pub enhanced_negative_prompt: Option<String>,
     pub param_mode: String, // auto | manual
     pub priority: String,   // speed | balanced | quality
     pub manual_params: JsonValue,
@@ -343,6 +344,13 @@ impl TakeRecord {
             self.enhanced_prompt.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
         );
         m.insert("negative_prompt".into(), JsonValue::Str(self.negative_prompt.clone()));
+        m.insert(
+            "enhanced_negative_prompt".into(),
+            self.enhanced_negative_prompt
+                .clone()
+                .map(JsonValue::Str)
+                .unwrap_or(JsonValue::Null),
+        );
         m.insert("param_mode".into(), JsonValue::Str(self.param_mode.clone()));
         m.insert("priority".into(), JsonValue::Str(self.priority.clone()));
         m.insert("manual_params".into(), self.manual_params.clone());
@@ -410,6 +418,7 @@ impl TakeRecord {
             prompt: v.get_str("prompt").unwrap_or("").to_string(),
             enhanced_prompt: v.get_str("enhanced_prompt").map(String::from),
             negative_prompt: v.get_str("negative_prompt").unwrap_or("").to_string(),
+            enhanced_negative_prompt: v.get_str("enhanced_negative_prompt").map(String::from),
             param_mode: v.get_str("param_mode").unwrap_or("auto").to_string(),
             priority: v.get_str("priority").unwrap_or("balanced").to_string(),
             manual_params: v
