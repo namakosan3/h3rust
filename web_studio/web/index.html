@@ -141,6 +141,7 @@
         <div class="field">
           <div class="label-row">
             <label for="sysPromptSelect">システムプロンプト（パターン選択）</label>
+            <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="sysPromptText" title="広いポップアップで編集">⛶ 拡大編集</button>
           </div>
           <select id="sysPromptSelect"></select>
           <textarea id="sysPromptText" rows="2" placeholder="システムプロンプト（選択したパターンをここで直接編集できます）"></textarea>
@@ -159,6 +160,7 @@
                 <option value="translate_faithful">英訳のみ（忠実）</option>
               </select>
               <button type="button" id="btnEnhanceNow" class="btn btn-xs btn-accent" title="生成前に強化結果を別枠で確認">✨ 事前確認</button>
+              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="promptText" title="広いポップアップでプロンプトを編集">⛶ 拡大編集</button>
             </div>
           </div>
           <textarea id="promptText" rows="4" placeholder="日本語または英語でシーン描写・動き・カメラワーク・音声などを入力（参照画像がある場合は <Picture 1>、参照動画は <Video 1> を使用可）"></textarea>
@@ -167,7 +169,10 @@
         <div class="field">
           <div class="label-row">
             <label for="negPromptText">ネガティブプロンプト（元の入力・CFG &gt; 1.0 で有効）</label>
-            <button type="button" id="btnEnableCfgForNeg" class="btn btn-xs hidden">CFG を 4.0 に設定</button>
+            <div class="inline-controls">
+              <button type="button" id="btnEnableCfgForNeg" class="btn btn-xs hidden">CFG を 4.0 に設定</button>
+              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="negPromptText" title="広いポップアップでネガティブプロンプトを編集">⛶ 拡大編集</button>
+            </div>
           </div>
           <textarea id="negPromptText" rows="2" placeholder="避けたい要素（日本語OK。プロンプト強化 ON 時はネガティブも自動で英語強化されます）"></textarea>
         </div>
@@ -182,11 +187,17 @@
             </div>
           </div>
           <div class="field">
-            <label for="enhancedPromptText">強化プロンプト（英語）</label>
+            <div class="label-row">
+              <label for="enhancedPromptText">強化プロンプト（英語）</label>
+              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="enhancedPromptText" title="広いポップアップで強化プロンプトを編集">⛶ 拡大編集</button>
+            </div>
             <textarea id="enhancedPromptText" rows="4" placeholder="「✨ 事前確認」または「プロンプト強化 ON で生成」するとここに英語強化結果が表示されます（元のプロンプトは上書きされません）"></textarea>
           </div>
           <div class="field" style="margin-bottom:0">
-            <label for="enhancedNegPromptText">強化ネガティブプロンプト（英語）</label>
+            <div class="label-row">
+              <label for="enhancedNegPromptText">強化ネガティブプロンプト（英語）</label>
+              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="enhancedNegPromptText" title="広いポップアップで強化ネガティブプロンプトを編集">⛶ 拡大編集</button>
+            </div>
             <textarea id="enhancedNegPromptText" rows="2" placeholder="ネガティブプロンプト入力時、強化・英訳結果がここに表示されます"></textarea>
           </div>
         </div>
@@ -568,6 +579,33 @@
         <div id="enhProbeStatus" class="status-msg"></div>
         <div class="action-bar">
           <button type="button" id="btnSaveEnhancer" class="btn btn-primary">設定を保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Wide Prompt Editor Modal -->
+  <div id="promptEditorModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-prompt-editor">
+      <div class="modal-head">
+        <div class="prompt-editor-head-left">
+          <span id="promptEditorTitle" class="modal-title">プロンプト拡大編集</span>
+          <div id="promptEditorTabs" class="prompt-editor-tabs"></div>
+        </div>
+        <div class="head-actions">
+          <span id="promptEditorStats" class="badge badge-muted">0文字 / 1行</span>
+          <button type="button" id="btnClosePromptEditor" class="btn btn-xs">✕ 閉じる</button>
+        </div>
+      </div>
+      <div class="prompt-editor-body">
+        <div id="promptEditorHint" class="prompt-editor-hint"></div>
+        <textarea id="promptEditorTextarea" class="prompt-editor-textarea" spellcheck="false"></textarea>
+      </div>
+      <div class="prompt-editor-foot">
+        <span class="prompt-editor-shortcut">Ctrl+Enter で適用して閉じる / タブ切替で各プロンプト間を移動できます</span>
+        <div class="head-actions">
+          <button type="button" id="btnCancelPromptEditor" class="btn btn-sm">変更を破棄</button>
+          <button type="button" id="btnApplyPromptEditor" class="btn btn-sm btn-primary">適用して閉じる</button>
         </div>
       </div>
     </div>

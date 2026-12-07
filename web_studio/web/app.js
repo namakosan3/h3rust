@@ -1477,14 +1477,159 @@ function bindEvents() {
     showToast("キャンセル要求を送信しました");
   });
 
+  // Wide prompt editor modal
+  const PROMPT_EDITOR_FIELDS = [
+    {
+      id: "promptText",
+      tab: "プロンプト",
+      title: "プロンプト（元の入力・拡大編集）",
+      hint: "日本語または英語でシーン描写・動き・カメラワーク・音声などを入力（参照画像は <Picture 1>、参照動画は <Video 1> を使用可）",
+    },
+    {
+      id: "negPromptText",
+      tab: "ネガティブ",
+      title: "ネガティブプロンプト（元の入力・拡大編集）",
+      hint: "避けたい要素を入力（日本語OK。CFG > 1.0 で有効、プロンプト強化 ON 時は自動で英語強化されます）",
+    },
+    {
+      id: "enhancedPromptText",
+      tab: "強化プロンプト",
+      title: "強化プロンプト（英語・拡大編集）",
+      hint: "実際にエンジンへ渡される英語プロンプトを直接微調整できます（元のプロンプトは上書きされません）",
+    },
+    {
+      id: "enhancedNegPromptText",
+      tab: "強化ネガティブ",
+      title: "強化ネガティブプロンプト（英語・拡大編集）",
+      hint: "実際にエンジンへ渡される英語ネガティブプロンプトを直接微調整できます",
+    },
+    {
+      id: "sysPromptText",
+      tab: "システムプロンプト",
+      title: "システムプロンプト（拡大編集）",
+      hint: "画風・カメラ方針などの共通システムプロンプトを編集します",
+    },
+  ];
+  let promptEditorActiveId = null;
+  let promptEditorSnapshots = {};
+
+  function updatePromptEditorStats() {
+    const val = $("promptEditorTextarea").value || "";
+    const chars = val.length;
+    const lines = val ? val.split(/\r?\n/).length : 1;
+    const words = val.trim() ? val.trim().split(/\s+/).length : 0;
+    $("promptEditorStats").textContent = `${chars}文字 · ${lines}行 · ${words}語`;
+  }
+
+  function commitPromptEditorCurrent() {
+    if (!promptEditorActiveId) return;
+    const target = $(promptEditorActiveId);
+    if (!target) return;
+    const nextVal = $("promptEditorTextarea").value;
+    if (target.value !== nextVal) {
+      target.value = nextVal;
+      target.dispatchEvent(new Event("input", { bubbles: true }));
+      if (
+        (promptEditorActiveId === "enhancedPromptText" || promptEditorActiveId === "enhancedNegPromptText") &&
+        nextVal.trim()
+      ) {
+        $("enhancedResultBox").classList.remove("hidden");
+      }
+    }
+  }
+
+  function switchPromptEditorTab(targetId) {
+    commitPromptEditorCurrent();
+    const meta = PROMPT_EDITOR_FIELDS.find((f) => f.id === targetId) || PROMPT_EDITOR_FIELDS[0];
+    promptEditorActiveId = meta.id;
+    const target = $(meta.id);
+    if (!(meta.id in promptEditorSnapshots)) {
+      promptEditorSnapshots[meta.id] = target ? target.value : "";
+    }
+    $("promptEditorTitle").textContent = meta.title;
+    $("promptEditorHint").textContent = meta.hint;
+    const ta = $("promptEditorTextarea");
+    ta.value = target ? target.value : "";
+    ta.placeholder = target ? target.placeholder || "" : "";
+    updatePromptEditorStats();
+
+    const tabsEl = $("promptEditorTabs");
+    tabsEl.innerHTML = "";
+    const showEnhanced =
+      !$("enhancedResultBox").classList.contains("hidden") ||
+      meta.id === "enhancedPromptText" ||
+      meta.id === "enhancedNegPromptText";
+    for (const f of PROMPT_EDITOR_FIELDS) {
+      if (f.id === "sysPromptText" && meta.id !== "sysPromptText" && !$("sysPromptText").value.trim()) {
+        continue;
+      }
+      if ((f.id === "enhancedPromptText" || f.id === "enhancedNegPromptText") && !showEnhanced) {
+        continue;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "prompt-editor-tab" + (f.id === meta.id ? " active" : "");
+      btn.textContent = f.tab;
+      btn.addEventListener("click", () => switchPromptEditorTab(f.id));
+      tabsEl.appendChild(btn);
+    }
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  }
+
+  function openPromptEditor(targetId) {
+    promptEditorSnapshots = {};
+    promptEditorActiveId = null;
+    $("promptEditorModal").classList.remove("hidden");
+    switchPromptEditorTab(targetId);
+  }
+
+  function closePromptEditor(apply) {
+    if (apply) {
+      commitPromptEditorCurrent();
+    } else {
+      for (const [id, orig] of Object.entries(promptEditorSnapshots)) {
+        const el = $(id);
+        if (el && el.value !== orig) {
+          el.value = orig;
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }
+    }
+    promptEditorActiveId = null;
+    promptEditorSnapshots = {};
+    $("promptEditorModal").classList.add("hidden");
+  }
+
+  document.querySelectorAll(".btn-expand-prompt").forEach((btn) => {
+    btn.addEventListener("click", () => openPromptEditor(btn.dataset.expandTarget));
+  });
+  $("promptEditorTextarea").addEventListener("input", updatePromptEditorStats);
+  $("promptEditorTextarea").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      closePromptEditor(true);
+    }
+  });
+  $("btnApplyPromptEditor").addEventListener("click", () => closePromptEditor(true));
+  $("btnClosePromptEditor").addEventListener("click", () => closePromptEditor(true));
+  $("btnCancelPromptEditor").addEventListener("click", () => closePromptEditor(false));
+  $("promptEditorModal").addEventListener("click", (e) => {
+    if (e.target === $("promptEditorModal")) closePromptEditor(true);
+  });
+
   // Media lightbox modal close handlers
   $("btnCloseModal").addEventListener("click", closeMediaModal);
   $("mediaModal").addEventListener("click", (e) => {
     if (e.target === $("mediaModal")) closeMediaModal();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !$("mediaModal").classList.contains("hidden")) {
-      closeMediaModal();
+    if (e.key === "Escape") {
+      if (!$("promptEditorModal").classList.contains("hidden")) {
+        closePromptEditor(true);
+      } else if (!$("mediaModal").classList.contains("hidden")) {
+        closeMediaModal();
+      }
     }
   });
 
