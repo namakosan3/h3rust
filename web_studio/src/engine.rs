@@ -784,14 +784,15 @@ pub fn resolve_generation_plan(
                     summary = format!("自動・品質優先 [{} / {} / FP8++HQ / FP16-VAE]", model_arg, lora_label);
                 }
                 _ => {
-                    eff_preset = "express3".to_string();
-                    eff_steps = 3;
+                    eff_preset = "turbo4".to_string();
+                    eff_steps = 4;
                     eff_attn = "dense-fp8-hq".to_string();
                     eff_vae_int8 = true;
-                    args.push("--express3".into());
+                    args.push("--preset".into());
+                    args.push("turbo4".into());
                     args.push("--dense-fp8-hq".into());
                     args.push("--video-vae-int8".into());
-                    summary = format!("自動・バランス [{} / Express3 / FP8++HQ / INT8-VAE]", model_arg);
+                    summary = format!("自動・バランス [{} / Turbo4(4段) / FP8++HQ / INT8-VAE]", model_arg);
                 }
             }
         } else {
@@ -835,53 +836,45 @@ pub fn resolve_generation_plan(
                     summary = format!("自動・速度優先 [{} / Express3 / 密FP8++ / INT8-VAE]", model_arg);
                 }
                 "quality" => {
+                    eff_preset = "turbo4".to_string();
+                    eff_steps = 4;
+                    eff_attn = "dense-fp8-hq".to_string();
+                    eff_previz_scale = 0.75;
+                    eff_vae_int8 = false;
+                    args.push("--preset".into());
+                    args.push("turbo4".into());
+                    args.push("--dense-fp8-hq".into());
                     if has_ref_videos {
-                        eff_preset = "express3".to_string();
-                        eff_steps = 3;
-                        eff_attn = "dense-fp8".to_string();
-                        eff_previz_scale = 0.75;
-                        eff_vae_int8 = true;
-                        args.push("--express3".into());
-                        args.push("--dense-fp8".into());
                         args.push("--previz-scale".into());
                         args.push("0.75".into());
-                        args.push("--video-vae-int8".into());
-                        summary = format!("自動・品質優先 [{} / Preset F / Express3 / FP8++ / scale 0.75]", model_arg);
+                        args.push("--no-video-vae-int8".into());
+                        summary = format!(
+                            "自動・品質優先 [{} / Turbo4(4段) / FP8++HQ / scale 0.75 / FP16-VAE]",
+                            model_arg
+                        );
                     } else {
-                        eff_preset = "turbo4".to_string();
-                        eff_steps = 4;
-                        eff_attn = "dense-fp8-hq".to_string();
-                        eff_previz_scale = 0.75;
-                        eff_vae_int8 = false;
-                        args.push("--preset".into());
-                        args.push("turbo4".into());
-                        args.push("--dense-fp8-hq".into());
                         args.push("--no-video-vae-int8".into());
                         summary = format!("自動・品質優先 [{} / Turbo4(4段) / FP8++HQ / FP16-VAE]", model_arg);
                     }
                 }
                 _ => {
+                    eff_preset = "turbo4".to_string();
+                    eff_steps = 4;
+                    eff_attn = "dense-fp8-hq".to_string();
+                    eff_previz_scale = 0.5;
+                    eff_vae_int8 = true;
+                    args.push("--preset".into());
+                    args.push("turbo4".into());
+                    args.push("--dense-fp8-hq".into());
                     if has_ref_videos {
-                        eff_preset = "express3".to_string();
-                        eff_steps = 3;
-                        eff_attn = "dense-fp8-hq".to_string();
-                        eff_previz_scale = 0.5;
-                        eff_vae_int8 = true;
-                        args.push("--express3".into());
-                        args.push("--dense-fp8-hq".into());
                         args.push("--previz-scale".into());
                         args.push("0.5".into());
                         args.push("--video-vae-int8".into());
-                        summary = format!("自動・バランス [{} / Preset B / Express3 / FP8++HQ / scale 0.5]", model_arg);
+                        summary = format!(
+                            "自動・バランス [{} / Turbo4(4段) / FP8++HQ / scale 0.5 / INT8-VAE]",
+                            model_arg
+                        );
                     } else {
-                        eff_preset = "turbo4".to_string();
-                        eff_steps = 4;
-                        eff_attn = "dense-fp8-hq".to_string();
-                        eff_previz_scale = 0.5;
-                        eff_vae_int8 = true;
-                        args.push("--preset".into());
-                        args.push("turbo4".into());
-                        args.push("--dense-fp8-hq".into());
                         args.push("--video-vae-int8".into());
                         summary = format!("自動・バランス [{} / Turbo4(4段) / FP8++HQ / INT8-VAE]", model_arg);
                     }

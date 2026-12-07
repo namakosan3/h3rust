@@ -85,8 +85,8 @@ Python・Node.js 不要の **単一 Rust バイナリ（`h3rust-web.exe`）** �
    - **自動設定（4 段階・既定は「速度優先」）**：
      - **最速**：`Express3` (3 段) / 疎 FP8++（`tau=0.85`・`--no-dense-first-step`・`--pv-skip -9.0`） / INT8-VAE（構図確認向け）
      - **速度優先（既定）**：`Express3` (3 段) / 密 FP8++（`--dense-fp8`） / INT8-VAE（リテイク量産向け）
-     - **バランス（推奨）**：プリビズあり／FL2VA 時は `Express3` (3 段) / FP8++HQ / INT8-VAE。**プリビズなし（参照画像のみ）時は自動で `Turbo4` (4 段) / FP8++HQ / INT8-VAE** に切り替わり、手や輪郭の破綻を軽減
-     - **品質優先**：プリビズあり時は `Express3` (3 段) / 密 FP8++ / `--previz-scale 0.75` / INT8-VAE。**プリビズなし（参照画像のみ）時は自動で `Turbo4` (4 段) / FP8++HQ / FP16-VAE**（FL2VA 時は `Turbo8` または `Turbo4` / FP8++HQ / FP16-VAE）
+     - **バランス（推奨）**：`Turbo4` (4 段) / FP8++HQ / INT8-VAE（参照動画あり時は `--previz-scale 0.5`）
+     - **品質優先**：`Turbo4` (4 段) / FP8++HQ / FP16-VAE（参照動画あり時は `--previz-scale 0.75`、FL2VA で 8-step LoRA 検出時は `Turbo8`）
    - **マニュアル詳細設定（自動設定からの初期値引き継ぎ）**：
      - **「自動設定」から「マニュアル詳細設定」へ切り替えると、その自動設定の解決内容（モデル・LoRA・プリセット/ステップ数・サンプラー/スケジューラ・アテンション・`previz-scale`・Video VAE INT8・`--fl2va-mode` 等）が自動で初期値にセット**されます。自動設定をベースに 1 項目だけ微調整する使い方が簡単に行えます。
 6. **FIFO 連続キュー投入**：

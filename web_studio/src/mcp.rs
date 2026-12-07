@@ -1412,8 +1412,8 @@ fn tool_list_presets(state: &AppState) -> JsonValue {
     for (id, desc) in [
         ("fastest", "Express3 (3 steps) / sparse FP8 / INT8-VAE"),
         ("speed", "Express3 (3 steps) / dense FP8 / INT8-VAE (default)"),
-        ("balanced", "Previz or FL2VA: Express3 (3 steps); ref-image-only: Turbo4 (4 steps) / FP8-HQ / INT8-VAE"),
-        ("quality", "Previz: Express3 scale 0.75; ref-image-only: Turbo4 (4 steps) / FP8-HQ / FP16-VAE; FL2VA: Turbo8/Turbo4 / FP16-VAE"),
+        ("balanced", "Turbo4 (4 steps) / dense FP8-HQ / INT8-VAE (previz scale 0.5 when ref video set)"),
+        ("quality", "Turbo4 (4 steps; FL2VA uses Turbo8 if installed) / dense FP8-HQ / FP16-VAE (previz scale 0.75 when ref video set)"),
     ] {
         let mut pm = JsonValue::obj();
         pm.insert("id".into(), JsonValue::Str(id.into()));
