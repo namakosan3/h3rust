@@ -1850,7 +1850,7 @@ pub fn run_cuts_with_cache(
         }
     }
 
-    let dit_preload = if !miss_entries.is_empty() {
+    let mut dit_preload = if !miss_entries.is_empty() {
         // Phase 1 cache miss needs VRAM for Video VAE Enc + Qwen3-VL-32B (~15 GiB):
         // park resident DiT arena to pinned host RAM so we skip disk load + LoRA merge in Phase 2!
         if let Some(cached) = dit_cache.as_mut() {
@@ -2045,22 +2045,35 @@ pub fn run_cuts_with_cache(
     // PHASE 2: MiniMax H3 DiT Sampling (Resident across cuts & worker jobs!)
     // ------------------------------------------------------------------------
     let t_p2 = Instant::now();
+    let mut dit_reused = false;
     if let Some(cached) = dit_cache.as_mut().filter(|c| c.key == wanted_dit_key) {
-        drop(dit_preload);
-        let unpark_sec = cached.ensure_on_gpu(ctx)?;
-        if unpark_sec > 0.0 {
-            println!(
-                "[Phase 2] Restored resident MiniMax H3 DiT [{}] from pinned RAM in {:.3}s (skipped disk load & LoRA merge!)",
-                cached.dit.weight_format.label(),
-                unpark_sec
-            );
-        } else {
-            println!(
-                "[Phase 2] Reused resident MiniMax H3 DiT [{}] on GPU in 0.000s (skipped disk load & LoRA merge!)",
-                cached.dit.weight_format.label()
-            );
+        match cached.ensure_on_gpu(ctx) {
+            Ok(unpark_sec) => {
+                drop(dit_preload.take());
+                dit_reused = true;
+                if unpark_sec > 0.0 {
+                    println!(
+                        "[Phase 2] Restored resident MiniMax H3 DiT [{}] from pinned RAM in {:.3}s (skipped disk load & LoRA merge!)",
+                        cached.dit.weight_format.label(),
+                        unpark_sec
+                    );
+                } else {
+                    println!(
+                        "[Phase 2] Reused resident MiniMax H3 DiT [{}] on GPU in 0.000s (skipped disk load & LoRA merge!)",
+                        cached.dit.weight_format.label()
+                    );
+                }
+            }
+            Err(e) => {
+                println!(
+                    "[Resident] Could not restore DiT to VRAM ({}) -> reloading with current free VRAM",
+                    e
+                );
+                *dit_cache = None;
+            }
         }
-    } else {
+    }
+    if !dit_reused {
         *dit_cache = None;
         let t_dload = Instant::now();
         let mut dit = if let Some(preload) = dit_preload {
@@ -2126,7 +2139,10 @@ pub fn run_cuts_with_cache(
         let any_vae_int8 = sampled.iter().any(|s| !s.req.skip_decode && s.req.video_vae_int8);
         if keep_resident {
             let free_gib = ctx.free_vram() as f64 / (1024.0 * 1024.0 * 1024.0);
-            let needed_gib = if any_vae_int8 { 9.5 } else { 10.5 };
+            // VideoVae INT8 keeps both FP16 arena (~4.5 GiB) + INT8 linear copies (~2.25 GiB)
+            // + AudioVae (~0.76 GiB) + decode scratch (~2.35 GiB) + NVENC (~0.4 GiB) ≈ 10.3 GiB peak.
+            // FP16 VideoVae skips the +2.25 GiB INT8 copies ≈ 7.9 GiB peak.
+            let needed_gib = if any_vae_int8 { 11.8 } else { 9.5 };
             if free_gib < needed_gib {
                 if let Some(cached) = dit_cache.as_mut() {
                     if let Err(e) = cached.park_if_resident(ctx, "Phase 3 VAE Decode") {

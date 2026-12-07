@@ -192,15 +192,26 @@ unsafe impl Sync for GpuBuf {}
 
 impl GpuBuf {
     pub fn alloc(bytes: usize) -> Self {
+        Self::try_alloc(bytes).expect("h3_cuda_malloc")
+    }
+
+    pub fn try_alloc(bytes: usize) -> Result<Self, String> {
         if bytes == 0 {
-            return Self {
+            return Ok(Self {
                 ptr: std::ptr::null_mut(),
                 bytes: 0,
-            };
+            });
         }
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        ffi::cuda_check(unsafe { ffi::h3_cuda_malloc(&mut ptr, bytes) }, "h3_cuda_malloc");
-        Self { ptr, bytes }
+        let rc = unsafe { ffi::h3_cuda_malloc(&mut ptr, bytes) };
+        if rc != 0 || ptr.is_null() {
+            return Err(format!(
+                "h3_cuda_malloc({:.2} GiB) failed with CUDA error {}",
+                bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                rc
+            ));
+        }
+        Ok(Self { ptr, bytes })
     }
 
     pub fn alloc_zeroed(bytes: usize, stream: *mut c_void) -> Self {

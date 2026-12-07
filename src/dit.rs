@@ -657,7 +657,7 @@ impl MiniMaxH3Dit {
         if self.arena.buf.bytes > 0 || snapshot.bytes == 0 {
             return Ok(());
         }
-        let gpu_buf = GpuBuf::alloc(snapshot.bytes);
+        let gpu_buf = GpuBuf::try_alloc(snapshot.bytes)?;
         gpu_buf.copy_from_host(snapshot.as_slice(), ctx.transfer_stream());
         ctx.sync_transfer();
         self.arena.buf = gpu_buf;
