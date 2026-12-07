@@ -122,8 +122,10 @@
       adj_extracting: "抽出中...",
       adj_prev_tip: "Cut #{num}{name} の最終フレームをセット",
       adj_next_tip: "Cut #{num}{name} の先頭フレームをセット",
-      adj_prev_none_tip: "Cut #{num} より前に生成済みカットがありません",
+      adj_prev_none_tip: "Cut #{num} より前に生成済みカットがありません（カット番号を 1 以上にするかカット一覧から選択してください）",
       adj_next_none_tip: "Cut #{num} より後に生成済みカットがありません",
+      adj_prev_none_toast: "現在のカット番号が #{num} のため前のカットがありません（カット一覧から次のカットを選ぶか、カット番号を上げてください）",
+      adj_next_none_toast: "現在のカット番号 #{num} より後に生成済みカットがありません",
 
       // Parameters
       params_subhead: "パラメーター制御（自動最適化 / マニュアル）",
@@ -402,8 +404,10 @@
       adj_extracting: "Extracting...",
       adj_prev_tip: "Use last frame of Cut #{num}{name}",
       adj_next_tip: "Use first frame of Cut #{num}{name}",
-      adj_prev_none_tip: "No generated cut before Cut #{num}",
+      adj_prev_none_tip: "No generated cut before Cut #{num} (select Cut #1+ or increase Cut #)",
       adj_next_none_tip: "No generated cut after Cut #{num}",
+      adj_prev_none_toast: "Current Cut # is {num}, so there is no previous cut (select a later cut in Cuts or change Cut # to 1+)",
+      adj_next_none_toast: "No generated cut found after Cut #{num}",
 
       // Parameters
       params_subhead: "Parameter Control (Auto / Manual)",
@@ -682,8 +686,10 @@
       adj_extracting: "提取中...",
       adj_prev_tip: "使用 Cut #{num}{name} 的最后一帧",
       adj_next_tip: "使用 Cut #{num}{name} 的第一帧",
-      adj_prev_none_tip: "Cut #{num} 之前没有已生成的分镜",
+      adj_prev_none_tip: "Cut #{num} 之前没有已生成的分镜（请从分镜列表选择 #1 或调高分镜编号）",
       adj_next_none_tip: "Cut #{num} 之后没有已生成的分镜",
+      adj_prev_none_toast: "当前分镜编号为 #{num}，前面没有分镜（请在左侧选择后续分镜，或将分镜编号改为 1 以上）",
+      adj_next_none_toast: "Cut #{num} 之后没有已生成的分镜",
 
       // Parameters
       params_subhead: "参数控制（自动优化 / 手动高级）",

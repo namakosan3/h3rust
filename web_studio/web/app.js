@@ -445,6 +445,19 @@ async function loadProjects(selectId = null) {
 
 async function loadProject(projectId) {
   state.project = await api(`/api/projects/${projectId}`);
+  const savedCutKey = `h3rust_cut_${projectId}`;
+  const savedCutNum = sessionStorage.getItem(savedCutKey);
+  if (savedCutNum !== null && state.selectedCutId === null) {
+    const n = parseInt(savedCutNum, 10);
+    if (!Number.isNaN(n)) {
+      const found = (state.project.cuts || []).find((c) => c.number === n);
+      $("cutNumberInput").value = n;
+      if (found) {
+        state.selectedCutId = found.id;
+        $("cutNameInput").value = found.name || "";
+      }
+    }
+  }
   renderCuts();
   renderRenders();
   renderHistoryFilter();
@@ -522,7 +535,9 @@ function renderCuts() {
       if (state.selectedCutId === c.id) {
         $("cutNumberInput").value = newNum;
         $("cutNameInput").value = newName;
+        sessionStorage.setItem(`h3rust_cut_${state.project.id}`, String(newNum));
       }
+      updateAdjacentKeyframeButtons();
       showToast(`Cut #${newNum}`);
     });
     div.querySelector('[data-act="del"]').addEventListener("click", async () => {
@@ -546,6 +561,9 @@ function selectCut(c) {
   state.selectedCutId = c.id;
   $("cutNumberInput").value = c.number;
   $("cutNameInput").value = c.name || "";
+  if (state.project) {
+    sessionStorage.setItem(`h3rust_cut_${state.project.id}`, String(c.number));
+  }
   renderCuts();
   updateAdjacentKeyframeButtons();
   // Preview active take if available
@@ -1191,19 +1209,33 @@ function findAdjacentCutTake(direction) {
     }
     for (let i = takes.length - 1; i >= 0; i--) {
       const t = takes[i];
-      if (t.cut_id === cut.id && t.status === "done" && (t.video_master || t.video_preview)) {
+      if (
+        (t.cut_id === cut.id || t.cut_number === cut.number) &&
+        t.status === "done" &&
+        (t.video_master || t.video_preview)
+      ) {
         return t;
       }
     }
     return null;
   };
 
-  const candidates = [];
+  const byNum = new Map();
   for (const c of cuts) {
     const t = doneTakeForCut(c);
-    if (t) candidates.push({ cut: c, take: t });
+    if (t) byNum.set(c.number, { cut: c, take: t });
   }
-  candidates.sort((a, b) => a.cut.number - b.cut.number);
+  // Fallback: also include done takes whose cut entry was removed from the cut list
+  for (let i = takes.length - 1; i >= 0; i--) {
+    const t = takes[i];
+    if (t.status === "done" && (t.video_master || t.video_preview) && !byNum.has(t.cut_number)) {
+      byNum.set(t.cut_number, {
+        cut: { id: t.cut_id, number: t.cut_number, name: t.cut_name || `Cut ${t.cut_number}` },
+        take: t,
+      });
+    }
+  }
+  const candidates = [...byNum.values()].sort((a, b) => a.cut.number - b.cut.number);
 
   if (direction === "prev") {
     let best = null;
@@ -1228,8 +1260,9 @@ function updateAdjacentKeyframeButtons() {
   document.querySelectorAll(".btn-adj-key").forEach((btn) => {
     const dir = btn.dataset.adjDir;
     const cand = dir === "prev" ? prevCand : nextCand;
+    btn.disabled = false;
     if (cand) {
-      btn.disabled = false;
+      btn.classList.remove("btn-inactive");
       const cutName = cand.cut.name ? ` (${cand.cut.name})` : "";
       if (dir === "prev") {
         btn.textContent = t("adj_prev_cut", { num: cand.cut.number });
@@ -1239,7 +1272,7 @@ function updateAdjacentKeyframeButtons() {
         btn.title = t("adj_next_tip", { num: cand.cut.number, name: cutName });
       }
     } else {
-      btn.disabled = true;
+      btn.classList.add("btn-inactive");
       btn.textContent = dir === "prev" ? t("adj_prev_default") : t("adj_next_default");
       btn.title =
         dir === "prev"
@@ -1251,13 +1284,18 @@ function updateAdjacentKeyframeButtons() {
 
 async function pickAdjacentCutKeyframe(slot, direction, btn) {
   if (!state.project) return;
+  const curRaw = parseInt($("cutNumberInput").value, 10);
+  const curNum = Number.isNaN(curRaw) ? 0 : curRaw;
   const cand = findAdjacentCutTake(direction);
   if (!cand) {
     showToast(
       direction === "prev"
-        ? "現在のカット番号より前に生成済みカットがありません"
-        : "現在のカット番号より後に生成済みカットがありません"
+        ? t("adj_prev_none_toast", { num: curNum })
+        : t("adj_next_none_toast", { num: curNum }),
+      4500
     );
+    $("cutNumberInput").focus();
+    $("cutNumberInput").select();
     return;
   }
   const mode = direction === "prev" ? "last" : "first";
@@ -1695,10 +1733,14 @@ function bindEvents() {
   $("cutNumberInput").addEventListener("change", () => {
     if (!state.project) return;
     const n = parseInt($("cutNumberInput").value, 10);
+    if (!Number.isNaN(n)) {
+      sessionStorage.setItem(`h3rust_cut_${state.project.id}`, String(n));
+    }
     const found = state.project.cuts.find((c) => c.number === n);
     state.selectedCutId = found ? found.id : null;
     if (found && !$("cutNameInput").value.trim()) $("cutNameInput").value = found.name;
     renderCuts();
+    updateAdjacentKeyframeButtons();
   });
 
   // File uploads & drag-and-drop on material slots
@@ -1742,6 +1784,7 @@ function bindEvents() {
     $("sysPromptSelect").value = "none";
     $("sysPromptText").value = "";
     renderMaterialSlots();
+    updateAdjacentKeyframeButtons();
     checkNegCfgHint();
     schedulePlanPreview();
   });
