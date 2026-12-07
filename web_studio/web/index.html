@@ -25,6 +25,11 @@
         <select id="gpuSelect"></select>
         <button id="btnRefreshGpu" class="btn btn-sm" title="GPU使用状況を再取得">↻</button>
       </div>
+      <label id="keepModelWrap" class="keep-model-toggle" title="ONのときは生成後もDiTモデル（＋LoRA）をGPUに維持し、次回以降の再読み込みを省きます。OFFにするかGPUを切り替えると即座にアンロードします。">
+        <input type="checkbox" id="keepModelCheck" />
+        <span>モデルを維持する</span>
+        <span id="workerResidencyDot" class="residency-dot hidden" title="モデル常駐中"></span>
+      </label>
       <button id="btnEnhancerSettings" class="btn btn-sm btn-accent">✨ エンハンサー設定</button>
     </div>
   </header>

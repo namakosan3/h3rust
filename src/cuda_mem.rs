@@ -277,15 +277,29 @@ unsafe impl Sync for PinnedBuf {}
 
 impl PinnedBuf {
     pub fn alloc(bytes: usize) -> Self {
+        Self::try_alloc(bytes).expect("h3_cuda_malloc_host")
+    }
+
+    pub fn try_alloc(bytes: usize) -> Result<Self, String> {
+        if bytes == 0 {
+            return Ok(Self {
+                ptr: std::ptr::null_mut(),
+                bytes: 0,
+            });
+        }
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        ffi::cuda_check(
-            unsafe { ffi::h3_cuda_malloc_host(&mut ptr, bytes) },
-            "h3_cuda_malloc_host",
-        );
-        Self {
+        let rc = unsafe { ffi::h3_cuda_malloc_host(&mut ptr, bytes) };
+        if rc != 0 || ptr.is_null() {
+            return Err(format!(
+                "h3_cuda_malloc_host({:.2} GiB) failed with CUDA error {}",
+                bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                rc
+            ));
+        }
+        Ok(Self {
             ptr: ptr as *mut u8,
             bytes,
-        }
+        })
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -371,6 +385,11 @@ pub fn set_cancel_file(path: Option<String>) {
     if let Ok(mut g) = cell.lock() {
         *g = path.map(PathBuf::from);
     }
+}
+
+pub fn reset_cancel_state(path: Option<String>) {
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+    set_cancel_file(path);
 }
 
 pub fn request_cancel() {

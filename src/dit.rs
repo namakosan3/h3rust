@@ -615,6 +615,46 @@ pub struct MiniMaxH3Dit {
 }
 
 impl MiniMaxH3Dit {
+    pub fn is_arena_parked(&self) -> bool {
+        self.arena.buf.bytes == 0
+    }
+
+    /// Park the resident GPU weight arena (already LoRA-merged) into pinned host RAM so
+    /// Phase 1b (Qwen3-VL-32B) or Phase 3 (Video/Audio VAE) can use full VRAM without
+    /// discarding DiT weights or re-merging LoRAs.
+    pub fn park_arena_to_pinned(&mut self, ctx: &GpuContext) -> Result<Option<PinnedBuf>, String> {
+        if self.arena.buf.bytes == 0 {
+            return Ok(None);
+        }
+        let bytes = self.arena.buf.bytes;
+        let mut pinned = PinnedBuf::try_alloc(bytes)?;
+        self.arena
+            .buf
+            .copy_to_host(pinned.as_mut_slice(), ctx.transfer_stream());
+        ctx.sync_transfer();
+        // Drop GPU buffer immediately to release VRAM
+        self.arena.buf = GpuBuf::alloc(0);
+        Ok(Some(pinned))
+    }
+
+    /// Restore the previously parked weight arena from pinned host RAM back into GPU VRAM
+    /// (zero disk I/O, zero LoRA re-merge), freeing the pinned host buffer afterwards.
+    pub fn unpark_arena_from_pinned(
+        &mut self,
+        ctx: &GpuContext,
+        pinned: PinnedBuf,
+    ) -> Result<(), String> {
+        if pinned.bytes == 0 {
+            return Ok(());
+        }
+        let gpu_buf = GpuBuf::alloc(pinned.bytes);
+        gpu_buf.copy_from_host(pinned.as_slice(), ctx.transfer_stream());
+        ctx.sync_transfer();
+        self.arena.buf = gpu_buf;
+        drop(pinned);
+        Ok(())
+    }
+
     /// Automatically choose how many DiT blocks to offload to pinned host RAM based on GPU VRAM
     /// and detected checkpoint weight format. Overridable via `--offload-layers` / `H3_OFFLOAD_LAYERS`.
     pub fn auto_offload_layers(ctx: &GpuContext) -> usize {

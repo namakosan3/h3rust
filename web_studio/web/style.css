@@ -49,6 +49,35 @@ body {
 .control-group { display: flex; align-items: center; gap: 6px; }
 .control-group label { color: var(--muted); font-size: 12px; }
 
+.keep-model-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+.keep-model-toggle:hover { background: #293044; }
+.keep-model-toggle.resident {
+  border-color: rgba(56, 201, 133, 0.55);
+  background: rgba(56, 201, 133, 0.12);
+  color: #bdf4d9;
+}
+.residency-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 8px rgba(56, 201, 133, 0.85);
+}
+
 .workspace {
   display: grid;
   grid-template-columns: 280px minmax(460px, 1.15fr) minmax(420px, 1fr);

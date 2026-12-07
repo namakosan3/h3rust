@@ -875,129 +875,164 @@ fn parse_pci_bus_hex(s: &str) -> Result<i32, String> {
         .map_err(|_| format!("invalid --pci-bus hex value '{}'", s))
 }
 
-fn cmd_generate(args: &[String]) {
+struct ParsedGenerate {
+    models: pipeline::ModelPaths,
+    loras: Vec<dit::LoraSpec>,
+    req: pipeline::CutRequest,
+    device: Option<i32>,
+    offload_override: i32,
+    cancel_file: Option<String>,
+    show_help: bool,
+}
+
+fn parse_generate_args(args: &[String]) -> Result<ParsedGenerate, String> {
     let mut models = pipeline::ModelPaths::default();
     let mut loras: Vec<dit::LoraSpec> = Vec::new();
     let mut req = pipeline::CutRequest::default();
     let mut device: Option<i32> = None;
+    let mut offload_override: i32 = -1;
+    let mut cancel_file: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
         let flag = args[i].as_str();
-        let next = |idx: &mut usize, name: &str| -> String {
+        let next = |idx: &mut usize, name: &str| -> Result<String, String> {
             *idx += 1;
             args.get(*idx)
-                .unwrap_or_else(|| {
-                    eprintln!("Missing value for {}", name);
-                    std::process::exit(1);
-                })
-                .clone()
+                .cloned()
+                .ok_or_else(|| format!("Missing value for {}", name))
         };
         match flag {
-            "--model" => models.dit_path = pipeline::resolve_model_path(&next(&mut i, flag)),
-            "--qwen" => models.qwen_path = next(&mut i, flag),
-            "--video-vae" => models.video_vae_path = next(&mut i, flag),
-            "--audio-vae" => models.audio_vae_path = next(&mut i, flag),
-            "--tokenizer" => models.tokenizer_dir = next(&mut i, flag),
+            "--model" => models.dit_path = pipeline::resolve_model_path(&next(&mut i, flag)?),
+            "--qwen" => models.qwen_path = next(&mut i, flag)?,
+            "--video-vae" => models.video_vae_path = next(&mut i, flag)?,
+            "--audio-vae" => models.audio_vae_path = next(&mut i, flag)?,
+            "--tokenizer" => models.tokenizer_dir = next(&mut i, flag)?,
             "--lora" => {
-                let s = next(&mut i, flag);
-                loras.push(pipeline::parse_lora_spec(&s).unwrap_or_else(|e| {
-                    eprintln!("{}", e);
-                    std::process::exit(1);
-                }));
+                let s = next(&mut i, flag)?;
+                loras.push(pipeline::parse_lora_spec(&s)?);
             }
-            "--id" => req.id = next(&mut i, flag),
-            "--prompt" => req.prompt = tokenizer::normalize_prompt_text(&next(&mut i, flag)),
+            "--id" => req.id = next(&mut i, flag)?,
+            "--prompt" => req.prompt = tokenizer::normalize_prompt_text(&next(&mut i, flag)?),
             "--prompt-file" => {
-                let p = next(&mut i, flag);
-                let raw = fs::read_to_string(&p).unwrap_or_else(|e| {
-                    eprintln!("Failed to read --prompt-file {}: {}", p, e);
-                    std::process::exit(1);
-                });
+                let p = next(&mut i, flag)?;
+                let raw = fs::read_to_string(&p)
+                    .map_err(|e| format!("Failed to read --prompt-file {}: {}", p, e))?;
                 req.prompt = tokenizer::normalize_prompt_text(&raw);
             }
             "--negative-prompt" => {
-                req.negative_prompt = Some(tokenizer::normalize_prompt_text(&next(&mut i, flag)));
+                req.negative_prompt = Some(tokenizer::normalize_prompt_text(&next(&mut i, flag)?));
             }
-            "--width" => req.width = next(&mut i, flag).parse().unwrap(),
-            "--height" => req.height = next(&mut i, flag).parse().unwrap(),
-            "--frames" => req.frames = next(&mut i, flag).parse().unwrap(),
-            "--fps" => req.fps = next(&mut i, flag).parse().unwrap(),
-            "--ref-video" => req.ref_videos.push(next(&mut i, flag)),
+            "--width" => {
+                let s = next(&mut i, flag)?;
+                req.width = s.parse().map_err(|_| format!("invalid --width '{}'", s))?;
+            }
+            "--height" => {
+                let s = next(&mut i, flag)?;
+                req.height = s.parse().map_err(|_| format!("invalid --height '{}'", s))?;
+            }
+            "--frames" => {
+                let s = next(&mut i, flag)?;
+                req.frames = s.parse().map_err(|_| format!("invalid --frames '{}'", s))?;
+            }
+            "--fps" => {
+                let s = next(&mut i, flag)?;
+                req.fps = s.parse().map_err(|_| format!("invalid --fps '{}'", s))?;
+            }
+            "--ref-video" => req.ref_videos.push(next(&mut i, flag)?),
             "--ref-video-audio" => {
-                let v = next(&mut i, flag);
-                let colon = v.find(':').expect("--ref-video-audio expects <1-based-idx>:<path>");
-                let idx: usize = v[..colon].parse().expect("bad ref-video index");
+                let v = next(&mut i, flag)?;
+                let colon = v
+                    .find(':')
+                    .ok_or_else(|| "--ref-video-audio expects <1-based-idx>:<path>".to_string())?;
+                let idx: usize = v[..colon]
+                    .parse()
+                    .map_err(|_| format!("bad ref-video index in '{}'", v))?;
                 req.ref_video_audios.push((idx, v[colon + 1..].to_string()));
             }
-            "--ref-image" => req.ref_images.push(next(&mut i, flag)),
-            "--ref-image-size" => req.ref_image_size = next(&mut i, flag),
-            "--first-key" => req.first_key = Some(next(&mut i, flag)),
-            "--last-key" => req.last_key = Some(next(&mut i, flag)),
+            "--ref-image" => req.ref_images.push(next(&mut i, flag)?),
+            "--ref-image-size" => req.ref_image_size = next(&mut i, flag)?,
+            "--first-key" => req.first_key = Some(next(&mut i, flag)?),
+            "--last-key" => req.last_key = Some(next(&mut i, flag)?),
             "--guide-key" => {
-                let v = next(&mut i, flag);
-                let colon = v.find(':').unwrap_or_else(|| {
-                    eprintln!("--guide-key expects <frame_idx>:<path>, got '{}'", v);
-                    std::process::exit(1);
-                });
-                let idx: isize = v[..colon].trim().parse().unwrap_or_else(|_| {
-                    eprintln!("invalid frame_idx in --guide-key '{}'", v);
-                    std::process::exit(1);
-                });
+                let v = next(&mut i, flag)?;
+                let colon = v
+                    .find(':')
+                    .ok_or_else(|| format!("--guide-key expects <frame_idx>:<path>, got '{}'", v))?;
+                let idx: isize = v[..colon]
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid frame_idx in --guide-key '{}'", v))?;
                 req.guide_keys.push((idx, v[colon + 1..].to_string()));
             }
-            "--dialogue-wav" => req.dialogue_wav = Some(next(&mut i, flag)),
-            "--lock-audio-wav" => req.lock_audio_wav = Some(next(&mut i, flag)),
-            "--ref-audio" => req.ref_audios.push(next(&mut i, flag)),
+            "--dialogue-wav" => req.dialogue_wav = Some(next(&mut i, flag)?),
+            "--lock-audio-wav" => req.lock_audio_wav = Some(next(&mut i, flag)?),
+            "--ref-audio" => req.ref_audios.push(next(&mut i, flag)?),
             "--silence" => req.silence = true,
             "--fl2va-mode" => req.is_fl2va_mode = true,
             "--preset" => {
-                let p = next(&mut i, flag);
-                if let Err(e) = req.apply_preset(&p) {
-                    eprintln!("{}", e);
-                    std::process::exit(1);
-                }
+                let p = next(&mut i, flag)?;
+                req.apply_preset(&p)?;
             }
             "--express3" => {
-                req.apply_preset("express3").unwrap();
+                req.apply_preset("express3")?;
             }
             "--sigmas" => {
-                let s = next(&mut i, flag);
-                let ms = pipeline::parse_sigmas_str(&s).unwrap_or_else(|e| {
-                    eprintln!("{}", e);
-                    std::process::exit(1);
-                });
+                let s = next(&mut i, flag)?;
+                let ms = pipeline::parse_sigmas_str(&s)?;
                 req.steps = ms.len() - 1;
                 req.manual_sigmas = Some(ms);
                 req.scheduler = "manual".to_string();
             }
             "--steps" => {
-                req.steps = next(&mut i, flag).parse().unwrap();
+                let s = next(&mut i, flag)?;
+                req.steps = s.parse().map_err(|_| format!("invalid --steps '{}'", s))?;
                 req.manual_sigmas = None;
                 if req.scheduler == "manual" {
                     req.scheduler = "simple".to_string();
                 }
             }
-            "--sampler" => req.sampler = next(&mut i, flag),
+            "--sampler" => req.sampler = next(&mut i, flag)?,
             "--scheduler" => {
-                req.scheduler = next(&mut i, flag);
+                req.scheduler = next(&mut i, flag)?;
                 if req.scheduler != "manual" {
                     req.manual_sigmas = None;
                 }
             }
-            "--cfg" => req.cfg = next(&mut i, flag).parse().unwrap(),
-            "--shift-video" => req.shift_video = next(&mut i, flag).parse().unwrap(),
-            "--shift-audio" => req.shift_audio = next(&mut i, flag).parse().unwrap(),
+            "--cfg" => {
+                let s = next(&mut i, flag)?;
+                req.cfg = s.parse().map_err(|_| format!("invalid --cfg '{}'", s))?;
+            }
+            "--shift-video" => {
+                let s = next(&mut i, flag)?;
+                req.shift_video = s.parse().map_err(|_| format!("invalid --shift-video '{}'", s))?;
+            }
+            "--shift-audio" => {
+                let s = next(&mut i, flag)?;
+                req.shift_audio = s.parse().map_err(|_| format!("invalid --shift-audio '{}'", s))?;
+            }
             "--no-cond-noise-aug" => {
                 req.visual_cond_noise_aug = 1.0;
                 req.audio_cond_noise_aug = 1.0;
             }
-            "--visual-cond-noise-aug" => req.visual_cond_noise_aug = next(&mut i, flag).parse().unwrap(),
-            "--audio-cond-noise-aug" => req.audio_cond_noise_aug = next(&mut i, flag).parse().unwrap(),
-            "--denoise" => req.denoise = next(&mut i, flag).parse().unwrap(),
-            "--seed" => req.seed = next(&mut i, flag).parse().unwrap(),
+            "--visual-cond-noise-aug" => {
+                let s = next(&mut i, flag)?;
+                req.visual_cond_noise_aug = s.parse().map_err(|_| format!("invalid --visual-cond-noise-aug '{}'", s))?;
+            }
+            "--audio-cond-noise-aug" => {
+                let s = next(&mut i, flag)?;
+                req.audio_cond_noise_aug = s.parse().map_err(|_| format!("invalid --audio-cond-noise-aug '{}'", s))?;
+            }
+            "--denoise" => {
+                let s = next(&mut i, flag)?;
+                req.denoise = s.parse().map_err(|_| format!("invalid --denoise '{}'", s))?;
+            }
+            "--seed" => {
+                let s = next(&mut i, flag)?;
+                req.seed = s.parse().map_err(|_| format!("invalid --seed '{}'", s))?;
+            }
             "--attn" => {
-                let m = next(&mut i, flag);
+                let m = next(&mut i, flag)?;
                 match m.as_str() {
                     "exact" => req.use_sparse_attn = false,
                     "fp8" | "fp8++" | "dense-fp8" => {
@@ -1017,8 +1052,14 @@ fn cmd_generate(args: &[String]) {
                     _ => req.use_sparse_attn = true,
                 }
             }
-            "--sparse-tau" => req.sparse_tau = next(&mut i, flag).parse().unwrap(),
-            "--dense-head-blocks" => req.dense_head_blocks = next(&mut i, flag).parse().unwrap(),
+            "--sparse-tau" => {
+                let s = next(&mut i, flag)?;
+                req.sparse_tau = s.parse().map_err(|_| format!("invalid --sparse-tau '{}'", s))?;
+            }
+            "--dense-head-blocks" => {
+                let s = next(&mut i, flag)?;
+                req.dense_head_blocks = s.parse().map_err(|_| format!("invalid --dense-head-blocks '{}'", s))?;
+            }
             "--dense-first-step" => req.dense_first_step = true,
             "--no-dense-first-step" => req.dense_first_step = false,
             "--fp8-pv-step0" => req.fp8_pv_mode = pipeline::Fp8PvMode::Step0Only,
@@ -1039,27 +1080,118 @@ fn cmd_generate(args: &[String]) {
                 req.pv_skip_log2 = -1000.0;
             }
             "--no-fp8-pv" => req.fp8_pv_mode = pipeline::Fp8PvMode::Off,
-            "--pv-skip" => req.pv_skip_log2 = next(&mut i, flag).parse().unwrap(),
-            "--previz-band-sec" => req.previz_band_sec = next(&mut i, flag).parse().unwrap(),
-            "--previz-scale" => req.previz_scale = next(&mut i, flag).parse().unwrap(),
+            "--pv-skip" => {
+                let s = next(&mut i, flag)?;
+                req.pv_skip_log2 = s.parse().map_err(|_| format!("invalid --pv-skip '{}'", s))?;
+            }
+            "--previz-band-sec" => {
+                let s = next(&mut i, flag)?;
+                req.previz_band_sec = s.parse().map_err(|_| format!("invalid --previz-band-sec '{}'", s))?;
+            }
+            "--previz-scale" => {
+                let s = next(&mut i, flag)?;
+                req.previz_scale = s.parse().map_err(|_| format!("invalid --previz-scale '{}'", s))?;
+            }
             "--video-vae-int8" => req.video_vae_int8 = true,
             "--no-video-vae-int8" => req.video_vae_int8 = false,
             "--torch-rng" => req.use_torch_rng = true,
             "--legacy-rng" => req.use_torch_rng = false,
-            "--cond-cache-dir" => req.cond_cache_dir = Some(next(&mut i, flag)),
-            "--out" => req.out_prefix = next(&mut i, flag),
+            "--cond-cache-dir" => req.cond_cache_dir = Some(next(&mut i, flag)?),
+            "--out" => req.out_prefix = next(&mut i, flag)?,
             "--no-preview" => req.export_preview = false,
-            "--device" => device = Some(next(&mut i, flag).parse().unwrap()),
+            "--device" => {
+                let s = next(&mut i, flag)?;
+                device = Some(s.parse().map_err(|_| format!("invalid --device '{}'", s))?);
+            }
             "--offload-layers" => {
-                let n: i32 = next(&mut i, flag).parse().unwrap_or_else(|_| {
-                    eprintln!("invalid integer for --offload-layers");
-                    std::process::exit(1);
-                });
-                dit::OFFLOAD_LAYERS_OVERRIDE.store(n, std::sync::atomic::Ordering::Relaxed);
+                let s = next(&mut i, flag)?;
+                offload_override = s
+                    .parse()
+                    .map_err(|_| format!("invalid integer for --offload-layers '{}'", s))?;
             }
             "--pci-bus" => {
-                let s = next(&mut i, flag);
-                let bus = parse_pci_bus_hex(&s).unwrap_or_else(|e| {
+                let s = next(&mut i, flag)?;
+                let bus = parse_pci_bus_hex(&s)?;
+                device = Some(cuda_mem::GpuContext::find_by_pci_bus(bus)?);
+            }
+            "--cancel-file" => {
+                cancel_file = Some(next(&mut i, flag)?);
+            }
+            "--init-noise-v" => req.init_noise_v_path = Some(next(&mut i, flag)?),
+            "--init-noise-a" => req.init_noise_a_path = Some(next(&mut i, flag)?),
+            "--dump-latent-dir" => req.dump_latent_dir = Some(next(&mut i, flag)?),
+            "--skip-decode" => req.skip_decode = true,
+            "--help" | "-h" => {
+                return Ok(ParsedGenerate {
+                    models,
+                    loras,
+                    req,
+                    device,
+                    offload_override,
+                    cancel_file,
+                    show_help: true,
+                });
+            }
+            other => {
+                return Err(format!("Unknown option '{}'", other));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(ParsedGenerate {
+        models,
+        loras,
+        req,
+        device,
+        offload_override,
+        cancel_file,
+        show_help: false,
+    })
+}
+
+fn cmd_generate(args: &[String]) {
+    let parsed = match parse_generate_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(1);
+        }
+    };
+    if parsed.show_help {
+        print_usage();
+        return;
+    }
+    dit::OFFLOAD_LAYERS_OVERRIDE.store(parsed.offload_override, std::sync::atomic::Ordering::Relaxed);
+    cuda_mem::set_cancel_file(parsed.cancel_file);
+
+    if let Err(e) = pipeline::run_cuts(&parsed.models, &parsed.loras, &[parsed.req], parsed.device) {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+}
+
+/// Persistent GPU worker mode (`h3rust worker [--pci-bus <hex> | --device <id>]`).
+/// Keeps MiniMax H3 DiT + LoRAs resident across jobs via a line-based stdin/stdout protocol:
+///   - `RUN <json-array-of-cli-args>` -> runs one job and emits `@@H3_JOB_DONE ok|cancelled|err ...`
+///   - `UNLOAD` -> drops resident DiT weights and emits `@@H3_UNLOADED`
+///   - `PING` -> emits `@@H3_PONG`
+///   - `QUIT` (or stdin EOF) -> drops GPU context cleanly and exits
+fn cmd_worker(args: &[String]) {
+    use std::io::{BufRead, Write};
+
+    let mut device: Option<i32> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--device" => {
+                let s = args.get(i + 1).expect("missing value for --device");
+                device = Some(s.parse().expect("invalid --device"));
+                i += 2;
+            }
+            "--pci-bus" => {
+                let s = args.get(i + 1).expect("missing value for --pci-bus");
+                let bus = parse_pci_bus_hex(s).unwrap_or_else(|e| {
                     eprintln!("{}", e);
                     std::process::exit(1);
                 });
@@ -1069,30 +1201,113 @@ fn cmd_generate(args: &[String]) {
                         std::process::exit(1);
                     }),
                 );
-            }
-            "--cancel-file" => {
-                cuda_mem::set_cancel_file(Some(next(&mut i, flag)));
-            }
-            "--init-noise-v" => req.init_noise_v_path = Some(next(&mut i, flag)),
-            "--init-noise-a" => req.init_noise_a_path = Some(next(&mut i, flag)),
-            "--dump-latent-dir" => req.dump_latent_dir = Some(next(&mut i, flag)),
-            "--skip-decode" => req.skip_decode = true,
-            "--help" | "-h" => {
-                print_usage();
-                return;
+                i += 2;
             }
             other => {
-                eprintln!("Unknown option '{}'", other);
+                eprintln!("Unknown option '{}' for worker", other);
                 std::process::exit(1);
             }
         }
-        i += 1;
     }
 
-    if let Err(e) = pipeline::run_cuts(&models, &loras, &[req], device) {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
+    let ctx = cuda_mem::GpuContext::create(device);
+    let total_vram_gib = ctx.total_vram as f64 / (1024.0 * 1024.0 * 1024.0);
+    let mut ring = if total_vram_gib < 20.0 {
+        safetensors::PinnedRingLoader::new_compact()
+    } else {
+        safetensors::PinnedRingLoader::new_rtx5090_default()
+    };
+    let mut dit_cache: Option<pipeline::PersistentDitCache> = None;
+
+    println!("@@H3_WORKER_READY {} {}", ctx.device_id, ctx.device_name);
+    let _ = std::io::stdout().flush();
+
+    let stdin = std::io::stdin();
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "QUIT" {
+            break;
+        }
+        if trimmed == "PING" {
+            println!("@@H3_PONG");
+            let _ = std::io::stdout().flush();
+            continue;
+        }
+        if trimmed == "UNLOAD" {
+            dit_cache = None;
+            ctx.sync();
+            println!("@@H3_UNLOADED");
+            let _ = std::io::stdout().flush();
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("RUN ") {
+            let parsed_res: Result<ParsedGenerate, String> = (|| {
+                let jv = json::parse_json(rest)?;
+                let arr = jv.as_array().ok_or("RUN payload must be JSON array")?;
+                let mut cli_args: Vec<String> = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item.as_str().ok_or("RUN arg must be string")?;
+                    cli_args.push(s.to_string());
+                }
+                let slice = if cli_args.first().map(|s| s.as_str()) == Some("generate") {
+                    &cli_args[1..]
+                } else {
+                    &cli_args[..]
+                };
+                parse_generate_args(slice)
+            })();
+
+            match parsed_res {
+                Err(e) => {
+                    let one_line = e.replace('\r', " ").replace('\n', " ");
+                    eprintln!("Error: {}", one_line);
+                    println!("@@H3_JOB_DONE err {}", one_line);
+                    let _ = std::io::stdout().flush();
+                }
+                Ok(parsed) => {
+                    dit::OFFLOAD_LAYERS_OVERRIDE
+                        .store(parsed.offload_override, std::sync::atomic::Ordering::Relaxed);
+                    cuda_mem::reset_cancel_state(parsed.cancel_file);
+                    let res = pipeline::run_cuts_with_cache(
+                        &ctx,
+                        &mut ring,
+                        &mut dit_cache,
+                        &parsed.models,
+                        &parsed.loras,
+                        &[parsed.req],
+                        true,
+                    );
+                    let was_cancelled = cuda_mem::is_cancelled();
+                    cuda_mem::reset_cancel_state(None);
+                    match res {
+                        Ok(()) => {
+                            println!("@@H3_JOB_DONE ok");
+                        }
+                        Err(_) if was_cancelled => {
+                            ctx.sync();
+                            println!("@@H3_JOB_DONE cancelled");
+                        }
+                        Err(e) => {
+                            ctx.sync();
+                            let one_line = e.replace('\r', " ").replace('\n', " ");
+                            eprintln!("Error: {}", one_line);
+                            println!("@@H3_JOB_DONE err {}", one_line);
+                        }
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        }
     }
+
+    drop(dit_cache);
+    ctx.sync();
 }
 
 /// bench-encode: run only the Video VAE encoder on real inputs and dump latents.
@@ -1314,6 +1529,7 @@ fn main() {
         "info" => cmd_info(),
         "reset-gpu" => cmd_reset_gpu(&args[2..]),
         "generate" => cmd_generate(&args[2..]),
+        "worker" => cmd_worker(&args[2..]),
         "run-manifest" => {
             let path = args.get(2).expect("usage: h3rust run-manifest <project.json> [--device <id> | --pci-bus <hex>] [--cancel-file <path>]");
             let mut dev: Option<i32> = None;

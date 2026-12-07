@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crate::cond_cache;
-use crate::cuda_mem::{GpuBuf, GpuContext};
+use crate::cuda_mem::{GpuBuf, GpuContext, PinnedBuf};
 use crate::dit::{
     AUDIO_COND_TIMESTEP, DitAttentionMode, KeyframeCond, LoraMode, LoraSpec, MiniMaxH3Dit,
     PackedLayout, RefBlock, VISUAL_COND_TIMESTEP, pack_audio, patchify_video,
@@ -1666,6 +1666,59 @@ fn decode_and_export_cut(
 ///              background RAM preload stages the 19.53 GiB DiT weights during GPU conditioning!
 ///   - Phase 2: MiniMax H3 DiT + LoRAs (loaded ONCE for all cuts -> 0.0s reload between cuts!)
 ///   - Phase 3: Video VAE Dec + Audio VAE Dec (loaded ONCE for all cuts -> GPU BT.709 dual FFmpeg!)
+/// Persistent DiT + LoRA cache held across jobs by `h3rust worker`.
+/// Keeps the LoRA-merged DiT hot in GPU VRAM at idle and parks its single contiguous
+/// weight arena to pinned host RAM (~0.5s D2H/H2D) only when Phase 1b (Qwen3-VL-32B)
+/// or Phase 3 (Video/Audio VAE) needs full GPU VRAM.
+pub struct PersistentDitCache {
+    pub key: String,
+    pub dit: MiniMaxH3Dit,
+    pub parked: Option<PinnedBuf>,
+}
+
+impl PersistentDitCache {
+    pub fn make_key(dit_path: &str, loras: &[LoraSpec], offload_override: i32) -> String {
+        let mut s = format!("dit={}|off={}", dit_path, offload_override);
+        for l in loras {
+            s.push_str(&format!(
+                "|lora={}:{}:{:?}",
+                l.path,
+                l.strength.to_bits(),
+                l.mode
+            ));
+        }
+        s
+    }
+
+    pub fn park_if_resident(&mut self, ctx: &GpuContext, reason: &str) -> Result<bool, String> {
+        if self.dit.is_arena_parked() {
+            return Ok(false);
+        }
+        let bytes = self.dit.arena.buf.bytes;
+        let t0 = Instant::now();
+        let parked = self.dit.park_arena_to_pinned(ctx)?;
+        self.parked = parked;
+        println!(
+            "[Resident] Parked DiT arena ({:.2} GiB) to pinned RAM in {:.3}s ({})",
+            bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            t0.elapsed().as_secs_f64(),
+            reason
+        );
+        Ok(true)
+    }
+
+    pub fn ensure_on_gpu(&mut self, ctx: &GpuContext) -> Result<f64, String> {
+        if let Some(pinned) = self.parked.take() {
+            let t0 = Instant::now();
+            self.dit.unpark_arena_from_pinned(ctx, pinned)?;
+            Ok(t0.elapsed().as_secs_f64())
+        } else {
+            Ok(0.0)
+        }
+    }
+}
+
+/// Full 3-phase multi-cut pipeline (one-shot CLI mode: drops all models before exit).
 pub fn run_cuts(
     models: &ModelPaths,
     loras: &[LoraSpec],
@@ -1675,27 +1728,55 @@ pub fn run_cuts(
     if cuts.is_empty() {
         return Err("No cuts specified".to_string());
     }
-    for cut in cuts {
-        validate_cut(cut)?;
-    }
-    let t_total = Instant::now();
     let ctx = GpuContext::create(device);
-    println!(
-        "=== h3rust Engine | GPU {}: {} (SM {}.{}, free VRAM {:.2} GiB) | {} cut(s) ===",
-        ctx.device_id,
-        ctx.device_name,
-        ctx.sm_major,
-        ctx.sm_minor,
-        ctx.free_vram() as f64 / (1024.0 * 1024.0 * 1024.0),
-        cuts.len()
-    );
-
     let total_vram_gib = ctx.total_vram as f64 / (1024.0 * 1024.0 * 1024.0);
     let mut ring = if total_vram_gib < 20.0 {
         PinnedRingLoader::new_compact()
     } else {
         PinnedRingLoader::new_rtx5090_default()
     };
+    let mut cache: Option<PersistentDitCache> = None;
+    run_cuts_with_cache(&ctx, &mut ring, &mut cache, models, loras, cuts, false)
+}
+
+/// Full 3-phase pipeline that optionally keeps the LoRA-merged DiT resident across calls
+/// (`keep_resident = true` for `h3rust worker`).
+pub fn run_cuts_with_cache(
+    ctx: &GpuContext,
+    ring: &mut PinnedRingLoader,
+    dit_cache: &mut Option<PersistentDitCache>,
+    models: &ModelPaths,
+    loras: &[LoraSpec],
+    cuts: &[CutRequest],
+    keep_resident: bool,
+) -> Result<(), String> {
+    if cuts.is_empty() {
+        return Err("No cuts specified".to_string());
+    }
+    for cut in cuts {
+        validate_cut(cut)?;
+    }
+    let t_total = Instant::now();
+    println!(
+        "=== h3rust Engine | GPU {}: {} (SM {}.{}, free VRAM {:.2} GiB) | {} cut(s){} ===",
+        ctx.device_id,
+        ctx.device_name,
+        ctx.sm_major,
+        ctx.sm_minor,
+        ctx.free_vram() as f64 / (1024.0 * 1024.0 * 1024.0),
+        cuts.len(),
+        if keep_resident { " | resident mode" } else { "" }
+    );
+
+    let offload_ov = crate::dit::OFFLOAD_LAYERS_OVERRIDE.load(Ordering::Relaxed);
+    let wanted_dit_key = PersistentDitCache::make_key(&models.dit_path, loras, offload_ov);
+
+    // If a different model/LoRA/offload config was cached, drop it right away to free VRAM.
+    if dit_cache.as_ref().is_some_and(|c| c.key != wanted_dit_key) {
+        println!("[Resident] Model or LoRA changed -> unloading previous resident DiT");
+        *dit_cache = None;
+    }
+
     let disk_busy = Arc::new(AtomicBool::new(true));
 
     // ------------------------------------------------------------------------
@@ -1753,6 +1834,18 @@ pub fn run_cuts(
     }
 
     let dit_preload = if !miss_entries.is_empty() {
+        // Phase 1 cache miss needs VRAM for Video VAE Enc + Qwen3-VL-32B (~15 GiB):
+        // park resident DiT arena to pinned host RAM so we skip disk load + LoRA merge in Phase 2!
+        if let Some(cached) = dit_cache.as_mut() {
+            if let Err(e) = cached.park_if_resident(ctx, "Phase 1 Qwen3-VL") {
+                println!(
+                    "[Resident] Pinned RAM park unavailable ({}) -> dropping cached DiT before Phase 1",
+                    e
+                );
+                *dit_cache = None;
+            }
+        }
+
         // Check whether any cache-miss cut needs Video VAE Encoder or Audio VAE Encoder
         let need_vvae_enc = miss_entries.iter().any(|(_, c, _)| {
             !c.ref_images.is_empty()
@@ -1772,7 +1865,7 @@ pub fn run_cuts(
         // PHASE 1a: Media Encoders (Video VAE Enc + Audio VAE Enc only -> <2 GiB base VRAM!)
         let vvae_enc = if need_vvae_enc {
             let t = Instant::now();
-            let v = VideoVae::load(&ctx, &mut ring, &models.video_vae_path, true, false)?;
+            let v = VideoVae::load(ctx, ring, &models.video_vae_path, true, false)?;
             println!("[Phase 1a] Loaded Video VAE (encoder) in {:.3}s", t.elapsed().as_secs_f64());
             Some(v)
         } else {
@@ -1780,7 +1873,7 @@ pub fn run_cuts(
         };
         let avae_enc = if need_avae_enc {
             let t = Instant::now();
-            let a = AudioVae::load(&ctx, &mut ring, &models.audio_vae_path, true)?;
+            let a = AudioVae::load(ctx, ring, &models.audio_vae_path, true)?;
             println!("[Phase 1a] Loaded Audio VAE (encoder) in {:.3}s", t.elapsed().as_secs_f64());
             Some(a)
         } else {
@@ -1793,7 +1886,7 @@ pub fn run_cuts(
         for (idx, cut, cache_info) in miss_entries {
             let tc = Instant::now();
             let m = prepare_cut_media(
-                &ctx,
+                ctx,
                 vvae_enc.as_ref(),
                 avae_enc.as_ref(),
                 &models.video_vae_path,
@@ -1815,7 +1908,7 @@ pub fn run_cuts(
         // PHASE 1b: Qwen3-VL-32B Text + Vision Conditioning
         let tok = QwenTokenizer::load(&models.tokenizer_dir)?;
         let t_qload = Instant::now();
-        let qwen = Qwen3VL32B::load(&ctx, &mut ring, &models.qwen_path)?;
+        let qwen = Qwen3VL32B::load(ctx, ring, &models.qwen_path)?;
         if qwen.offloaded_layers.is_empty() {
             println!(
                 "[Phase 1b] Loaded Qwen3-VL-32B ({} layers, all VRAM resident) in {:.3}s",
@@ -1833,7 +1926,7 @@ pub fn run_cuts(
         }
 
         disk_busy.store(false, Ordering::SeqCst);
-        let preload = if media_preps.len() > 1 {
+        let preload = if media_preps.len() > 1 && dit_cache.is_none() {
             Some(BackgroundRamPreload::spawn(
                 PathBuf::from(&models.dit_path),
                 Arc::clone(&disk_busy),
@@ -1845,7 +1938,7 @@ pub fn run_cuts(
 
         for (idx, m, cache_info) in media_preps {
             let tc = Instant::now();
-            let p = encode_cut_qwen(&ctx, &qwen, &tok, m);
+            let p = encode_cut_qwen(ctx, &qwen, &tok, m);
             println!(
                 "  [{}] Qwen3-VL encoded (text_len={}) in {:.3}s",
                 p.req.id,
@@ -1932,50 +2025,78 @@ pub fn run_cuts(
     crate::cuda_mem::check_cancelled("Phase 1 -> Phase 2")?;
 
     // ------------------------------------------------------------------------
-    // PHASE 2: MiniMax H3 DiT Sampling (Resident across all cuts!)
+    // PHASE 2: MiniMax H3 DiT Sampling (Resident across cuts & worker jobs!)
     // ------------------------------------------------------------------------
     let t_p2 = Instant::now();
-    let t_dload = Instant::now();
-    let mut dit = if let Some(preload) = dit_preload {
-        match preload.join() {
-            Ok(host_model) => MiniMaxH3Dit::load_from_host_ram(&ctx, &mut ring, &host_model)?,
-            Err(_) => MiniMaxH3Dit::load(&ctx, &mut ring, &models.dit_path)?,
+    if let Some(cached) = dit_cache.as_mut().filter(|c| c.key == wanted_dit_key) {
+        drop(dit_preload);
+        let unpark_sec = cached.ensure_on_gpu(ctx)?;
+        if unpark_sec > 0.0 {
+            println!(
+                "[Phase 2] Restored resident MiniMax H3 DiT [{}] from pinned RAM in {:.3}s (skipped disk load & LoRA merge!)",
+                cached.dit.weight_format.label(),
+                unpark_sec
+            );
+        } else {
+            println!(
+                "[Phase 2] Reused resident MiniMax H3 DiT [{}] on GPU in 0.000s (skipped disk load & LoRA merge!)",
+                cached.dit.weight_format.label()
+            );
         }
     } else {
-        MiniMaxH3Dit::load(&ctx, &mut ring, &models.dit_path)?
-    };
-    if dit.offloaded_layers.is_empty() {
-        println!(
-            "[Phase 2] Loaded MiniMax H3 DiT [{}] ({} layers, all VRAM resident) in {:.3}s",
-            dit.weight_format.label(),
-            dit.num_layers,
-            t_dload.elapsed().as_secs_f64()
-        );
-    } else {
-        println!(
-            "[Phase 2] Loaded MiniMax H3 DiT [{}] ({} layers: {} VRAM resident + {} pinned-RAM async offload) in {:.3}s",
-            dit.weight_format.label(),
-            dit.num_layers,
-            dit.resident_layers,
-            dit.offloaded_layers.len(),
-            t_dload.elapsed().as_secs_f64()
-        );
-    }
-    if !loras.is_empty() {
-        let t_lora = Instant::now();
-        dit.apply_loras(&ctx, loras)?;
-        println!(
-            "[Phase 2] Applied {} LoRA(s) in {:.3}s",
-            loras.len(),
-            t_lora.elapsed().as_secs_f64()
-        );
+        *dit_cache = None;
+        let t_dload = Instant::now();
+        let mut dit = if let Some(preload) = dit_preload {
+            match preload.join() {
+                Ok(host_model) => MiniMaxH3Dit::load_from_host_ram(ctx, ring, &host_model)?,
+                Err(_) => MiniMaxH3Dit::load(ctx, ring, &models.dit_path)?,
+            }
+        } else {
+            MiniMaxH3Dit::load(ctx, ring, &models.dit_path)?
+        };
+        if dit.offloaded_layers.is_empty() {
+            println!(
+                "[Phase 2] Loaded MiniMax H3 DiT [{}] ({} layers, all VRAM resident) in {:.3}s",
+                dit.weight_format.label(),
+                dit.num_layers,
+                t_dload.elapsed().as_secs_f64()
+            );
+        } else {
+            println!(
+                "[Phase 2] Loaded MiniMax H3 DiT [{}] ({} layers: {} VRAM resident + {} pinned-RAM async offload) in {:.3}s",
+                dit.weight_format.label(),
+                dit.num_layers,
+                dit.resident_layers,
+                dit.offloaded_layers.len(),
+                t_dload.elapsed().as_secs_f64()
+            );
+        }
+        if !loras.is_empty() {
+            let t_lora = Instant::now();
+            dit.apply_loras(ctx, loras)?;
+            println!(
+                "[Phase 2] Applied {} LoRA(s) in {:.3}s",
+                loras.len(),
+                t_lora.elapsed().as_secs_f64()
+            );
+        }
+        *dit_cache = Some(PersistentDitCache {
+            key: wanted_dit_key,
+            dit,
+            parked: None,
+        });
     }
 
     let mut sampled: Vec<SampledCut> = Vec::with_capacity(prepared.len());
-    for prep in &prepared {
-        sampled.push(sample_cut(&ctx, &dit, prep)?);
+    {
+        let dit_ref = &dit_cache.as_ref().unwrap().dit;
+        for prep in &prepared {
+            sampled.push(sample_cut(ctx, dit_ref, prep)?);
+        }
     }
-    drop(dit);
+    if !keep_resident {
+        *dit_cache = None;
+    }
     println!("[Phase 2] Done in {:.3}s", t_p2.elapsed().as_secs_f64());
 
     crate::cuda_mem::check_cancelled("Phase 2 -> Phase 3")?;
@@ -1985,20 +2106,51 @@ pub fn run_cuts(
     // ------------------------------------------------------------------------
     let any_decode = sampled.iter().any(|s| !s.req.skip_decode);
     if any_decode {
+        if keep_resident {
+            let free_gib = ctx.free_vram() as f64 / (1024.0 * 1024.0 * 1024.0);
+            if free_gib < 12.0 {
+                if let Some(cached) = dit_cache.as_mut() {
+                    if let Err(e) = cached.park_if_resident(ctx, "Phase 3 VAE Decode") {
+                        println!(
+                            "[Resident] Pinned RAM park unavailable ({}) -> dropping cached DiT before Phase 3",
+                            e
+                        );
+                        *dit_cache = None;
+                    }
+                }
+            }
+        }
         let t_p3 = Instant::now();
         let t_vdec_l = Instant::now();
         let any_vae_int8 = sampled.iter().any(|s| !s.req.skip_decode && s.req.video_vae_int8);
-        let vvae_dec = VideoVae::load_with_opts(&ctx, &mut ring, &models.video_vae_path, false, true, any_vae_int8)?;
-        let avae_dec = AudioVae::load(&ctx, &mut ring, &models.audio_vae_path, false)?;
+        let vvae_dec = VideoVae::load_with_opts(ctx, ring, &models.video_vae_path, false, true, any_vae_int8)?;
+        let avae_dec = AudioVae::load(ctx, ring, &models.audio_vae_path, false)?;
         println!(
             "[Phase 3] Loaded Video VAE (dec{}) + Audio VAE (dec) in {:.3}s",
             if any_vae_int8 { ", INT8-W8A8 ready" } else { ", FP16" },
             t_vdec_l.elapsed().as_secs_f64()
         );
         for s in &sampled {
-            decode_and_export_cut(&ctx, &vvae_dec, &avae_dec, s)?;
+            decode_and_export_cut(ctx, &vvae_dec, &avae_dec, s)?;
         }
+        drop(vvae_dec);
+        drop(avae_dec);
         println!("[Phase 3] Done in {:.3}s", t_p3.elapsed().as_secs_f64());
+
+        // Restore DiT back to GPU VRAM immediately after Phase 3 so it sits hot for the next job!
+        if keep_resident {
+            if let Some(cached) = dit_cache.as_mut() {
+                if cached.parked.is_some() {
+                    let bytes = cached.parked.as_ref().map(|p| p.bytes).unwrap_or(0);
+                    let dt = cached.ensure_on_gpu(ctx)?;
+                    println!(
+                        "[Resident] Restored DiT arena ({:.2} GiB) to GPU VRAM in {:.3}s (ready for next cut)",
+                        bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        dt
+                    );
+                }
+            }
+        }
     }
 
     println!(

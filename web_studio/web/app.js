@@ -19,6 +19,7 @@ const state = {
   jobTimer: null,
   planTimer: null,
   enhancer: null,
+  worker: { alive: false, gpu_pci_bus: null, loaded_model: null },
   enhDraftPrompts: {},
   enhancedSourceKey: null,
 };
@@ -153,8 +154,58 @@ function populateSystemUI() {
     refreshEnhancerStatusBadge();
   }
 
+  const savedKeep = localStorage.getItem("h3rust_keep_model");
+  $("keepModelCheck").checked =
+    savedKeep !== null ? savedKeep === "1" : !!(sys.worker && sys.worker.alive);
+  if (sys.worker && sys.worker.alive) {
+    $("keepModelCheck").checked = true;
+  }
+  updateWorkerResidencyUI(sys.worker || { alive: false, gpu_pci_bus: null, loaded_model: null });
+
   if (sys.running_job_id) {
     startJobPolling(sys.running_job_id);
+  }
+}
+
+function updateWorkerResidencyUI(worker) {
+  state.worker = worker || { alive: false, gpu_pci_bus: null, loaded_model: null };
+  const wrap = $("keepModelWrap");
+  const dot = $("workerResidencyDot");
+  if (!wrap || !dot) return;
+  if (state.worker.alive) {
+    const bus = state.worker.gpu_pci_bus || "auto";
+    const mdl = state.worker.loaded_model || "MiniMax H3";
+    wrap.classList.add("resident");
+    dot.classList.remove("hidden");
+    dot.title = `常駐中: GPU PCI ${bus} (${mdl})`;
+    wrap.title = `現在 GPU PCI ${bus} に ${mdl} を常駐中。OFFにするかGPUを切り替えると即アンロードします。`;
+  } else {
+    wrap.classList.remove("resident");
+    dot.classList.add("hidden");
+    wrap.title =
+      "ONのときは生成後もDiTモデル（＋LoRA）をGPUに維持し、次回以降の再読み込みを省きます。OFFにするかGPUを切り替えると即座にアンロードします。";
+  }
+}
+
+async function unloadResidentWorker(reasonText = null) {
+  try {
+    const res = await api("/api/worker/unload", { method: "POST" });
+    updateWorkerResidencyUI(res.worker);
+    if (res.gpus) {
+      const selectedBus = $("gpuSelect").value;
+      renderGpuSelect(res.gpus);
+      if (selectedBus && [...$("gpuSelect").options].some((o) => o.value === selectedBus)) {
+        $("gpuSelect").value = selectedBus;
+      }
+    }
+    if (res.unloaded) {
+      const busLabel = res.was_gpu ? ` (GPU PCI ${res.was_gpu})` : "";
+      showToast(reasonText ? `${reasonText}${busLabel}` : `モデルをアンロードしました${busLabel}`);
+    }
+    return true;
+  } catch (e) {
+    showToast(`アンロード失敗: ${e.message}`, 4500);
+    return false;
   }
 }
 
@@ -903,6 +954,7 @@ function collectRequestPayload() {
     param_mode: state.paramMode,
     priority: priorityEl ? priorityEl.value : "balanced",
     audio_mode: $("audioModeSelect").value || "auto",
+    keep_model: $("keepModelCheck").checked,
     assets: state.assets,
     link_source: state.linkSource,
     manual_params: {
@@ -1006,6 +1058,15 @@ function startJobPolling(jobId) {
         $("btnGenerate").disabled = false;
         $("btnCancelJob").classList.add("hidden");
         await loadProjects(j.project_id);
+        try {
+          const g = await api("/api/gpus");
+          const curBus = $("gpuSelect").value;
+          renderGpuSelect(g.gpus || []);
+          if (curBus && [...$("gpuSelect").options].some((o) => o.value === curBus)) {
+            $("gpuSelect").value = curBus;
+          }
+          updateWorkerResidencyUI(g.worker);
+        } catch {}
         if (j.status === "done" && state.project) {
           const take = state.project.takes.find((t) => t.id === j.take_id);
           if (take) playTake(take);
@@ -1392,8 +1453,28 @@ function bindEvents() {
 
   $("btnRefreshGpu").addEventListener("click", async () => {
     const d = await api("/api/gpus");
+    const curBus = $("gpuSelect").value;
     renderGpuSelect(d.gpus || []);
+    if (curBus && [...$("gpuSelect").options].some((o) => o.value === curBus)) {
+      $("gpuSelect").value = curBus;
+    }
+    updateWorkerResidencyUI(d.worker);
     showToast("GPU 状況を更新しました");
+  });
+
+  $("gpuSelect").addEventListener("change", async () => {
+    const nextBus = $("gpuSelect").value;
+    if (state.worker && state.worker.alive && state.worker.gpu_pci_bus !== nextBus) {
+      await unloadResidentWorker("GPU を切り替えたため前のモデルをアンロードしました");
+    }
+  });
+
+  $("keepModelCheck").addEventListener("change", async () => {
+    const keep = $("keepModelCheck").checked;
+    localStorage.setItem("h3rust_keep_model", keep ? "1" : "0");
+    if (!keep && state.worker && state.worker.alive) {
+      await unloadResidentWorker("モデル維持を OFF にしたためアンロードしました");
+    }
   });
 
   $("btnAddCut").addEventListener("click", async () => {

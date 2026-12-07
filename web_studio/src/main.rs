@@ -138,8 +138,28 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let gpus = detect_gpus(&state.cfg);
             let mut m = JsonValue::obj();
             m.insert("gpus".into(), JsonValue::Array(gpus.iter().map(|g| g.to_json()).collect()));
+            m.insert("worker".into(), state.jobs.worker_status_json());
             send_json(&mut stream, 200, &JsonValue::from_obj(m));
         }
+        ("GET", ["api", "worker", "status"]) => {
+            send_json(&mut stream, 200, &state.jobs.worker_status_json());
+        }
+        ("POST", ["api", "worker", "unload"]) => match state.jobs.unload_worker() {
+            Ok((unloaded, was_gpu)) => {
+                let gpus = detect_gpus(&state.cfg);
+                let mut m = JsonValue::obj();
+                m.insert("ok".into(), JsonValue::Bool(true));
+                m.insert("unloaded".into(), JsonValue::Bool(unloaded));
+                m.insert(
+                    "was_gpu".into(),
+                    was_gpu.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+                );
+                m.insert("worker".into(), state.jobs.worker_status_json());
+                m.insert("gpus".into(), JsonValue::Array(gpus.iter().map(|g| g.to_json()).collect()));
+                send_json(&mut stream, 200, &JsonValue::from_obj(m));
+            }
+            Err(e) => send_error(&mut stream, 409, &e),
+        },
         ("GET", ["api", "projects"]) => handle_list_projects(&mut stream, &state),
         ("POST", ["api", "projects"]) => handle_create_project(&mut stream, &req, &state),
         ("GET", ["api", "projects", pid]) => handle_get_project(&mut stream, pid, &state),
@@ -223,6 +243,7 @@ fn handle_system(stream: &mut TcpStream, state: &AppState) {
     m.insert("models".into(), inv.to_json());
     m.insert("system_prompts".into(), system_prompt_presets_json());
     m.insert("enhancer".into(), EnhancerConfig::load(&state.cfg).to_public_json());
+    m.insert("worker".into(), state.jobs.worker_status_json());
     m.insert(
         "running_job_id".into(),
         state
@@ -805,6 +826,7 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
         (take, plan, out_prefix, cancel_file)
     };
 
+    let keep_model = body.get_bool("keep_model").unwrap_or(false);
     match state.jobs.spawn_generation(
         Arc::clone(&state.cfg),
         Arc::clone(&state.store),
@@ -813,6 +835,9 @@ fn handle_generate(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: 
         plan.args.clone(),
         out_prefix,
         cancel_file,
+        take.gpu_pci_bus.clone(),
+        plan.model.clone(),
+        keep_model,
     ) {
         Ok(job_id) => {
             let mut m = JsonValue::obj();

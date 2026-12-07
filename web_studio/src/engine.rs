@@ -3,12 +3,13 @@ use crate::json::JsonValue;
 use crate::store::{ProjectData, ProjectStore, TakeRecord};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct GpuInfo {
@@ -844,14 +845,207 @@ impl JobState {
     }
 }
 
+enum WorkerLine {
+    Stdout(String),
+    Stderr(String),
+    Eof,
+}
+
+#[derive(Clone, Default)]
+pub struct WorkerStatus {
+    pub alive: bool,
+    pub gpu_pci_bus: Option<String>,
+    pub loaded_model: Option<String>,
+}
+
+impl WorkerStatus {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("alive".into(), JsonValue::Bool(self.alive));
+        m.insert(
+            "gpu_pci_bus".into(),
+            self.gpu_pci_bus.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "loaded_model".into(),
+            self.loaded_model.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        JsonValue::from_obj(m)
+    }
+}
+
+struct PersistentWorker {
+    gpu_pci_bus: String,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    line_rx: Receiver<WorkerLine>,
+}
+
+impl PersistentWorker {
+    fn spawn(cfg: &AppConfig, gpu_pci_bus: &str) -> Result<Self, String> {
+        let mut cmd = Command::new(&cfg.h3rust_exe);
+        cmd.arg("worker");
+        if !gpu_pci_bus.trim().is_empty() {
+            cmd.args(["--pci-bus", gpu_pci_bus.trim()]);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(ref mdir) = cfg.models_dir {
+            cmd.env("H3_MODELS_DIR", mdir);
+        }
+        if let Some(parent) = cfg.h3rust_exe.parent() {
+            cmd.current_dir(parent);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("h3rust.exe worker 起動失敗: {}", e))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "worker stdin unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "worker stdout unavailable".to_string())?;
+        let stderr = child.stderr.take();
+
+        let (tx, rx) = mpsc::channel::<WorkerLine>();
+        let tx_out = tx.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if tx_out.send(WorkerLine::Stdout(line)).is_err() {
+                    break;
+                }
+            }
+            let _ = tx_out.send(WorkerLine::Eof);
+        });
+        if let Some(se) = stderr {
+            thread::spawn(move || {
+                let reader = BufReader::new(se);
+                for line in reader.lines().map_while(Result::ok) {
+                    if tx.send(WorkerLine::Stderr(line)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // Wait for @@H3_WORKER_READY handshake
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut err_lines: Vec<String> = Vec::new();
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("h3rust.exe worker の起動がタイムアウトしました".to_string());
+            }
+            match rx.recv_timeout(rem) {
+                Ok(WorkerLine::Stdout(line)) => {
+                    if line.starts_with("@@H3_WORKER_READY") {
+                        break;
+                    }
+                }
+                Ok(WorkerLine::Stderr(line)) => {
+                    err_lines.push(line);
+                }
+                Ok(WorkerLine::Eof) | Err(_) => {
+                    let _ = child.wait();
+                    let detail = if err_lines.is_empty() {
+                        "worker プロセスが起動直後に終了しました".to_string()
+                    } else {
+                        err_lines.join(" | ")
+                    };
+                    return Err(format!("h3rust.exe worker 起動失敗: {}", detail));
+                }
+            }
+        }
+
+        Ok(Self {
+            gpu_pci_bus: gpu_pci_bus.to_string(),
+            child,
+            stdin: Some(stdin),
+            line_rx: rx,
+        })
+    }
+
+    fn is_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)) | Err(_))
+    }
+
+    fn shutdown(mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "QUIT");
+            let _ = stdin.flush();
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for PersistentWorker {
+    fn drop(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "QUIT");
+            let _ = stdin.flush();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 pub struct JobManager {
     pub jobs: Mutex<HashMap<String, JobState>>,
+    worker: Mutex<Option<PersistentWorker>>,
+    worker_meta: Mutex<WorkerStatus>,
 }
 
 impl JobManager {
     pub fn new() -> Self {
         Self {
             jobs: Mutex::new(HashMap::new()),
+            worker: Mutex::new(None),
+            worker_meta: Mutex::new(WorkerStatus::default()),
+        }
+    }
+
+    pub fn worker_status_json(&self) -> JsonValue {
+        self.worker_meta.lock().unwrap().to_json()
+    }
+
+    pub fn unload_worker(&self) -> Result<(bool, Option<String>), String> {
+        if self.has_running_job().is_some() {
+            return Err("生成ジョブ実行中はアンロードできません（先にキャンセルしてください）".to_string());
+        }
+        let old = self.worker.lock().unwrap().take();
+        *self.worker_meta.lock().unwrap() = WorkerStatus::default();
+        if let Some(w) = old {
+            let was_gpu = if w.gpu_pci_bus.is_empty() {
+                None
+            } else {
+                Some(w.gpu_pci_bus.clone())
+            };
+            w.shutdown();
+            Ok((true, was_gpu))
+        } else {
+            Ok((false, None))
         }
     }
 
@@ -891,6 +1085,7 @@ impl JobManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_generation(
         self: &Arc<Self>,
         cfg: Arc<AppConfig>,
@@ -900,6 +1095,9 @@ impl JobManager {
         args: Vec<String>,
         out_prefix: PathBuf,
         cancel_file: PathBuf,
+        gpu_pci_bus: String,
+        model_label: String,
+        keep_model: bool,
     ) -> Result<String, String> {
         if !cfg.h3rust_exe.is_file() {
             return Err(format!(
@@ -918,7 +1116,11 @@ impl JobManager {
                     project_id: project_id.clone(),
                     take_id: take_id.clone(),
                     status: "running".to_string(),
-                    phase: "h3rust.exe 起動中...".to_string(),
+                    phase: if keep_model {
+                        "常駐ワーカーへジョブ送信中...".to_string()
+                    } else {
+                        "h3rust.exe 起動中...".to_string()
+                    },
                     progress_pct: 2,
                     elapsed_sec: 0.0,
                     logs: vec![format!("> {} {}", cfg.h3rust_exe.display(), args.join(" "))],
@@ -932,6 +1134,37 @@ impl JobManager {
         let jid = job_id.clone();
         thread::spawn(move || {
             let t0 = Instant::now();
+            if keep_model {
+                mgr.run_on_persistent_worker(
+                    &cfg,
+                    &store,
+                    &jid,
+                    &project_id,
+                    &take_id,
+                    &args,
+                    &out_prefix,
+                    &cancel_file,
+                    &gpu_pci_bus,
+                    &model_label,
+                    t0,
+                );
+                return;
+            }
+
+            // Non-resident mode: ensure any previously held worker is unloaded first to free VRAM
+            if let Some(old) = mgr.worker.lock().unwrap().take() {
+                *mgr.worker_meta.lock().unwrap() = WorkerStatus::default();
+                mgr.push_log(
+                    &jid,
+                    format!(
+                        "[Resident] モデル維持OFFのため常駐ワーカー (PCI {}) をアンロード中...",
+                        old.gpu_pci_bus
+                    ),
+                    t0.elapsed().as_secs_f64(),
+                );
+                old.shutdown();
+            }
+
             let mut cmd = Command::new(&cfg.h3rust_exe);
             cmd.args(&args)
                 .stdout(Stdio::piped())
@@ -1028,6 +1261,189 @@ impl JobManager {
         Ok(job_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_on_persistent_worker(
+        &self,
+        cfg: &AppConfig,
+        store: &Arc<Mutex<ProjectStore>>,
+        jid: &str,
+        project_id: &str,
+        take_id: &str,
+        args: &[String],
+        out_prefix: &Path,
+        cancel_file: &Path,
+        gpu_pci_bus: &str,
+        model_label: &str,
+        t0: Instant,
+    ) {
+        let mut worker_guard = self.worker.lock().unwrap();
+
+        // Check if existing worker is on a different GPU or exited unexpectedly
+        let need_replace = match worker_guard.as_mut() {
+            Some(w) => w.gpu_pci_bus != gpu_pci_bus || w.is_exited(),
+            None => false,
+        };
+        if need_replace {
+            if let Some(old) = worker_guard.take() {
+                *self.worker_meta.lock().unwrap() = WorkerStatus::default();
+                if old.gpu_pci_bus != gpu_pci_bus {
+                    self.push_log(
+                        jid,
+                        format!(
+                            "[Resident] GPU 切替 (PCI {} -> PCI {}) のため前のモデルをアンロードしました",
+                            old.gpu_pci_bus, gpu_pci_bus
+                        ),
+                        t0.elapsed().as_secs_f64(),
+                    );
+                }
+                old.shutdown();
+            }
+        }
+
+        if worker_guard.is_none() {
+            self.push_log(
+                jid,
+                format!(
+                    "[Resident] 常駐ワーカーを起動中 (GPU PCI {})...",
+                    if gpu_pci_bus.is_empty() { "auto" } else { gpu_pci_bus }
+                ),
+                t0.elapsed().as_secs_f64(),
+            );
+            match PersistentWorker::spawn(cfg, gpu_pci_bus) {
+                Ok(w) => {
+                    *self.worker_meta.lock().unwrap() = WorkerStatus {
+                        alive: true,
+                        gpu_pci_bus: if gpu_pci_bus.is_empty() {
+                            None
+                        } else {
+                            Some(gpu_pci_bus.to_string())
+                        },
+                        loaded_model: Some(model_label.to_string()),
+                    };
+                    *worker_guard = Some(w);
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(cancel_file);
+                    self.finish_job(
+                        store,
+                        jid,
+                        project_id,
+                        take_id,
+                        "failed",
+                        Some(e),
+                        t0.elapsed().as_secs_f64(),
+                        cfg,
+                        out_prefix,
+                    );
+                    return;
+                }
+            }
+        }
+
+        let args_json = JsonValue::Array(args.iter().cloned().map(JsonValue::Str).collect()).to_json_string();
+        let send_res = {
+            let w = worker_guard.as_mut().unwrap();
+            match w.stdin.as_mut() {
+                Some(sin) => writeln!(sin, "RUN {}", args_json).and_then(|_| sin.flush()),
+                None => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "worker stdin closed")),
+            }
+        };
+        if let Err(e) = send_res {
+            if let Some(dead) = worker_guard.take() {
+                dead.shutdown();
+            }
+            *self.worker_meta.lock().unwrap() = WorkerStatus::default();
+            let _ = fs::remove_file(cancel_file);
+            self.finish_job(
+                store,
+                jid,
+                project_id,
+                take_id,
+                "failed",
+                Some(format!("常駐ワーカーへの送信失敗: {}", e)),
+                t0.elapsed().as_secs_f64(),
+                cfg,
+                out_prefix,
+            );
+            return;
+        }
+
+        // Stream stdout/stderr lines until @@H3_JOB_DONE
+        let mut final_status;
+        let mut final_err: Option<String> = None;
+        let mut worker_died = false;
+        {
+            let w = worker_guard.as_ref().unwrap();
+            loop {
+                match w.line_rx.recv() {
+                    Ok(WorkerLine::Stdout(line)) => {
+                        if let Some(rest) = line.strip_prefix("@@H3_JOB_DONE ") {
+                            if rest == "ok" {
+                                final_status = "done";
+                            } else if rest == "cancelled" {
+                                final_status = "cancelled";
+                                final_err = Some("ユーザーによりキャンセルされました".to_string());
+                            } else if let Some(emsg) = rest.strip_prefix("err ") {
+                                final_status = "failed";
+                                final_err = Some(emsg.to_string());
+                            } else {
+                                final_status = "failed";
+                                final_err = Some(rest.to_string());
+                            }
+                            break;
+                        }
+                        self.push_log(jid, line, t0.elapsed().as_secs_f64());
+                    }
+                    Ok(WorkerLine::Stderr(line)) => {
+                        self.push_log(jid, format!("[stderr] {}", line), t0.elapsed().as_secs_f64());
+                    }
+                    Ok(WorkerLine::Eof) | Err(_) => {
+                        worker_died = true;
+                        final_status = "failed";
+                        final_err = Some("常駐ワーカーが予期せず終了しました".to_string());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let elapsed = t0.elapsed().as_secs_f64();
+        let was_cancelled = cancel_file.is_file();
+        let _ = fs::remove_file(cancel_file);
+
+        if worker_died {
+            if let Some(dead) = worker_guard.take() {
+                dead.shutdown();
+            }
+            *self.worker_meta.lock().unwrap() = WorkerStatus::default();
+            if was_cancelled {
+                final_status = "cancelled";
+                final_err = Some("ユーザーによりキャンセルされました".to_string());
+            }
+        } else if final_status == "done" {
+            let mut wm = self.worker_meta.lock().unwrap();
+            wm.alive = true;
+            wm.gpu_pci_bus = if gpu_pci_bus.is_empty() {
+                None
+            } else {
+                Some(gpu_pci_bus.to_string())
+            };
+            wm.loaded_model = Some(model_label.to_string());
+        }
+
+        self.finish_job(
+            store,
+            jid,
+            project_id,
+            take_id,
+            final_status,
+            final_err,
+            elapsed,
+            cfg,
+            out_prefix,
+        );
+    }
+
     fn push_log(&self, job_id: &str, line: String, elapsed: f64) {
         let mut guard = self.jobs.lock().unwrap();
         let Some(job) = guard.get_mut(job_id) else {
@@ -1042,8 +1458,11 @@ impl JobManager {
             job.phase = "Phase 1: Qwen3-VL プロンプト処理中...".into();
             job.progress_pct = job.progress_pct.max(15);
         } else if line.contains("[Phase 1] Done") {
-            job.phase = "Phase 2: DiT モデル読み込み中...".into();
+            job.phase = "Phase 2: DiT モデル準備中...".into();
             job.progress_pct = job.progress_pct.max(22);
+        } else if line.contains("Reused resident MiniMax H3 DiT") || line.contains("Restored resident MiniMax H3 DiT") {
+            job.phase = "Phase 2: 常駐 DiT モデルを再利用中...".into();
+            job.progress_pct = job.progress_pct.max(25);
         } else if line.contains("Sampling ") {
             job.phase = "Phase 2: DiT サンプリング開始...".into();
             job.progress_pct = job.progress_pct.max(28);
