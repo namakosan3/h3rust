@@ -85,6 +85,8 @@ pub struct EnhancerConfig {
     pub api_key: String,
     pub send_vision: bool,
     pub temperature: f64,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u32>,
     pub default_style: String,
     /// Optional per-style user overrides (style_key -> custom system prompt text)
     pub custom_system_prompts: BTreeMap<String, String>,
@@ -100,6 +102,8 @@ impl EnhancerConfig {
             api_key: cfg.enhancer_api_key.clone(),
             send_vision: cfg.enhancer_vision,
             temperature: 0.4,
+            top_p: None,
+            top_k: None,
             default_style: "h3_enhance".to_string(),
             custom_system_prompts: BTreeMap::new(),
         };
@@ -130,6 +134,16 @@ impl EnhancerConfig {
                 }
                 if let Some(t) = v.get_f64("temperature") {
                     c.temperature = t.clamp(0.0, 1.5);
+                }
+                if let Some(p) = v.get_f64("top_p") {
+                    c.top_p = if p > 0.0 { Some(p.clamp(0.01, 1.0)) } else { None };
+                }
+                if let Some(k) = v.get_f64("top_k") {
+                    c.top_k = if k >= 1.0 {
+                        Some((k.round() as u32).clamp(1, 1000))
+                    } else {
+                        None
+                    };
                 }
                 if let Some(s) = v.get_str("default_style") {
                     if !s.is_empty() {
@@ -173,6 +187,16 @@ impl EnhancerConfig {
         m.insert("api_key".into(), JsonValue::Str(self.api_key.clone()));
         m.insert("send_vision".into(), JsonValue::Bool(self.send_vision));
         m.insert("temperature".into(), JsonValue::Number(self.temperature));
+        m.insert(
+            "top_p".into(),
+            self.top_p.map(JsonValue::Number).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "top_k".into(),
+            self.top_k
+                .map(|k| JsonValue::Number(k as f64))
+                .unwrap_or(JsonValue::Null),
+        );
         m.insert("default_style".into(), JsonValue::Str(self.default_style.clone()));
         let mut csp = JsonValue::obj();
         for (k, v) in &self.custom_system_prompts {
@@ -195,6 +219,16 @@ impl EnhancerConfig {
         m.insert("has_api_key".into(), JsonValue::Bool(!self.api_key.trim().is_empty()));
         m.insert("send_vision".into(), JsonValue::Bool(self.send_vision));
         m.insert("temperature".into(), JsonValue::Number(self.temperature));
+        m.insert(
+            "top_p".into(),
+            self.top_p.map(JsonValue::Number).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "top_k".into(),
+            self.top_k
+                .map(|k| JsonValue::Number(k as f64))
+                .unwrap_or(JsonValue::Null),
+        );
         m.insert("default_style".into(), JsonValue::Str(self.default_style.clone()));
         let mut csp = JsonValue::obj();
         for (k, v) in &self.custom_system_prompts {
@@ -458,6 +492,12 @@ fn call_llm_text(
 
             let mut gcfg = JsonValue::obj();
             gcfg.insert("temperature".into(), JsonValue::Number(ecfg.temperature));
+            if let Some(p) = ecfg.top_p {
+                gcfg.insert("topP".into(), JsonValue::Number(p));
+            }
+            if let Some(k) = ecfg.top_k {
+                gcfg.insert("topK".into(), JsonValue::Number(k as f64));
+            }
 
             let mut root = JsonValue::obj();
             root.insert("system_instruction".into(), JsonValue::from_obj(sys_inst));
@@ -523,6 +563,12 @@ fn call_llm_text(
             root.insert("model".into(), JsonValue::Str(model.to_string()));
             root.insert("max_tokens".into(), JsonValue::Number(1024.0));
             root.insert("temperature".into(), JsonValue::Number(ecfg.temperature));
+            if let Some(p) = ecfg.top_p {
+                root.insert("top_p".into(), JsonValue::Number(p));
+            }
+            if let Some(k) = ecfg.top_k {
+                root.insert("top_k".into(), JsonValue::Number(k as f64));
+            }
             root.insert("system".into(), JsonValue::Str(sys_prompt.to_string()));
             root.insert("messages".into(), JsonValue::Array(vec![JsonValue::from_obj(msg)]));
 
@@ -597,6 +643,12 @@ fn call_llm_text(
             let mut root = JsonValue::obj();
             root.insert("model".into(), JsonValue::Str(model.clone()));
             root.insert("temperature".into(), JsonValue::Number(ecfg.temperature));
+            if let Some(p) = ecfg.top_p {
+                root.insert("top_p".into(), JsonValue::Number(p));
+            }
+            if let Some(k) = ecfg.top_k {
+                root.insert("top_k".into(), JsonValue::Number(k as f64));
+            }
             root.insert(
                 "messages".into(),
                 JsonValue::Array(vec![JsonValue::from_obj(sys_m), JsonValue::from_obj(usr_m)]),

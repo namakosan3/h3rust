@@ -186,6 +186,8 @@ function populateEnhancerForm(ec) {
   $("enhApiUrl").value = ec.api_url || "";
   $("enhModel").value = ec.model || "";
   $("enhTemp").value = ec.temperature !== undefined ? ec.temperature : 0.4;
+  $("enhTopP").value = ec.top_p !== undefined && ec.top_p !== null ? ec.top_p : "";
+  $("enhTopK").value = ec.top_k !== undefined && ec.top_k !== null ? ec.top_k : "";
   $("enhVision").checked = !!ec.send_vision;
   $("enhDefaultOn").checked = !!ec.enabled_by_default;
   $("enhDefaultStyle").value = ec.default_style || "h3_enhance";
@@ -1287,12 +1289,19 @@ function bindEvents() {
   const readEnhForm = () => {
     const curKey = $("enhEditStyleSelect").value;
     state.enhDraftPrompts[curKey] = $("enhSysPromptEditor").value;
+    const rawTemp = parseFloat($("enhTemp").value);
+    const rawTopP = $("enhTopP").value.trim();
+    const rawTopK = $("enhTopK").value.trim();
+    const parsedTopP = rawTopP === "" ? null : parseFloat(rawTopP);
+    const parsedTopK = rawTopK === "" ? null : parseInt(rawTopK, 10);
     return {
       provider: $("enhProvider").value,
       api_url: $("enhApiUrl").value.trim(),
       model: $("enhModel").value.trim(),
       api_key: $("enhApiKey").value.trim(),
-      temperature: parseFloat($("enhTemp").value) || 0.4,
+      temperature: Number.isFinite(rawTemp) ? rawTemp : 0.4,
+      top_p: Number.isFinite(parsedTopP) ? parsedTopP : null,
+      top_k: Number.isFinite(parsedTopK) ? parsedTopK : null,
       send_vision: $("enhVision").checked,
       enabled_by_default: $("enhDefaultOn").checked,
       default_style: $("enhDefaultStyle").value || "h3_enhance",

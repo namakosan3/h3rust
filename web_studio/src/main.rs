@@ -1081,6 +1081,24 @@ fn build_enhancer_cfg_override(base: &EnhancerConfig, body: &JsonValue) -> Enhan
     if let Some(t) = body.get_f64("temperature") {
         c.temperature = t.clamp(0.0, 1.5);
     }
+    if let Some(val) = body.get("top_p") {
+        if matches!(val, JsonValue::Null) {
+            c.top_p = None;
+        } else if let Some(p) = val.as_f64() {
+            c.top_p = if p > 0.0 { Some(p.clamp(0.01, 1.0)) } else { None };
+        }
+    }
+    if let Some(val) = body.get("top_k") {
+        if matches!(val, JsonValue::Null) {
+            c.top_k = None;
+        } else if let Some(k) = val.as_f64() {
+            c.top_k = if k >= 1.0 {
+                Some((k.round() as u32).clamp(1, 1000))
+            } else {
+                None
+            };
+        }
+    }
     if let Some(s) = body.get_str("default_style").filter(|s| !s.is_empty()) {
         c.default_style = s.to_string();
     }
