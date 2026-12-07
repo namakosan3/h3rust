@@ -365,12 +365,19 @@ function renderCuts() {
       selectCut(c);
     });
     div.querySelector('[data-act="edit"]').addEventListener("click", async () => {
-      const newNumRaw = prompt("新しいカット番号を入力してください（飛番OK）:", String(c.number));
-      if (newNumRaw === null) return;
-      const newNum = parseInt(newNumRaw, 10);
-      if (Number.isNaN(newNum)) return showToast("数値を入力してください");
-      const newName = prompt("カット名を入力してください:", c.name || `Cut ${newNum}`);
-      if (newName === null) return;
+      const vals = await showInputDialog({
+        title: "カット番号・カット名の編集",
+        message: `カット #${c.number} の設定を変更します（飛番OK）。`,
+        fields: [
+          { key: "number", label: "カット番号", type: "number", value: String(c.number) },
+          { key: "name", label: "カット名", type: "text", value: c.name || `Cut ${c.number}` },
+        ],
+        confirmText: "変更を保存",
+      });
+      if (!vals) return;
+      const newNum = parseInt(vals.number, 10);
+      if (Number.isNaN(newNum)) return showToast("カット番号は数値を入力してください");
+      const newName = vals.name.trim() || `Cut ${newNum}`;
       await api(`/api/projects/${state.project.id}/cuts/${c.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -384,7 +391,14 @@ function renderCuts() {
       showToast(`カット番号を #${newNum} に変更しました`);
     });
     div.querySelector('[data-act="del"]').addEventListener("click", async () => {
-      if (!confirm(`カット #${c.number} (${c.name}) を一覧から削除しますか？（生成済み履歴は残ります）`)) return;
+      const ok = await showConfirmDialog({
+        title: "カットを一覧から削除",
+        message: `カット #${c.number}（${c.name || `Cut ${c.number}`}）を一覧から削除しますか？`,
+        detail: "※ 生成済み履歴（動画ファイル）は削除されず残ります。",
+        confirmText: "削除する",
+        danger: true,
+      });
+      if (!ok) return;
       await api(`/api/projects/${state.project.id}/cuts/${c.id}`, { method: "DELETE" });
       if (state.selectedCutId === c.id) state.selectedCutId = null;
       await loadProject(state.project.id);
@@ -1122,15 +1136,136 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+let activeAppDialog = null;
+
+function openAppDialog(opts) {
+  return new Promise((resolve) => {
+    if (activeAppDialog) {
+      activeAppDialog.finish(null);
+    }
+    const modal = $("appDialogModal");
+    $("appDialogTitle").textContent = opts.title || "確認";
+    $("appDialogMessage").textContent = opts.message || "";
+
+    const detailEl = $("appDialogDetail");
+    if (opts.detail) {
+      detailEl.textContent = opts.detail;
+      detailEl.classList.remove("hidden");
+    } else {
+      detailEl.textContent = "";
+      detailEl.classList.add("hidden");
+    }
+
+    const listEl = $("appDialogList");
+    listEl.innerHTML = "";
+    if (opts.items && opts.items.length) {
+      for (const item of opts.items) {
+        const li = document.createElement("li");
+        li.textContent = item;
+        listEl.appendChild(li);
+      }
+      listEl.classList.remove("hidden");
+    } else {
+      listEl.classList.add("hidden");
+    }
+
+    const fieldsEl = $("appDialogFields");
+    fieldsEl.innerHTML = "";
+    const inputMap = {};
+    if (opts.fields && opts.fields.length) {
+      for (const f of opts.fields) {
+        const wrap = document.createElement("div");
+        wrap.className = "field";
+        wrap.style.marginBottom = "0";
+        const lbl = document.createElement("label");
+        lbl.textContent = f.label || f.key;
+        const inp = document.createElement("input");
+        inp.type = f.type || "text";
+        inp.value = f.value != null ? String(f.value) : "";
+        if (f.placeholder) inp.placeholder = f.placeholder;
+        wrap.appendChild(lbl);
+        wrap.appendChild(inp);
+        fieldsEl.appendChild(wrap);
+        inputMap[f.key] = inp;
+      }
+      fieldsEl.classList.remove("hidden");
+    } else {
+      fieldsEl.classList.add("hidden");
+    }
+
+    const btnCancel = $("btnAppDialogCancel");
+    const btnConfirm = $("btnAppDialogConfirm");
+    btnCancel.textContent = opts.cancelText || "キャンセル";
+    btnConfirm.textContent = opts.confirmText || "OK";
+    btnConfirm.className = opts.danger ? "btn btn-sm btn-danger" : "btn btn-sm btn-primary";
+
+    const finish = (accepted) => {
+      if (!activeAppDialog) return;
+      activeAppDialog = null;
+      modal.classList.add("hidden");
+      if (!accepted) {
+        resolve(opts.mode === "confirm" ? false : null);
+      } else if (opts.mode === "confirm") {
+        resolve(true);
+      } else {
+        const out = {};
+        for (const [k, inp] of Object.entries(inputMap)) {
+          out[k] = inp.value;
+        }
+        resolve(out);
+      }
+    };
+
+    activeAppDialog = { finish, mode: opts.mode };
+    modal.classList.remove("hidden");
+
+    const firstInput = Object.values(inputMap)[0];
+    if (firstInput) {
+      firstInput.focus();
+      firstInput.select();
+    } else if (opts.danger) {
+      btnCancel.focus();
+    } else {
+      btnConfirm.focus();
+    }
+  });
+}
+
+function showConfirmDialog(opts) {
+  return openAppDialog({ ...opts, mode: "confirm" });
+}
+
+function showInputDialog(opts) {
+  return openAppDialog({ ...opts, mode: "input" });
+}
+
 function bindEvents() {
+  $("btnAppDialogCancel").addEventListener("click", () => activeAppDialog && activeAppDialog.finish(false));
+  $("btnCloseAppDialog").addEventListener("click", () => activeAppDialog && activeAppDialog.finish(false));
+  $("btnAppDialogConfirm").addEventListener("click", () => activeAppDialog && activeAppDialog.finish(true));
+  $("appDialogModal").addEventListener("click", (e) => {
+    if (e.target === $("appDialogModal") && activeAppDialog) activeAppDialog.finish(false);
+  });
+  $("appDialogFields").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && activeAppDialog) {
+      e.preventDefault();
+      activeAppDialog.finish(true);
+    }
+  });
+
   $("projectSelect").addEventListener("change", (e) => loadProject(e.target.value));
   $("btnNewProject").addEventListener("click", async () => {
-    const name = prompt("新しいプロジェクト名を入力してください:", "新規アニメプロジェクト");
-    if (!name) return;
+    const vals = await showInputDialog({
+      title: "新規プロジェクト作成",
+      message: "新しいプロジェクト名を入力してください。",
+      fields: [{ key: "name", label: "プロジェクト名", type: "text", value: "新規アニメプロジェクト" }],
+      confirmText: "作成",
+    });
+    if (!vals || !vals.name.trim()) return;
     const p = await api("/api/projects", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name: vals.name.trim() }),
     });
     await loadProjects(p.id);
     showToast(`プロジェクト「${p.name}」を作成しました`);
@@ -1145,12 +1280,20 @@ function bindEvents() {
   $("btnAddCut").addEventListener("click", async () => {
     if (!state.project) return;
     const maxNum = state.project.cuts.reduce((m, c) => Math.max(m, c.number), -1);
-    const numRaw = prompt("追加するカット番号を入力してください（飛番OK）:", String(maxNum + 1));
-    if (numRaw === null) return;
-    const num = parseInt(numRaw, 10);
-    if (Number.isNaN(num)) return showToast("数値を入力してください");
-    const name = prompt("カット名（任意）:", `Cut ${num}`);
-    if (name === null) return;
+    const defaultNum = maxNum + 1;
+    const vals = await showInputDialog({
+      title: "カット追加",
+      message: "追加するカットの番号と名前を入力してください（飛番OK）。",
+      fields: [
+        { key: "number", label: "カット番号", type: "number", value: String(defaultNum) },
+        { key: "name", label: "カット名（任意）", type: "text", value: `Cut ${defaultNum}` },
+      ],
+      confirmText: "追加",
+    });
+    if (!vals) return;
+    const num = parseInt(vals.number, 10);
+    if (Number.isNaN(num)) return showToast("カット番号は数値を入力してください");
+    const name = vals.name.trim() || `Cut ${num}`;
     const cut = await api(`/api/projects/${state.project.id}/cuts`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1625,7 +1768,9 @@ function bindEvents() {
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (!$("promptEditorModal").classList.contains("hidden")) {
+      if (activeAppDialog) {
+        activeAppDialog.finish(false);
+      } else if (!$("promptEditorModal").classList.contains("hidden")) {
         closePromptEditor(true);
       } else if (!$("mediaModal").classList.contains("hidden")) {
         closeMediaModal();
@@ -1653,7 +1798,25 @@ function bindEvents() {
     if (!state.project) return;
     const ids = [...document.querySelectorAll(".hist-check:checked")].map((c) => c.value);
     if (!ids.length) return showToast("削除する履歴を選択してください");
-    if (!confirm(`選択した ${ids.length} 件の履歴を削除しますか？`)) return;
+    const takeById = new Map((state.project.takes || []).map((t) => [t.id, t]));
+    const previewItems = ids.slice(0, 6).map((id) => {
+      const t = takeById.get(id);
+      if (!t) return id;
+      const p = (t.prompt || t.enhanced_prompt || "(プロンプトなし)").replace(/\s+/g, " ").trim();
+      return `Cut #${t.cut_number} (${t.width}x${t.height} ${t.frames}f) — ${p.slice(0, 48)}${p.length > 48 ? "…" : ""}`;
+    });
+    if (ids.length > 6) {
+      previewItems.push(`… ほか ${ids.length - 6} 件`);
+    }
+    const ok = await showConfirmDialog({
+      title: "履歴を削除",
+      message: `選択した ${ids.length} 件の履歴を削除しますか？`,
+      detail: "生成された動画・音声ファイルも削除されます（アップロードした素材は残ります）。この操作は元に戻せません。",
+      items: previewItems,
+      confirmText: `${ids.length} 件を削除`,
+      danger: true,
+    });
+    if (!ok) return;
     const res = await api(`/api/projects/${state.project.id}/takes/delete`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

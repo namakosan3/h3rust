@@ -611,6 +611,26 @@
     </div>
   </div>
 
+  <!-- Unified Confirm / Input Dialog Modal -->
+  <div id="appDialogModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-app-dialog">
+      <div class="modal-head">
+        <span id="appDialogTitle" class="modal-title">確認</span>
+        <button type="button" id="btnCloseAppDialog" class="btn btn-xs">✕</button>
+      </div>
+      <div class="app-dialog-body">
+        <p id="appDialogMessage" class="app-dialog-msg"></p>
+        <p id="appDialogDetail" class="app-dialog-detail hidden"></p>
+        <ul id="appDialogList" class="app-dialog-list hidden"></ul>
+        <div id="appDialogFields" class="app-dialog-fields hidden"></div>
+      </div>
+      <div class="app-dialog-foot">
+        <button type="button" id="btnAppDialogCancel" class="btn btn-sm">キャンセル</button>
+        <button type="button" id="btnAppDialogConfirm" class="btn btn-sm btn-primary">OK</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Media Lightbox Modal -->
   <div id="mediaModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-dialog">
