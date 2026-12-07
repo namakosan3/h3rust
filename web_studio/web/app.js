@@ -88,34 +88,46 @@ function updateDurationDisplay() {
   $("alignedDurationInfo").textContent = `${aligned}f / ${realSec}s`;
 }
 
-function populateSystemUI() {
+function renderEngineStatus() {
   const sys = state.system;
+  if (!sys) return;
   const stEl = $("engineStatus");
   if (sys.h3rust_found) {
-    stEl.textContent = "h3rust.exe 接続OK";
+    stEl.textContent = t("engine_ok");
     stEl.className = "badge badge-ok";
   } else {
-    stEl.textContent = "h3rust.exe 未検出 (.env確認)";
+    stEl.textContent = t("engine_missing");
     stEl.className = "badge badge-err";
   }
+}
 
-  renderGpuSelect(sys.gpus || []);
-
-  // System prompt presets
+function renderSystemPromptOptions() {
+  const sys = state.system;
+  if (!sys) return;
   const spSel = $("sysPromptSelect");
+  const prev = spSel.value;
   spSel.innerHTML = "";
   for (const p of sys.system_prompts || []) {
     const opt = document.createElement("option");
     opt.value = p.id;
-    opt.textContent = p.label;
+    const i18nKey = `sys_preset_${p.id}`;
+    const localized = t(i18nKey);
+    opt.textContent = localized !== i18nKey ? localized : p.label;
     opt.dataset.text = p.text;
     spSel.appendChild(opt);
   }
+  if (prev && [...spSel.options].some((o) => o.value === prev)) {
+    spSel.value = prev;
+  }
+}
 
-  // Manual model & LoRA dropdowns
+function renderManualModelAndLoraOptions() {
+  const sys = state.system;
+  if (!sys) return;
   const mModel = $("mModel");
+  const prevModel = mModel.value;
   const baseModels = [
-    ["auto", "自動選択"],
+    ["auto", t("m_auto")],
     ["ref2va", "ref2va (INT8)"],
     ["ref2va-w6a8", "ref2va-w6a8 (W6A8)"],
     ["fl2va", "fl2va (INT8)"],
@@ -134,15 +146,77 @@ function populateSystemUI() {
     opt.textContent = f;
     mModel.appendChild(opt);
   }
+  if (prevModel && [...mModel.options].some((o) => o.value === prevModel)) {
+    mModel.value = prevModel;
+  }
 
   const mLora = $("mLora");
-  mLora.innerHTML = `<option value="auto">自動選択</option><option value="none">なし</option>`;
+  const prevLora = mLora.value;
+  mLora.innerHTML = `<option value="auto">${escapeHtml(t("m_auto"))}</option><option value="none">${escapeHtml(t("m_none"))}</option>`;
   for (const f of (sys.models && sys.models.lora_files) || []) {
     const opt = document.createElement("option");
     opt.value = f;
     opt.textContent = f;
     mLora.appendChild(opt);
   }
+  if (prevLora && [...mLora.options].some((o) => o.value === prevLora)) {
+    mLora.value = prevLora;
+  }
+}
+
+function renderProjectOptions() {
+  const sel = $("projectSelect");
+  const prev = sel.value;
+  sel.innerHTML = "";
+  for (const p of state.projects || []) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = t("proj_opt_fmt", {
+      name: p.name,
+      cuts: p.cut_count,
+      takes: p.take_count,
+    });
+    sel.appendChild(opt);
+  }
+  if (prev && [...sel.options].some((o) => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+function syncLangMenuUI() {
+  const lang = window.H3I18N ? window.H3I18N.getLang() : "ja";
+  document.querySelectorAll(".lang-option").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.lang === lang);
+  });
+}
+
+function refreshLocalizedUI() {
+  if (window.H3I18N) window.H3I18N.applyDomI18n();
+  syncLangMenuUI();
+  renderEngineStatus();
+  renderSystemPromptOptions();
+  renderManualModelAndLoraOptions();
+  if (state.system && state.system.gpus) {
+    renderGpuSelect(state.system.gpus);
+  }
+  renderProjectOptions();
+  updateWorkerResidencyUI(state.worker);
+  refreshEnhancerStatusBadge();
+  renderCuts();
+  renderRenders();
+  renderHistoryFilter();
+  renderHistory();
+  renderMaterialSlots();
+  updateAdjacentKeyframeButtons();
+  schedulePlanPreview();
+}
+
+function populateSystemUI() {
+  const sys = state.system;
+  renderEngineStatus();
+  renderGpuSelect(sys.gpus || []);
+  renderSystemPromptOptions();
+  renderManualModelAndLoraOptions();
 
   if (sys.enhancer) {
     state.enhancer = sys.enhancer;
@@ -177,13 +251,12 @@ function updateWorkerResidencyUI(worker) {
     const mdl = state.worker.loaded_model || "MiniMax H3";
     wrap.classList.add("resident");
     dot.classList.remove("hidden");
-    dot.title = `常駐中: GPU PCI ${bus} (${mdl})`;
-    wrap.title = `現在 GPU PCI ${bus} に ${mdl} を常駐中。OFFにするかGPUを切り替えると即アンロードします。`;
+    dot.title = t("keep_model_resident_tip", { bus, model: mdl });
+    wrap.title = t("keep_model_resident_tip", { bus, model: mdl });
   } else {
     wrap.classList.remove("resident");
     dot.classList.add("hidden");
-    wrap.title =
-      "ONのときは生成後もDiTモデル（＋LoRA）をGPUに維持し、次回以降の再読み込みを省きます。OFFにするかGPUを切り替えると即座にアンロードします。";
+    wrap.title = t("keep_model_tip");
   }
 }
 
@@ -216,15 +289,15 @@ async function refreshEnhancerStatusBadge() {
   if (ec.provider === "gemini" || ec.provider === "anthropic") {
     const label = ec.provider === "gemini" ? "Gemini" : "Claude";
     if (ec.has_api_key) {
-      el.textContent = `エンハンサー: ${label} 設定済`;
+      el.textContent = t("enh_configured", { label });
       el.className = "badge badge-ok clickable-badge";
     } else {
-      el.textContent = `エンハンサー: ${label} キー未設定`;
+      el.textContent = t("enh_need_key", { label });
       el.className = "badge badge-warn clickable-badge";
     }
     return;
   }
-  el.textContent = "エンハンサー: 接続確認中...";
+  el.textContent = t("enh_checking");
   el.className = "badge badge-muted clickable-badge";
   try {
     const res = await api("/api/enhancer/probe", {
@@ -236,18 +309,18 @@ async function refreshEnhancerStatusBadge() {
     const chosen = ec.model || models[0] || "";
     if (models.length > 0 || chosen) {
       const shortName = chosen.length > 24 ? chosen.slice(0, 22) + "…" : chosen;
-      el.textContent = shortName ? `エンハンサー: 接続OK (${shortName})` : "エンハンサー: 接続OK";
+      el.textContent = t("enh_connected", { model: shortName || "OK" });
       el.className = "badge badge-ok clickable-badge";
     } else {
-      el.textContent = "エンハンサー: 接続OK (モデル未ロード)";
+      el.textContent = t("enh_connected_nomodel");
       el.className = "badge badge-warn clickable-badge";
     }
   } catch {
     if (ec.configured) {
-      el.textContent = "エンハンサー: 未接続";
+      el.textContent = t("enh_disconnected");
       el.className = "badge badge-err clickable-badge";
     } else {
-      el.textContent = "エンハンサー: 未設定";
+      el.textContent = t("enh_unconfigured");
       el.className = "badge badge-muted clickable-badge";
     }
   }
@@ -333,10 +406,19 @@ function renderGpuSelect(gpus) {
   // Pick first idle GPU by default if no previous selection
   let defaultBus = "";
   for (const g of gpus) {
-    const utilStr = g.util_pct !== null && g.util_pct !== undefined ? ` / 使用率${g.util_pct}%` : "";
+    const utilStr =
+      g.util_pct !== null && g.util_pct !== undefined
+        ? t("gpu_util_fmt", { u: g.util_pct })
+        : "";
     const opt = document.createElement("option");
     opt.value = g.pci_bus;
-    opt.textContent = `[PCI ${g.pci_bus}] ${g.name} (空き ${g.free_gib}/${g.total_gib} GiB${utilStr})`;
+    opt.textContent = t("gpu_opt_fmt", {
+      bus: g.pci_bus,
+      name: g.name,
+      free: g.free_gib,
+      total: g.total_gib,
+      util: utilStr,
+    });
     sel.appendChild(opt);
     if (!defaultBus && (g.util_pct === 0 || g.util_pct === null) && g.free_gib >= 14.0) {
       defaultBus = g.pci_bus;
@@ -352,14 +434,8 @@ function renderGpuSelect(gpus) {
 async function loadProjects(selectId = null) {
   const data = await api("/api/projects");
   state.projects = data.projects || [];
+  renderProjectOptions();
   const sel = $("projectSelect");
-  sel.innerHTML = "";
-  for (const p of state.projects) {
-    const opt = document.createElement("option");
-    opt.value = p.id;
-    opt.textContent = `${p.name} (カット:${p.cut_count} / 履歴:${p.take_count})`;
-    sel.appendChild(opt);
-  }
   const target = selectId || (state.project && state.project.id) || (state.projects[0] && state.projects[0].id);
   if (target) {
     sel.value = target;
@@ -396,7 +472,14 @@ function renderCuts() {
     const div = document.createElement("div");
     div.className = "cut-item" + (state.selectedCutId === c.id ? " active" : "");
     const linkInfo = c.link_source
-      ? `<div class="cut-meta">🔗 Cut ${c.link_source.source_cut_number} の ${c.link_source.is_last_frame ? "最終" : c.link_source.point_sec.toFixed(2) + "s"} から接続</div>`
+      ? `<div class="cut-meta">${escapeHtml(
+          t("cut_link_from", {
+            num: c.link_source.source_cut_number,
+            point: c.link_source.is_last_frame
+              ? t("cut_link_last")
+              : c.link_source.point_sec.toFixed(2) + "s",
+          })
+        )}</div>`
       : "";
     div.innerHTML = `
       <div class="cut-item-top">
@@ -405,11 +488,11 @@ function renderCuts() {
           <strong>${escapeHtml(c.name || "Cut " + c.number)}</strong>
         </div>
         <div class="cut-actions">
-          <button class="btn btn-xs" data-act="edit">番号/名</button>
+          <button class="btn btn-xs" data-act="edit">${escapeHtml(t("cut_edit"))}</button>
           <button class="btn btn-xs btn-danger" data-act="del">×</button>
         </div>
       </div>
-      <div class="cut-meta">生成済み: ${takes.length}本</div>
+      <div class="cut-meta">${escapeHtml(t("cut_generated_count", { n: takes.length }))}</div>
       ${linkInfo}
     `;
     div.addEventListener("click", (e) => {
@@ -418,17 +501,17 @@ function renderCuts() {
     });
     div.querySelector('[data-act="edit"]').addEventListener("click", async () => {
       const vals = await showInputDialog({
-        title: "カット番号・カット名の編集",
-        message: `カット #${c.number} の設定を変更します（飛番OK）。`,
+        title: t("dlg_edit_cut_title"),
+        message: t("dlg_edit_cut_msg", { num: c.number }),
         fields: [
-          { key: "number", label: "カット番号", type: "number", value: String(c.number) },
-          { key: "name", label: "カット名", type: "text", value: c.name || `Cut ${c.number}` },
+          { key: "number", label: t("dlg_cut_num_field"), type: "number", value: String(c.number) },
+          { key: "name", label: t("dlg_cut_name_field"), type: "text", value: c.name || `Cut ${c.number}` },
         ],
-        confirmText: "変更を保存",
+        confirmText: t("dlg_save_btn"),
       });
       if (!vals) return;
       const newNum = parseInt(vals.number, 10);
-      if (Number.isNaN(newNum)) return showToast("カット番号は数値を入力してください");
+      if (Number.isNaN(newNum)) return showToast("Cut # must be a number");
       const newName = vals.name.trim() || `Cut ${newNum}`;
       await api(`/api/projects/${state.project.id}/cuts/${c.id}`, {
         method: "PATCH",
@@ -440,14 +523,14 @@ function renderCuts() {
         $("cutNumberInput").value = newNum;
         $("cutNameInput").value = newName;
       }
-      showToast(`カット番号を #${newNum} に変更しました`);
+      showToast(`Cut #${newNum}`);
     });
     div.querySelector('[data-act="del"]').addEventListener("click", async () => {
       const ok = await showConfirmDialog({
-        title: "カットを一覧から削除",
-        message: `カット #${c.number}（${c.name || `Cut ${c.number}`}）を一覧から削除しますか？`,
-        detail: "※ 生成済み履歴（動画ファイル）は削除されず残ります。",
-        confirmText: "削除する",
+        title: t("dlg_del_cut_title"),
+        message: t("dlg_del_cut_msg", { num: c.number, name: c.name || `Cut ${c.number}` }),
+        detail: t("dlg_del_cut_detail"),
+        confirmText: t("dlg_delete_btn"),
         danger: true,
       });
       if (!ok) return;
@@ -478,7 +561,7 @@ function renderRenders() {
   if (!state.project) return;
   const renders = [...(state.project.renders || [])].reverse();
   if (!renders.length) {
-    list.innerHTML = `<div class="hint">まだ連続レンダリングはありません</div>`;
+    list.innerHTML = `<div class="hint">${escapeHtml(t("renders_empty"))}</div>`;
     return;
   }
   for (const r of renders) {
@@ -514,7 +597,7 @@ function renderRenders() {
 function renderHistoryFilter() {
   const sel = $("historyFilterCut");
   const prev = sel.value;
-  sel.innerHTML = `<option value="all">すべてのカット</option>`;
+  sel.innerHTML = `<option value="all">${escapeHtml(t("filter_all_cuts"))}</option>`;
   if (!state.project) return;
   const cuts = [...state.project.cuts].sort((a, b) => a.number - b.number);
   for (const c of cuts) {
@@ -536,7 +619,7 @@ function renderHistory() {
     takes = takes.filter((t) => t.cut_id === filterCut);
   }
   if (!takes.length) {
-    list.innerHTML = `<div class="hint">まだ生成履歴がありません。</div>`;
+    list.innerHTML = `<div class="hint">${escapeHtml(t("history_empty"))}</div>`;
     return;
   }
   for (const t of takes) {
@@ -568,18 +651,18 @@ function renderHistory() {
           <span class="cut-num-badge">#${t.cut_number}</span>
           <span>${escapeHtml(t.cut_name || "Cut " + t.cut_number)}</span>
           <span class="badge ${statusCls}">${t.status}</span>
-          ${isActive ? `<span class="badge badge-ok">採用中</span>` : ""}
-          ${t.enhanced_prompt || t.enhanced_negative_prompt ? `<span class="badge badge-accent">✨強化済</span>` : ""}
+          ${isActive ? `<span class="badge badge-ok">${escapeHtml(window.t("badge_adopted"))}</span>` : ""}
+          ${t.enhanced_prompt || t.enhanced_negative_prompt ? `<span class="badge badge-accent">${escapeHtml(window.t("badge_enhanced"))}</span>` : ""}
         </div>
-        <div class="hist-prompt">${escapeHtml(t.prompt || "(プロンプトなし)")}</div>
+        <div class="hist-prompt">${escapeHtml(t.prompt || "—")}</div>
         <div class="hist-meta">
-          ${fmtDate(t.created_at)} | ${t.resolved_model} | seed:${t.seed} | CFG:${t.cfg} | ${t.aligned_frames}f@${t.fps}fps | ${t.elapsed_sec}s | 素材:${matCount}
+          ${fmtDate(t.created_at)} | ${t.resolved_model} | seed:${t.seed} | CFG:${t.cfg} | ${t.aligned_frames}f@${t.fps}fps | ${t.elapsed_sec}s | ${matCount}
         </div>
         <div class="hist-btns">
-          ${t.status === "done" ? `<button class="btn btn-xs btn-accent" data-act="play">▶ 再生</button>` : ""}
-          <button class="btn btn-xs" data-act="load">↺ 設定を呼び出す</button>
-          ${t.enhanced_prompt || t.enhanced_negative_prompt ? `<button class="btn btn-xs" data-act="show_en">強化結果表示</button>` : ""}
-          ${t.status === "done" && !isActive ? `<button class="btn btn-xs" data-act="adopt">採用</button>` : ""}
+          ${t.status === "done" ? `<button class="btn btn-xs btn-accent" data-act="play">${escapeHtml(window.t("btn_play"))}</button>` : ""}
+          <button class="btn btn-xs" data-act="load">${escapeHtml(window.t("btn_load_take"))}</button>
+          ${t.enhanced_prompt || t.enhanced_negative_prompt ? `<button class="btn btn-xs" data-act="show_en">${escapeHtml(window.t("btn_show_enhanced"))}</button>` : ""}
+          ${t.status === "done" && !isActive ? `<button class="btn btn-xs" data-act="adopt">${escapeHtml(window.t("btn_adopt"))}</button>` : ""}
         </div>
       </div>
     `;
@@ -810,7 +893,7 @@ function renderMaterialSlots() {
     const arr = (isMulti ? ids : ids ? [ids] : []).filter(Boolean);
     if (!arr.length) {
       slotEl.classList.add("empty");
-      slotEl.textContent = "未設定";
+      slotEl.textContent = t("mat_empty");
       return;
     }
     slotEl.classList.remove("empty");
@@ -990,7 +1073,12 @@ async function updatePlanPreview() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    $("planSummary").textContent = `採用設定: ${res.summary} | LoRA: ${res.lora} | 実尺: ${res.aligned_frames}f (${res.aligned_sec}s)`;
+    $("planSummary").textContent = t("plan_summary_fmt", {
+      summary: res.summary,
+      lora: res.lora,
+      frames: res.aligned_frames,
+      sec: res.aligned_sec,
+    });
     const warnEl = $("planWarning");
     if (res.warning) {
       warnEl.textContent = "⚠ " + res.warning;
@@ -1142,21 +1230,21 @@ function updateAdjacentKeyframeButtons() {
     const cand = dir === "prev" ? prevCand : nextCand;
     if (cand) {
       btn.disabled = false;
-      const cutName = cand.cut.name ? `（${cand.cut.name}）` : "";
+      const cutName = cand.cut.name ? ` (${cand.cut.name})` : "";
       if (dir === "prev") {
-        btn.textContent = `前(#${cand.cut.number})最後`;
-        btn.title = `Cut #${cand.cut.number}${cutName} の最終フレームをセット`;
+        btn.textContent = t("adj_prev_cut", { num: cand.cut.number });
+        btn.title = t("adj_prev_tip", { num: cand.cut.number, name: cutName });
       } else {
-        btn.textContent = `次(#${cand.cut.number})最初`;
-        btn.title = `Cut #${cand.cut.number}${cutName} の先頭フレームをセット`;
+        btn.textContent = t("adj_next_cut", { num: cand.cut.number });
+        btn.title = t("adj_next_tip", { num: cand.cut.number, name: cutName });
       }
     } else {
       btn.disabled = true;
-      btn.textContent = dir === "prev" ? "前カット最後" : "次カット最初";
+      btn.textContent = dir === "prev" ? t("adj_prev_default") : t("adj_next_default");
       btn.title =
         dir === "prev"
-          ? `Cut #${curNum} より前に生成済みカットがありません`
-          : `Cut #${curNum} より後に生成済みカットがありません`;
+          ? t("adj_prev_none_tip", { num: curNum })
+          : t("adj_next_none_tip", { num: curNum });
     }
   });
 }
@@ -1375,8 +1463,8 @@ function openAppDialog(opts) {
 
     const btnCancel = $("btnAppDialogCancel");
     const btnConfirm = $("btnAppDialogConfirm");
-    btnCancel.textContent = opts.cancelText || "キャンセル";
-    btnConfirm.textContent = opts.confirmText || "OK";
+    btnCancel.textContent = opts.cancelText || t("dlg_cancel");
+    btnConfirm.textContent = opts.confirmText || t("dlg_ok");
     btnConfirm.className = opts.danger ? "btn btn-sm btn-danger" : "btn btn-sm btn-primary";
 
     const finish = (accepted) => {
@@ -1433,13 +1521,50 @@ function bindEvents() {
     }
   });
 
+  // Top-right Settings Gear & Language selector
+  const gearBtn = $("btnSettingsGear");
+  const settingsPop = $("settingsPopover");
+  const closeSettingsMenu = () => {
+    settingsPop.classList.add("hidden");
+    gearBtn.setAttribute("aria-expanded", "false");
+  };
+  gearBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = settingsPop.classList.contains("hidden");
+    settingsPop.classList.toggle("hidden", !open);
+    gearBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    syncLangMenuUI();
+  });
+  settingsPop.addEventListener("click", (e) => e.stopPropagation());
+  document.addEventListener("click", () => {
+    if (!settingsPop.classList.contains("hidden")) closeSettingsMenu();
+  });
+  document.querySelectorAll(".lang-option").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const lang = btn.dataset.lang;
+      if (window.H3I18N) {
+        window.H3I18N.setLang(lang);
+        refreshLocalizedUI();
+        closeSettingsMenu();
+        showToast(t("toast_lang_changed"));
+      }
+    });
+  });
+
   $("projectSelect").addEventListener("change", (e) => loadProject(e.target.value));
   $("btnNewProject").addEventListener("click", async () => {
     const vals = await showInputDialog({
-      title: "新規プロジェクト作成",
-      message: "新しいプロジェクト名を入力してください。",
-      fields: [{ key: "name", label: "プロジェクト名", type: "text", value: "新規アニメプロジェクト" }],
-      confirmText: "作成",
+      title: t("dlg_new_proj_title"),
+      message: t("dlg_new_proj_msg"),
+      fields: [
+        {
+          key: "name",
+          label: t("dlg_new_proj_field"),
+          type: "text",
+          value: t("dlg_new_proj_default"),
+        },
+      ],
+      confirmText: t("dlg_create_btn"),
     });
     if (!vals || !vals.name.trim()) return;
     const p = await api("/api/projects", {
@@ -1482,13 +1607,13 @@ function bindEvents() {
     const maxNum = state.project.cuts.reduce((m, c) => Math.max(m, c.number), -1);
     const defaultNum = maxNum + 1;
     const vals = await showInputDialog({
-      title: "カット追加",
-      message: "追加するカットの番号と名前を入力してください（飛番OK）。",
+      title: t("dlg_add_cut_title"),
+      message: t("dlg_add_cut_msg"),
       fields: [
-        { key: "number", label: "カット番号", type: "number", value: String(defaultNum) },
-        { key: "name", label: "カット名（任意）", type: "text", value: `Cut ${defaultNum}` },
+        { key: "number", label: t("dlg_cut_num_field"), type: "number", value: String(defaultNum) },
+        { key: "name", label: t("dlg_cut_name_field"), type: "text", value: `Cut ${defaultNum}` },
       ],
-      confirmText: "追加",
+      confirmText: t("dlg_add_btn"),
     });
     if (!vals) return;
     const num = parseInt(vals.number, 10);
@@ -1830,36 +1955,11 @@ function bindEvents() {
 
   // Wide prompt editor modal
   const PROMPT_EDITOR_FIELDS = [
-    {
-      id: "promptText",
-      tab: "プロンプト",
-      title: "プロンプト（元の入力・拡大編集）",
-      hint: "日本語または英語でシーン描写・動き・カメラワーク・音声などを入力（参照画像は <Picture 1>、参照動画は <Video 1> を使用可）",
-    },
-    {
-      id: "negPromptText",
-      tab: "ネガティブ",
-      title: "ネガティブプロンプト（元の入力・拡大編集）",
-      hint: "避けたい要素を入力（日本語OK。CFG > 1.0 で有効、プロンプト強化 ON 時は自動で英語強化されます）",
-    },
-    {
-      id: "enhancedPromptText",
-      tab: "強化プロンプト",
-      title: "強化プロンプト（英語・拡大編集）",
-      hint: "実際にエンジンへ渡される英語プロンプトを直接微調整できます（元のプロンプトは上書きされません）",
-    },
-    {
-      id: "enhancedNegPromptText",
-      tab: "強化ネガティブ",
-      title: "強化ネガティブプロンプト（英語・拡大編集）",
-      hint: "実際にエンジンへ渡される英語ネガティブプロンプトを直接微調整できます",
-    },
-    {
-      id: "sysPromptText",
-      tab: "システムプロンプト",
-      title: "システムプロンプト（拡大編集）",
-      hint: "画風・カメラ方針などの共通システムプロンプトを編集します",
-    },
+    { id: "promptText", tabKey: "pe_tab_prompt", titleKey: "pe_title_prompt", hintKey: "prompt_ph" },
+    { id: "negPromptText", tabKey: "pe_tab_neg", titleKey: "pe_title_neg", hintKey: "neg_prompt_ph" },
+    { id: "enhancedPromptText", tabKey: "pe_tab_enh_prompt", titleKey: "pe_title_enh_prompt", hintKey: "enhanced_prompt_ph" },
+    { id: "enhancedNegPromptText", tabKey: "pe_tab_enh_neg", titleKey: "pe_title_enh_neg", hintKey: "enhanced_neg_ph" },
+    { id: "sysPromptText", tabKey: "pe_tab_sys", titleKey: "pe_title_sys", hintKey: "sys_prompt_ph" },
   ];
   let promptEditorActiveId = null;
   let promptEditorSnapshots = {};
@@ -1869,7 +1969,7 @@ function bindEvents() {
     const chars = val.length;
     const lines = val ? val.split(/\r?\n/).length : 1;
     const words = val.trim() ? val.trim().split(/\s+/).length : 0;
-    $("promptEditorStats").textContent = `${chars}文字 · ${lines}行 · ${words}語`;
+    $("promptEditorStats").textContent = t("pe_stats", { chars, lines, words });
   }
 
   function commitPromptEditorCurrent() {
@@ -1897,8 +1997,8 @@ function bindEvents() {
     if (!(meta.id in promptEditorSnapshots)) {
       promptEditorSnapshots[meta.id] = target ? target.value : "";
     }
-    $("promptEditorTitle").textContent = meta.title;
-    $("promptEditorHint").textContent = meta.hint;
+    $("promptEditorTitle").textContent = t(meta.titleKey);
+    $("promptEditorHint").textContent = t(meta.hintKey);
     const ta = $("promptEditorTextarea");
     ta.value = target ? target.value : "";
     ta.placeholder = target ? target.placeholder || "" : "";
@@ -1920,7 +2020,7 @@ function bindEvents() {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "prompt-editor-tab" + (f.id === meta.id ? " active" : "");
-      btn.textContent = f.tab;
+      btn.textContent = t(f.tabKey);
       btn.addEventListener("click", () => switchPromptEditorTab(f.id));
       tabsEl.appendChild(btn);
     }
@@ -1976,7 +2076,9 @@ function bindEvents() {
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (activeAppDialog) {
+      if (!settingsPop.classList.contains("hidden")) {
+        closeSettingsMenu();
+      } else if (activeAppDialog) {
         activeAppDialog.finish(false);
       } else if (!$("promptEditorModal").classList.contains("hidden")) {
         closePromptEditor(true);
@@ -2017,11 +2119,11 @@ function bindEvents() {
       previewItems.push(`… ほか ${ids.length - 6} 件`);
     }
     const ok = await showConfirmDialog({
-      title: "履歴を削除",
-      message: `選択した ${ids.length} 件の履歴を削除しますか？`,
-      detail: "生成された動画・音声ファイルも削除されます（アップロードした素材は残ります）。この操作は元に戻せません。",
+      title: t("dlg_del_takes_title"),
+      message: t("dlg_del_takes_msg", { n: ids.length }),
+      detail: t("dlg_del_takes_detail"),
       items: previewItems,
-      confirmText: `${ids.length} 件を削除`,
+      confirmText: t("dlg_del_takes_btn", { n: ids.length }),
       danger: true,
     });
     if (!ok) return;
@@ -2063,6 +2165,10 @@ function bindEvents() {
 }
 
 async function init() {
+  if (window.H3I18N) {
+    window.H3I18N.applyDomI18n();
+  }
+  syncLangMenuUI();
   bindEvents();
   updateDurationDisplay();
   try {
@@ -2070,7 +2176,7 @@ async function init() {
     populateSystemUI();
     await loadProjects();
   } catch (e) {
-    showToast(`初期化エラー: ${e.message}`, 6000);
+    showToast(`Init error: ${e.message}`, 6000);
   }
 }
 

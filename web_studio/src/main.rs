@@ -22,6 +22,7 @@ use store::{CutLinkSource, CutRecord, ProjectStore, TakeAssets, TakeRecord, make
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
+const I18N_JS: &str = include_str!("../web/i18n.js");
 const APP_JS: &str = include_str!("../web/app.js");
 
 struct AppState {
@@ -104,6 +105,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
             "/style.css" => {
                 serve_web_asset(&mut stream, &state.cfg, "style.css", "text/css; charset=utf-8", STYLE_CSS);
+                return;
+            }
+            "/i18n.js" => {
+                serve_web_asset(&mut stream, &state.cfg, "i18n.js", "application/javascript; charset=utf-8", I18N_JS);
                 return;
             }
             "/app.js" => {

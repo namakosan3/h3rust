@@ -78,6 +78,84 @@ body {
   box-shadow: 0 0 8px rgba(56, 201, 133, 0.85);
 }
 
+/* Top-right Gear Settings Menu */
+.settings-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.btn-gear {
+  padding: 4px 8px;
+  font-size: 15px;
+  line-height: 1;
+}
+.settings-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 120;
+  min-width: 220px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+.settings-popover-head {
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  background: #13161f;
+  border-bottom: 1px solid var(--border);
+}
+.settings-popover-body {
+  padding: 10px 12px;
+}
+.settings-section-label {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+.lang-options {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.lang-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.lang-option:hover {
+  background: #293044;
+  border-color: #4a597a;
+}
+.lang-option.active {
+  background: rgba(91, 140, 255, 0.2);
+  border-color: var(--accent);
+  color: #dbe7ff;
+}
+.lang-option-check {
+  font-size: 12px;
+  color: var(--accent);
+  opacity: 0;
+}
+.lang-option.active .lang-option-check {
+  opacity: 1;
+}
+
 .workspace {
   display: grid;
   grid-template-columns: 280px minmax(460px, 1.15fr) minmax(420px, 1fr);

@@ -11,26 +11,40 @@
     <div class="brand">
       <span class="logo-dot"></span>
       <h1>h3rust Web Studio</h1>
-      <span id="engineStatus" class="badge badge-muted">接続中...</span>
-      <span id="enhancerStatus" class="badge badge-muted clickable-badge" title="クリックでエンハンサー設定を開く">エンハンサー: 確認中...</span>
+      <span id="engineStatus" class="badge badge-muted" data-i18n="engine_connecting">接続中...</span>
+      <span id="enhancerStatus" class="badge badge-muted clickable-badge" data-i18n="enh_checking" data-i18n-title="enh_open_tip" title="クリックでエンハンサー設定を開く">エンハンサー: 確認中...</span>
     </div>
     <div class="topbar-controls">
       <div class="control-group">
-        <label for="projectSelect">プロジェクト</label>
+        <label for="projectSelect" data-i18n="project_label">プロジェクト</label>
         <select id="projectSelect"></select>
-        <button id="btnNewProject" class="btn btn-sm">+ 新規</button>
+        <button id="btnNewProject" class="btn btn-sm" data-i18n="btn_new_project">+ 新規</button>
       </div>
       <div class="control-group">
-        <label for="gpuSelect">利用GPU</label>
+        <label for="gpuSelect" data-i18n="gpu_label">利用GPU</label>
         <select id="gpuSelect"></select>
-        <button id="btnRefreshGpu" class="btn btn-sm" title="GPU使用状況を再取得">↻</button>
+        <button id="btnRefreshGpu" class="btn btn-sm" data-i18n-title="gpu_refresh_tip" title="GPU使用状況を再取得">↻</button>
       </div>
-      <label id="keepModelWrap" class="keep-model-toggle" title="ONのときは生成後もDiTモデル（＋LoRA）をGPUに維持し、次回以降の再読み込みを省きます。OFFにするかGPUを切り替えると即座にアンロードします。">
+      <label id="keepModelWrap" class="keep-model-toggle" data-i18n-title="keep_model_tip" title="ONのときは生成後もDiTモデル（＋LoRA）をGPUに維持し、次回以降の再読み込みを省きます。OFFにするかGPUを切り替えると即座にアンロードします。">
         <input type="checkbox" id="keepModelCheck" />
-        <span>モデルを維持する</span>
+        <span data-i18n="keep_model_label">モデルを維持する</span>
         <span id="workerResidencyDot" class="residency-dot hidden" title="モデル常駐中"></span>
       </label>
-      <button id="btnEnhancerSettings" class="btn btn-sm btn-accent">✨ エンハンサー設定</button>
+      <button id="btnEnhancerSettings" class="btn btn-sm btn-accent" data-i18n="btn_enhancer_settings">✨ エンハンサー設定</button>
+      <div class="settings-menu-wrap">
+        <button type="button" id="btnSettingsGear" class="btn btn-sm btn-gear" data-i18n-title="settings_tip" title="設定（言語切替）" aria-haspopup="true" aria-expanded="false">⚙</button>
+        <div id="settingsPopover" class="settings-popover hidden" role="menu">
+          <div class="settings-popover-head" data-i18n="settings_title">設定</div>
+          <div class="settings-popover-body">
+            <div class="settings-section-label" data-i18n="language_label">Language / 言語</div>
+            <div class="lang-options">
+              <button type="button" class="lang-option" data-lang="ja"><span>日本語 (Japanese)</span><span class="lang-option-check">✓</span></button>
+              <button type="button" class="lang-option" data-lang="en"><span>English</span><span class="lang-option-check">✓</span></button>
+              <button type="button" class="lang-option" data-lang="zh"><span>中文 (Chinese)</span><span class="lang-option-check">✓</span></button>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   </header>
 
@@ -39,36 +53,36 @@
     <aside class="panel panel-left">
       <section class="card">
         <div class="card-head">
-          <h2>カット一覧</h2>
-          <button id="btnAddCut" class="btn btn-sm btn-accent">+ カット追加</button>
+          <h2 data-i18n="cuts_title">カット一覧</h2>
+          <button id="btnAddCut" class="btn btn-sm btn-accent" data-i18n="btn_add_cut">+ カット追加</button>
         </div>
         <div id="cutsList" class="cuts-list"></div>
       </section>
 
       <section class="card">
         <div class="card-head">
-          <h2>複数カット連続レンダリング</h2>
+          <h2 data-i18n="seq_render_title">複数カット連続レンダリング</h2>
         </div>
-        <p class="hint">
+        <p class="hint" data-i18n="seq_render_hint">
           カット番号の開始〜終了を指定して連結します。カット番号が飛んでいる場合は飛ばしてつなぎ、途中フレームからつないだカットは自動でその終了点までトリムしてシームレスに連結します。
         </p>
         <div class="row-2">
           <div class="field">
-            <label for="renderStartCut">開始カット番号</label>
+            <label for="renderStartCut" data-i18n="render_start_cut">開始カット番号</label>
             <input id="renderStartCut" type="number" value="0" />
           </div>
           <div class="field">
-            <label for="renderEndCut">終了カット番号</label>
+            <label for="renderEndCut" data-i18n="render_end_cut">終了カット番号</label>
             <input id="renderEndCut" type="number" value="10" />
           </div>
         </div>
         <div class="field">
-          <label for="renderName">レンダリング名（任意）</label>
-          <input id="renderName" type="text" placeholder="例: シーン1通し" />
+          <label for="renderName" data-i18n="render_name">レンダリング名（任意）</label>
+          <input id="renderName" type="text" data-i18n-placeholder="render_name_ph" placeholder="例: シーン1通し" />
         </div>
-        <button id="btnRenderSeq" class="btn btn-primary btn-full">連続レンダリング実行</button>
+        <button id="btnRenderSeq" class="btn btn-primary btn-full" data-i18n="btn_render_seq">連続レンダリング実行</button>
         <div id="renderStatus" class="status-msg"></div>
-        <div class="subhead">レンダリング済み動画</div>
+        <div class="subhead" data-i18n="renders_subhead">レンダリング済み動画</div>
         <div id="rendersList" class="renders-list"></div>
       </section>
     </aside>
@@ -77,41 +91,41 @@
     <section class="panel panel-center">
       <section class="card">
         <div class="card-head">
-          <h2>生成設定</h2>
+          <h2 data-i18n="gen_settings_title">生成設定</h2>
           <div class="head-actions">
-            <button id="btnResetForm" class="btn btn-sm">入力をリセット</button>
+            <button id="btnResetForm" class="btn btn-sm" data-i18n="btn_reset_form">入力をリセット</button>
           </div>
         </div>
 
         <!-- Cut Target & Resolution & Duration -->
         <div class="grid-3">
           <div class="field">
-            <label for="cutNumberInput">カット番号（既定 0）</label>
+            <label for="cutNumberInput" data-i18n="cut_number_label">カット番号（既定 0）</label>
             <input id="cutNumberInput" type="number" value="0" />
           </div>
           <div class="field">
-            <label for="cutNameInput">カット名（任意）</label>
-            <input id="cutNameInput" type="text" placeholder="例: 導入・クエル" />
+            <label for="cutNameInput" data-i18n="cut_name_label">カット名（任意）</label>
+            <input id="cutNameInput" type="text" data-i18n-placeholder="cut_name_ph" placeholder="例: 導入・クエル" />
           </div>
           <div class="field">
-            <label for="resPreset">解像度</label>
+            <label for="resPreset" data-i18n="resolution_label">解像度</label>
             <select id="resPreset">
-              <option value="1280x704">1280 × 704 (16:9 標準)</option>
-              <option value="960x544">960 × 544 (16:9 軽量)</option>
-              <option value="704x1280">704 × 1280 (9:16 縦)</option>
-              <option value="1024x1024">1024 × 1024 (1:1)</option>
-              <option value="custom">カスタム</option>
+              <option value="1280x704" data-i18n="res_1280x704">1280 × 704 (16:9 標準)</option>
+              <option value="960x544" data-i18n="res_960x544">960 × 544 (16:9 軽量)</option>
+              <option value="704x1280" data-i18n="res_704x1280">704 × 1280 (9:16 縦)</option>
+              <option value="1024x1024" data-i18n="res_1024x1024">1024 × 1024 (1:1)</option>
+              <option value="custom" data-i18n="res_custom">カスタム</option>
             </select>
           </div>
         </div>
 
         <div id="customResRow" class="row-2 hidden">
           <div class="field">
-            <label for="widthInput">幅 (32の倍数)</label>
+            <label for="widthInput" data-i18n="width_label">幅 (32の倍数)</label>
             <input id="widthInput" type="number" step="32" min="256" max="1920" value="1280" />
           </div>
           <div class="field">
-            <label for="heightInput">高さ (32の倍数)</label>
+            <label for="heightInput" data-i18n="height_label">高さ (32の倍数)</label>
             <input id="heightInput" type="number" step="32" min="256" max="1920" value="704" />
           </div>
         </div>
@@ -119,24 +133,24 @@
         <!-- Duration: Frames+FPS or Seconds+FPS -->
         <div class="duration-box">
           <div class="seg-toggle">
-            <button type="button" class="seg-btn active" data-durmode="frames">フレーム数 ＋ FPS</button>
-            <button type="button" class="seg-btn" data-durmode="seconds">秒数 ＋ FPS</button>
+            <button type="button" class="seg-btn active" data-durmode="frames" data-i18n="dur_mode_frames">フレーム数 ＋ FPS</button>
+            <button type="button" class="seg-btn" data-durmode="seconds" data-i18n="dur_mode_seconds">秒数 ＋ FPS</button>
           </div>
           <div class="grid-3">
             <div class="field" id="framesField">
-              <label for="framesInput">フレーム数</label>
+              <label for="framesInput" data-i18n="frames_label">フレーム数</label>
               <input id="framesInput" type="number" min="5" max="362" value="124" />
             </div>
             <div class="field hidden" id="secondsField">
-              <label for="secondsInput">秒数 (sec)</label>
+              <label for="secondsInput" data-i18n="seconds_label">秒数 (sec)</label>
               <input id="secondsInput" type="number" step="0.1" min="0.2" max="15.0" value="5.2" />
             </div>
             <div class="field">
-              <label for="fpsInput">FPS</label>
+              <label for="fpsInput" data-i18n="fps_label">FPS</label>
               <input id="fpsInput" type="number" min="8" max="60" value="24" />
             </div>
             <div class="field">
-              <label>モデル実尺（17k+5 補正）</label>
+              <label data-i18n="aligned_dur_label">モデル実尺（17k+5 補正）</label>
               <div id="alignedDurationInfo" class="readonly-pill">124f / 5.17s</div>
             </div>
           </div>
@@ -145,146 +159,146 @@
         <!-- Prompts -->
         <div class="field">
           <div class="label-row">
-            <label for="sysPromptSelect">システムプロンプト（パターン選択）</label>
-            <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="sysPromptText" title="広いポップアップで編集">⛶ 拡大編集</button>
+            <label for="sysPromptSelect" data-i18n="sys_prompt_label">システムプロンプト（パターン選択）</label>
+            <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="sysPromptText" data-i18n="btn_expand_prompt">⛶ 拡大編集</button>
           </div>
           <select id="sysPromptSelect"></select>
-          <textarea id="sysPromptText" rows="2" placeholder="システムプロンプト（選択したパターンをここで直接編集できます）"></textarea>
+          <textarea id="sysPromptText" rows="2" data-i18n-placeholder="sys_prompt_ph" placeholder="システムプロンプト（選択したパターンをここで直接編集できます）"></textarea>
         </div>
 
         <div class="field">
           <div class="label-row">
-            <label for="promptText">プロンプト（元の入力・日本語OK）</label>
+            <label for="promptText" data-i18n="prompt_label">プロンプト（元の入力・日本語OK）</label>
             <div class="inline-controls">
-              <label class="enh-check-label" title="チェック時は生成時にプロンプト強化（英語化＆H3向け最適化・ネガティブ含む）を自動適用します">
-                <input type="checkbox" id="autoEnhanceCheck" /> <strong>プロンプト強化</strong>
+              <label class="enh-check-label" data-i18n-title="auto_enhance_tip" title="チェック時は生成時にプロンプト強化（英語化＆H3向け最適化・ネガティブ含む）を自動適用します">
+                <input type="checkbox" id="autoEnhanceCheck" /> <strong data-i18n="auto_enhance_label">プロンプト強化</strong>
               </label>
-              <select id="enhanceStyleSelect" class="select-xs" title="プロンプト強化テンプレート">
-                <option value="h3_enhance">H3向け強化（標準）</option>
-                <option value="h3_structured">H3構造化テンプレート (summary/detailed/sound)</option>
-                <option value="translate_faithful">英訳のみ（忠実）</option>
+              <select id="enhanceStyleSelect" class="select-xs">
+                <option value="h3_enhance" data-i18n="enh_style_standard">H3向け強化（標準）</option>
+                <option value="h3_structured" data-i18n="enh_style_structured">H3構造化テンプレート (summary/detailed/sound)</option>
+                <option value="translate_faithful" data-i18n="enh_style_faithful">英訳のみ（忠実）</option>
               </select>
-              <button type="button" id="btnEnhanceNow" class="btn btn-xs btn-accent" title="生成前に強化結果を別枠で確認">✨ 事前確認</button>
-              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="promptText" title="広いポップアップでプロンプトを編集">⛶ 拡大編集</button>
+              <button type="button" id="btnEnhanceNow" class="btn btn-xs btn-accent" data-i18n="btn_enhance_preview">✨ 事前確認</button>
+              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="promptText" data-i18n="btn_expand_prompt">⛶ 拡大編集</button>
             </div>
           </div>
-          <textarea id="promptText" rows="4" placeholder="日本語または英語でシーン描写・動き・カメラワーク・音声などを入力（参照画像がある場合は <Picture 1>、参照動画は <Video 1> を使用可）"></textarea>
+          <textarea id="promptText" rows="4" data-i18n-placeholder="prompt_ph" placeholder="日本語または英語でシーン描写・動き・カメラワーク・音声などを入力（参照画像がある場合は <Picture 1>、参照動画は <Video 1> を使用可）"></textarea>
         </div>
 
         <div class="field">
           <div class="label-row">
-            <label for="negPromptText">ネガティブプロンプト（元の入力・CFG &gt; 1.0 で有効）</label>
+            <label for="negPromptText" data-i18n="neg_prompt_label">ネガティブプロンプト（元の入力・CFG &gt; 1.0 で有効）</label>
             <div class="inline-controls">
-              <button type="button" id="btnEnableCfgForNeg" class="btn btn-xs hidden">CFG を 4.0 に設定</button>
-              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="negPromptText" title="広いポップアップでネガティブプロンプトを編集">⛶ 拡大編集</button>
+              <button type="button" id="btnEnableCfgForNeg" class="btn btn-xs hidden" data-i18n="btn_enable_cfg_neg">CFG を 4.0 に設定</button>
+              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="negPromptText" data-i18n="btn_expand_prompt">⛶ 拡大編集</button>
             </div>
           </div>
-          <textarea id="negPromptText" rows="2" placeholder="避けたい要素（日本語OK。プロンプト強化 ON 時はネガティブも自動で英語強化されます）"></textarea>
+          <textarea id="negPromptText" rows="2" data-i18n-placeholder="neg_prompt_ph" placeholder="避けたい要素（日本語OK。プロンプト強化 ON 時はネガティブも自動で英語強化されます）"></textarea>
         </div>
 
         <!-- Separate Display Area for Enhanced Prompt & Enhanced Negative Prompt -->
         <div id="enhancedResultBox" class="enhanced-box hidden">
           <div class="enhanced-head">
-            <span class="enhanced-title">✨ 強化されたプロンプト（実際にエンジンへ渡す英語内容・編集可）</span>
+            <span class="enhanced-title" data-i18n="enhanced_box_title">✨ 強化されたプロンプト（実際にエンジンへ渡す英語内容・編集可）</span>
             <div class="head-actions">
-              <span id="enhancedMetaBadge" class="badge badge-accent">強化済</span>
-              <button type="button" id="btnClearEnhanced" class="btn btn-xs">クリア</button>
+              <span id="enhancedMetaBadge" class="badge badge-accent" data-i18n="enhanced_badge_done">強化済</span>
+              <button type="button" id="btnClearEnhanced" class="btn btn-xs" data-i18n="btn_clear">クリア</button>
             </div>
           </div>
           <div class="field">
             <div class="label-row">
-              <label for="enhancedPromptText">強化プロンプト（英語）</label>
-              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="enhancedPromptText" title="広いポップアップで強化プロンプトを編集">⛶ 拡大編集</button>
+              <label for="enhancedPromptText" data-i18n="enhanced_prompt_label">強化プロンプト（英語）</label>
+              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="enhancedPromptText" data-i18n="btn_expand_prompt">⛶ 拡大編集</button>
             </div>
-            <textarea id="enhancedPromptText" rows="4" placeholder="「✨ 事前確認」または「プロンプト強化 ON で生成」するとここに英語強化結果が表示されます（元のプロンプトは上書きされません）"></textarea>
+            <textarea id="enhancedPromptText" rows="4" data-i18n-placeholder="enhanced_prompt_ph" placeholder="「✨ 事前確認」または「プロンプト強化 ON で生成」するとここに英語強化結果が表示されます（元のプロンプトは上書きされません）"></textarea>
           </div>
           <div class="field" style="margin-bottom:0">
             <div class="label-row">
-              <label for="enhancedNegPromptText">強化ネガティブプロンプト（英語）</label>
-              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="enhancedNegPromptText" title="広いポップアップで強化ネガティブプロンプトを編集">⛶ 拡大編集</button>
+              <label for="enhancedNegPromptText" data-i18n="enhanced_neg_label">強化ネガティブプロンプト（英語）</label>
+              <button type="button" class="btn btn-xs btn-expand-prompt" data-expand-target="enhancedNegPromptText" data-i18n="btn_expand_prompt">⛶ 拡大編集</button>
             </div>
-            <textarea id="enhancedNegPromptText" rows="2" placeholder="ネガティブプロンプト入力時、強化・英訳結果がここに表示されます"></textarea>
+            <textarea id="enhancedNegPromptText" rows="2" data-i18n-placeholder="enhanced_neg_ph" placeholder="ネガティブプロンプト入力時、強化・英訳結果がここに表示されます"></textarea>
           </div>
         </div>
 
         <div class="row-2">
           <div class="field">
-            <label for="cfgInput">CFG スケール（通常 1.0 / ネガティブ使用時は 1.0 超）</label>
+            <label for="cfgInput" data-i18n="cfg_label">CFG スケール（通常 1.0 / ネガティブ使用時は 1.0 超）</label>
             <input id="cfgInput" type="number" step="0.5" min="1.0" max="15.0" value="1.0" />
           </div>
           <div class="field">
-            <label for="seedInput">シード値</label>
+            <label for="seedInput" data-i18n="seed_label">シード値</label>
             <div class="input-with-btn">
               <input id="seedInput" type="number" min="0" value="3101" />
-              <button type="button" id="btnRandomSeed" class="btn btn-sm" title="ランダムシード">🎲</button>
+              <button type="button" id="btnRandomSeed" class="btn btn-sm" title="Random Seed">🎲</button>
             </div>
           </div>
         </div>
 
         <!-- Optional Materials -->
-        <div class="subhead">マテリアル（すべてオプション・内容に応じてモデルを自動選択／同一素材は自動重複排除）</div>
+        <div class="subhead" data-i18n="materials_subhead">マテリアル（すべてオプション・内容に応じてモデルを自動選択／同一素材は自動重複排除）</div>
         <div id="linkSourceBanner" class="link-banner hidden">
           <span id="linkSourceText"></span>
-          <button type="button" id="btnClearLinkSource" class="btn btn-xs">接続解除</button>
+          <button type="button" id="btnClearLinkSource" class="btn btn-xs" data-i18n="btn_clear_link">接続解除</button>
         </div>
 
         <div class="materials-grid">
           <div class="mat-slot" data-slot="first_key">
             <div class="mat-head">
-              <span>開始キーフレーム</span>
+              <span data-i18n="first_key_label">開始キーフレーム</span>
               <div class="inline-controls">
-                <button type="button" class="btn btn-xs btn-adj-key" data-key-slot="first_key" data-adj-dir="prev" title="前のカットの最終フレームをセット">前カット最後</button>
-                <label class="btn btn-xs">選択<input type="file" accept="image/*" class="hidden-file" data-upload="first_key" /></label>
+                <button type="button" class="btn btn-xs btn-adj-key" data-key-slot="first_key" data-adj-dir="prev">前カット最後</button>
+                <label class="btn btn-xs"><span data-i18n="btn_select">選択</span><input type="file" accept="image/*" class="hidden-file" data-upload="first_key" /></label>
               </div>
             </div>
-            <div id="slot_first_key" class="mat-body empty">未設定</div>
+            <div id="slot_first_key" class="mat-body empty" data-i18n="mat_empty">未設定</div>
           </div>
           <div class="mat-slot" data-slot="last_key">
             <div class="mat-head">
-              <span>終了キーフレーム</span>
+              <span data-i18n="last_key_label">終了キーフレーム</span>
               <div class="inline-controls">
-                <button type="button" class="btn btn-xs btn-adj-key" data-key-slot="last_key" data-adj-dir="next" title="次のカットの先頭フレームをセット">次カット最初</button>
-                <label class="btn btn-xs">選択<input type="file" accept="image/*" class="hidden-file" data-upload="last_key" /></label>
+                <button type="button" class="btn btn-xs btn-adj-key" data-key-slot="last_key" data-adj-dir="next">次カット最初</button>
+                <label class="btn btn-xs"><span data-i18n="btn_select">選択</span><input type="file" accept="image/*" class="hidden-file" data-upload="last_key" /></label>
               </div>
             </div>
-            <div id="slot_last_key" class="mat-body empty">未設定</div>
+            <div id="slot_last_key" class="mat-body empty" data-i18n="mat_empty">未設定</div>
           </div>
           <div class="mat-slot" data-slot="ref_images">
             <div class="mat-head">
-              <span>参照画像（最大9枚）</span>
-              <label class="btn btn-xs">+ 追加<input type="file" accept="image/*" multiple class="hidden-file" data-upload="ref_images" /></label>
+              <span data-i18n="ref_images_label">参照画像（最大9枚）</span>
+              <label class="btn btn-xs"><span data-i18n="btn_add">+ 追加</span><input type="file" accept="image/*" multiple class="hidden-file" data-upload="ref_images" /></label>
             </div>
-            <div id="slot_ref_images" class="mat-body empty">未設定</div>
+            <div id="slot_ref_images" class="mat-body empty" data-i18n="mat_empty">未設定</div>
           </div>
           <div class="mat-slot" data-slot="ref_videos">
             <div class="mat-head">
-              <span>参照動画（最大3本）</span>
-              <label class="btn btn-xs">+ 追加<input type="file" accept="video/*" multiple class="hidden-file" data-upload="ref_videos" /></label>
+              <span data-i18n="ref_videos_label">参照動画（最大3本）</span>
+              <label class="btn btn-xs"><span data-i18n="btn_add">+ 追加</span><input type="file" accept="video/*" multiple class="hidden-file" data-upload="ref_videos" /></label>
             </div>
-            <div id="slot_ref_videos" class="mat-body empty">未設定</div>
+            <div id="slot_ref_videos" class="mat-body empty" data-i18n="mat_empty">未設定</div>
           </div>
           <div class="mat-slot mat-slot-wide" data-slot="audio">
             <div class="mat-head">
-              <span>音声ファイル（WAV等）＆音声モード</span>
+              <span data-i18n="audio_slot_label">音声ファイル（WAV等）＆音声モード</span>
               <div class="inline-controls">
                 <select id="audioModeSelect" class="select-xs">
-                  <option value="auto">自動（音声なし時はAI生成 / あり時は台詞ブレンド）</option>
-                  <option value="dialogue">台詞ガイド (--dialogue-wav)</option>
-                  <option value="lock">音声完全固定 (--lock-audio-wav)</option>
-                  <option value="silence">無音固定 (--silence)</option>
+                  <option value="auto" data-i18n="audio_mode_auto">自動（音声なし時はAI生成 / あり時は台詞ブレンド）</option>
+                  <option value="dialogue" data-i18n="audio_mode_dialogue">台詞ガイド (--dialogue-wav)</option>
+                  <option value="lock" data-i18n="audio_mode_lock">音声完全固定 (--lock-audio-wav)</option>
+                  <option value="silence" data-i18n="audio_mode_silence">無音固定 (--silence)</option>
                 </select>
-                <label class="btn btn-xs">音声選択<input type="file" accept="audio/*" class="hidden-file" data-upload="audio" /></label>
+                <label class="btn btn-xs"><span data-i18n="btn_select_audio">音声選択</span><input type="file" accept="audio/*" class="hidden-file" data-upload="audio" /></label>
               </div>
             </div>
-            <div id="slot_audio" class="mat-body empty">未設定</div>
+            <div id="slot_audio" class="mat-body empty" data-i18n="mat_empty">未設定</div>
           </div>
         </div>
 
         <!-- Auto vs Manual Parameters -->
-        <div class="subhead">パラメーター制御（自動最適化 / マニュアル）</div>
+        <div class="subhead" data-i18n="params_subhead">パラメーター制御（自動最適化 / マニュアル）</div>
         <div class="seg-toggle">
-          <button type="button" class="seg-btn active" data-pmode="auto">自動設定（速度 / 品質優先）</button>
-          <button type="button" class="seg-btn" data-pmode="manual">マニュアル詳細設定</button>
+          <button type="button" class="seg-btn active" data-pmode="auto" data-i18n="pmode_auto">自動設定（速度 / 品質優先）</button>
+          <button type="button" class="seg-btn" data-pmode="manual" data-i18n="pmode_manual">マニュアル詳細設定</button>
         </div>
 
         <div id="autoModePanel" class="mode-panel">
@@ -292,29 +306,29 @@
             <label class="prio-card">
               <input type="radio" name="priority" value="fastest" />
               <div>
-                <strong>最速</strong>
-                <span>疎FP8++・最速プレビュー向け</span>
+                <strong data-i18n="prio_fastest">最速</strong>
+                <span data-i18n="prio_fastest_desc">疎FP8++・最速プレビュー向け</span>
               </div>
             </label>
             <label class="prio-card">
               <input type="radio" name="priority" value="speed" />
               <div>
-                <strong>速度優先</strong>
-                <span>密FP8++・リテイク量産向け</span>
+                <strong data-i18n="prio_speed">速度優先</strong>
+                <span data-i18n="prio_speed_desc">密FP8++・リテイク量産向け</span>
               </div>
             </label>
             <label class="prio-card active">
               <input type="radio" name="priority" value="balanced" checked />
               <div>
-                <strong>バランス（推奨）</strong>
-                <span>高品質＋高速の標準設定</span>
+                <strong data-i18n="prio_balanced">バランス（推奨）</strong>
+                <span data-i18n="prio_balanced_desc">高品質＋高速の標準設定</span>
               </div>
             </label>
             <label class="prio-card">
               <input type="radio" name="priority" value="quality" />
               <div>
-                <strong>品質優先</strong>
-                <span>プリビズ・細部最忠実設定</span>
+                <strong data-i18n="prio_quality">品質優先</strong>
+                <span data-i18n="prio_quality_desc">プリビズ・細部最忠実設定</span>
               </div>
             </label>
           </div>
@@ -323,9 +337,9 @@
         <div id="manualModePanel" class="mode-panel hidden">
           <div class="grid-3">
             <div class="field">
-              <label for="mModel">モデル</label>
+              <label for="mModel" data-i18n="m_model">モデル</label>
               <select id="mModel">
-                <option value="auto">自動選択</option>
+                <option value="auto" data-i18n="m_auto">自動選択</option>
                 <option value="ref2va">ref2va (INT8)</option>
                 <option value="ref2va-w6a8">ref2va-w6a8 (W6A8)</option>
                 <option value="fl2va">fl2va (INT8)</option>
@@ -335,12 +349,12 @@
             <div class="field">
               <label for="mLora">LoRA</label>
               <select id="mLora">
-                <option value="auto">自動選択</option>
-                <option value="none">なし</option>
+                <option value="auto" data-i18n="m_auto">自動選択</option>
+                <option value="none" data-i18n="m_none">なし</option>
               </select>
             </div>
             <div class="field">
-              <label for="mLoraStrength">LoRA 強度 / 方式</label>
+              <label for="mLoraStrength" data-i18n="m_lora_strength">LoRA 強度 / 方式</label>
               <div class="row-2">
                 <input id="mLoraStrength" type="number" step="0.1" value="1.0" />
                 <select id="mLoraMode">
@@ -353,20 +367,20 @@
           </div>
           <div class="grid-3">
             <div class="field">
-              <label for="mPreset">ステップ / プリセット</label>
+              <label for="mPreset" data-i18n="m_preset">ステップ / プリセット</label>
               <select id="mPreset">
-                <option value="express3">express3 (3段)</option>
-                <option value="turbo4">turbo4 (4段)</option>
-                <option value="turbo8">turbo8 (8段)</option>
-                <option value="custom">カスタム</option>
+                <option value="express3" data-i18n="m_preset_express3">express3 (3段)</option>
+                <option value="turbo4" data-i18n="m_preset_turbo4">turbo4 (4段)</option>
+                <option value="turbo8" data-i18n="m_preset_turbo8">turbo8 (8段)</option>
+                <option value="custom" data-i18n="m_preset_custom">カスタム</option>
               </select>
             </div>
             <div class="field">
-              <label for="mSteps">カスタムステップ数</label>
+              <label for="mSteps" data-i18n="m_steps">カスタムステップ数</label>
               <input id="mSteps" type="number" min="1" max="50" value="4" />
             </div>
             <div class="field">
-              <label for="mSampler">サンプラー / スケジューラ</label>
+              <label for="mSampler" data-i18n="m_sampler">サンプラー / スケジューラ</label>
               <div class="row-2">
                 <select id="mSampler">
                   <option value="euler">euler</option>
@@ -382,56 +396,56 @@
           </div>
           <div class="grid-3">
             <div class="field">
-              <label for="mAttn">アテンション</label>
+              <label for="mAttn" data-i18n="m_attn">アテンション</label>
               <select id="mAttn">
-                <option value="dense-fp8-hq">dense-fp8-hq (推奨)</option>
-                <option value="dense-fp8">dense-fp8 (最速)</option>
-                <option value="sparse">sparse (疎マスク)</option>
-                <option value="exact">exact (厳密BF16)</option>
+                <option value="dense-fp8-hq" data-i18n="m_attn_hq">dense-fp8-hq (推奨)</option>
+                <option value="dense-fp8" data-i18n="m_attn_fast">dense-fp8 (最速)</option>
+                <option value="sparse" data-i18n="m_attn_sparse">sparse (疎マスク)</option>
+                <option value="exact" data-i18n="m_attn_exact">exact (厳密BF16)</option>
               </select>
             </div>
             <div class="field">
-              <label for="mPrevizScale">プリビズ倍率</label>
+              <label for="mPrevizScale" data-i18n="m_previz_scale">プリビズ倍率</label>
               <select id="mPrevizScale">
-                <option value="0.5">0.5 (高速)</option>
-                <option value="0.75">0.75 (最忠実)</option>
-                <option value="1.0">1.0 (原寸)</option>
+                <option value="0.5" data-i18n="m_previz_05">0.5 (高速)</option>
+                <option value="0.75" data-i18n="m_previz_075">0.75 (最忠実)</option>
+                <option value="1.0" data-i18n="m_previz_10">1.0 (原寸)</option>
               </select>
             </div>
             <div class="field">
-              <label for="mOffload">オフロード層数 (-1=自動)</label>
+              <label for="mOffload" data-i18n="m_offload">オフロード層数 (-1=自動)</label>
               <input id="mOffload" type="number" min="-1" max="50" value="-1" />
             </div>
           </div>
           <div class="grid-3">
             <div class="field">
-              <label for="mSigmas">ManualSigmas（任意）</label>
-              <input id="mSigmas" type="text" placeholder="例: 1.0,0.96,0.706,0.0" />
+              <label for="mSigmas" data-i18n="m_sigmas">ManualSigmas（任意）</label>
+              <input id="mSigmas" type="text" data-i18n-placeholder="m_sigmas_ph" placeholder="例: 1.0,0.96,0.706,0.0" />
             </div>
             <div class="field checkbox-field">
-              <label><input id="mVaeInt8" type="checkbox" checked /> Video VAE INT8 高速デコード</label>
+              <label><input id="mVaeInt8" type="checkbox" checked /> <span data-i18n="m_vae_int8">Video VAE INT8 高速デコード</span></label>
             </div>
             <div class="field checkbox-field">
-              <label><input id="mFl2vaMode" type="checkbox" /> --fl2va-mode を有効化</label>
+              <label><input id="mFl2vaMode" type="checkbox" /> <span data-i18n="m_fl2va_mode">--fl2va-mode を有効化</span></label>
             </div>
           </div>
         </div>
 
         <!-- Live Auto-Plan Preview -->
         <div id="planPreviewBox" class="plan-box">
-          <div class="plan-summary" id="planSummary">判定中...</div>
+          <div class="plan-summary" id="planSummary" data-i18n="plan_checking">判定中...</div>
           <div class="plan-warning hidden" id="planWarning"></div>
         </div>
 
         <!-- Generate Action & Live Job Progress -->
         <div class="action-bar">
-          <button id="btnGenerate" class="btn btn-primary btn-lg">動画を生成する</button>
-          <button id="btnCancelJob" class="btn btn-danger hidden">キャンセル</button>
+          <button id="btnGenerate" class="btn btn-primary btn-lg" data-i18n="btn_generate">動画を生成する</button>
+          <button id="btnCancelJob" class="btn btn-danger hidden" data-i18n="btn_cancel">キャンセル</button>
         </div>
 
         <div id="jobPanel" class="job-panel hidden">
           <div class="job-top">
-            <span id="jobPhase">実行中...</span>
+            <span id="jobPhase" data-i18n="job_running">実行中...</span>
             <span id="jobElapsed">0.0s</span>
           </div>
           <div class="progress-track">
@@ -446,46 +460,46 @@
     <section class="panel panel-right">
       <section class="card">
         <div class="card-head">
-          <h2>プレビュー＆次カット接続</h2>
-          <span id="playerMeta" class="badge badge-muted">未選択</span>
+          <h2 data-i18n="preview_title">プレビュー＆次カット接続</h2>
+          <span id="playerMeta" class="badge badge-muted" data-i18n="player_unselected">未選択</span>
         </div>
         <div class="player-wrap">
           <video id="mainVideo" controls playsinline></video>
-          <div id="playerPlaceholder" class="player-placeholder">履歴またはレンダリング済み動画を選択するとここで再生できます</div>
+          <div id="playerPlaceholder" class="player-placeholder" data-i18n="player_placeholder">履歴またはレンダリング済み動画を選択するとここで再生できます</div>
         </div>
         <div id="playerDownloadBar" class="dl-bar hidden"></div>
 
         <!-- Cut-to-Cut Start Keyframe Extraction -->
         <div id="nextCutBox" class="next-cut-box hidden">
-          <div class="subhead">この動画から次のカットの開始キーフレームを設定</div>
+          <div class="subhead" data-i18n="next_cut_subhead">この動画から次のカットの開始キーフレームを設定</div>
           <div class="next-cut-row">
-            <button id="btnLinkLastFrame" class="btn btn-sm btn-accent">最終フレーム → 次カット開始キー</button>
-            <button id="btnLinkCurrentTime" class="btn btn-sm btn-accent">現在再生位置 (<span id="curPlayTime">0.00</span>s) → 次カット開始キー</button>
+            <button id="btnLinkLastFrame" class="btn btn-sm btn-accent" data-i18n="btn_link_last">最終フレーム → 次カット開始キー</button>
+            <button id="btnLinkCurrentTime" class="btn btn-sm btn-accent"><span data-i18n="btn_link_cur_prefix">現在再生位置 (</span><span id="curPlayTime">0.00</span><span data-i18n="btn_link_cur_suffix">s) → 次カット開始キー</span></button>
           </div>
           <div class="next-cut-row">
-            <label class="mini-label">指定秒数:</label>
+            <label class="mini-label" data-i18n="extract_sec_label">指定秒数:</label>
             <input id="extractSecInput" type="number" step="0.05" min="0" value="0" class="input-xs" />
-            <button id="btnLinkExactSec" class="btn btn-xs">指定秒から抽出</button>
-            <label class="mini-label">次カット番号:</label>
+            <button id="btnLinkExactSec" class="btn btn-xs" data-i18n="btn_extract_sec">指定秒から抽出</button>
+            <label class="mini-label" data-i18n="next_cut_num_label">次カット番号:</label>
             <input id="nextCutNumInput" type="number" value="1" class="input-xs" />
           </div>
         </div>
 
         <!-- Attached Materials of Selected Take -->
         <div id="takeMaterialsBox" class="take-mats hidden">
-          <div class="subhead">使用したマテリアル（クリックで拡大表示・再生 / ⬇でダウンロード）</div>
+          <div class="subhead" data-i18n="take_mats_subhead">使用したマテリアル（クリックで拡大表示・再生 / ⬇でダウンロード）</div>
           <div id="takeMaterialsList" class="take-mats-list"></div>
         </div>
       </section>
 
       <section class="card history-card">
         <div class="card-head">
-          <h2>生成履歴</h2>
+          <h2 data-i18n="history_title">生成履歴</h2>
           <div class="head-actions">
             <select id="historyFilterCut" class="select-xs">
-              <option value="all">すべてのカット</option>
+              <option value="all" data-i18n="filter_all_cuts">すべてのカット</option>
             </select>
-            <button id="btnDeleteSelected" class="btn btn-xs btn-danger">選択を削除</button>
+            <button id="btnDeleteSelected" class="btn btn-xs btn-danger" data-i18n="btn_delete_selected">選択を削除</button>
           </div>
         </div>
         <div id="historyList" class="history-list"></div>
@@ -497,14 +511,14 @@
   <div id="enhancerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-dialog modal-form">
       <div class="modal-head">
-        <span class="modal-title">✨ プロンプトエンハンサー設定（日本語→英語 &amp; MiniMax H3 向け強化）</span>
-        <button type="button" id="btnCloseEnhModal" class="btn btn-xs">✕ 閉じる</button>
+        <span class="modal-title" data-i18n="enh_modal_title">✨ プロンプトエンハンサー設定（日本語→英語 &amp; MiniMax H3 向け強化）</span>
+        <button type="button" id="btnCloseEnhModal" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
       </div>
       <div class="modal-form-body">
-        <p class="hint">
+        <p class="hint" data-i18n="enh_modal_hint">
           ローカル LLM（LM Studio / Ollama / llama-server）またはクラウド API（Gemini / OpenAI / Claude）を接続し、日本語の指示を MiniMax H3 向けの英語プロンプトへ自動変換・強化します（任意オプション）。
         </p>
-        <div class="subhead">クイックプリセット</div>
+        <div class="subhead" data-i18n="enh_quick_presets">クイックプリセット</div>
         <div class="preset-bar">
           <button type="button" class="btn btn-xs" data-enh-preset="lmstudio">LM Studio (127.0.0.1:1234)</button>
           <button type="button" class="btn btn-xs" data-enh-preset="ollama">Ollama (127.0.0.1:11434)</button>
@@ -515,81 +529,81 @@
         </div>
         <div class="row-2" style="margin-top:8px">
           <div class="field">
-            <label for="enhProvider">プロバイダ形式</label>
+            <label for="enhProvider" data-i18n="enh_provider">プロバイダ形式</label>
             <select id="enhProvider">
-              <option value="openai_compat">OpenAI 互換 (LM Studio / Ollama / OpenAI)</option>
+              <option value="openai_compat" data-i18n="enh_provider_openai">OpenAI 互換 (LM Studio / Ollama / OpenAI)</option>
               <option value="gemini">Google Gemini API</option>
               <option value="anthropic">Anthropic Claude API</option>
             </select>
           </div>
           <div class="field">
-            <label for="enhTemp">Temperature (0.0〜1.5)</label>
+            <label for="enhTemp" data-i18n="enh_temp">Temperature (0.0〜1.5)</label>
             <input id="enhTemp" type="number" step="0.1" min="0" max="1.5" value="0.4" />
           </div>
         </div>
         <div class="row-2">
           <div class="field">
-            <label for="enhTopP">Top-P (0.01〜1.0 / 空欄=モデル既定)</label>
-            <input id="enhTopP" type="number" step="0.05" min="0.01" max="1.0" placeholder="空欄=既定 (例: 0.9)" />
+            <label for="enhTopP" data-i18n="enh_top_p">Top-P (0.01〜1.0 / 空欄=モデル既定)</label>
+            <input id="enhTopP" type="number" step="0.05" min="0.01" max="1.0" data-i18n-placeholder="enh_top_p_ph" placeholder="空欄=既定 (例: 0.9)" />
           </div>
           <div class="field">
-            <label for="enhTopK">Top-K (1〜1000 / 空欄=モデル既定)</label>
-            <input id="enhTopK" type="number" step="1" min="1" max="1000" placeholder="空欄=既定 (例: 40)" />
+            <label for="enhTopK" data-i18n="enh_top_k">Top-K (1〜1000 / 空欄=モデル既定)</label>
+            <input id="enhTopK" type="number" step="1" min="1" max="1000" data-i18n-placeholder="enh_top_k_ph" placeholder="空欄=既定 (例: 40)" />
           </div>
         </div>
         <div class="field">
-          <label for="enhApiUrl">API エンドポイント URL</label>
+          <label for="enhApiUrl" data-i18n="enh_api_url">API エンドポイント URL</label>
           <input id="enhApiUrl" type="text" placeholder="http://127.0.0.1:1234/v1/chat/completions" />
         </div>
         <div class="field">
-          <label for="enhModel">モデル名（空欄時はローカルサーバーのロード済みモデルを自動使用）</label>
+          <label for="enhModel" data-i18n="enh_model">モデル名（空欄時はローカルサーバーのロード済みモデルを自動使用）</label>
           <div class="input-with-btn">
-            <input id="enhModel" type="text" placeholder="例: qwen3-14b / gemini-2.5-flash" />
-            <button type="button" id="btnProbeEnhancer" class="btn btn-sm">接続テスト＆一覧</button>
+            <input id="enhModel" type="text" data-i18n-placeholder="enh_model_ph" placeholder="例: qwen3-14b / gemini-2.5-flash" />
+            <button type="button" id="btnProbeEnhancer" class="btn btn-sm" data-i18n="btn_probe_enhancer">接続テスト＆一覧</button>
           </div>
           <select id="enhModelList" class="hidden" style="margin-top:4px"></select>
         </div>
         <div class="field">
-          <label for="enhApiKey">API キー（ローカル LM Studio / Ollama は空欄でOK）</label>
-          <input id="enhApiKey" type="password" placeholder="保存済みの場合は空欄のままで維持されます" />
+          <label for="enhApiKey" data-i18n="enh_api_key">API キー（ローカル LM Studio / Ollama は空欄でOK）</label>
+          <input id="enhApiKey" type="password" data-i18n-placeholder="enh_api_key_ph" placeholder="保存済みの場合は空欄のままで維持されます" />
         </div>
         <div class="field checkbox-field">
-          <label><input id="enhVision" type="checkbox" /> 開始キーフレーム/参照画像も Vision LLM に渡す（Vision 対応モデル用）</label>
+          <label><input id="enhVision" type="checkbox" /> <span data-i18n="enh_vision">開始キーフレーム/参照画像も Vision LLM に渡す（Vision 対応モデル用）</span></label>
         </div>
         <div class="field checkbox-field">
-          <label><input id="enhDefaultOn" type="checkbox" checked /> 起動時に「プロンプト強化」を既定で ON にする</label>
+          <label><input id="enhDefaultOn" type="checkbox" checked /> <span data-i18n="enh_default_on">起動時に「プロンプト強化」を既定で ON にする</span></label>
         </div>
 
-        <div class="subhead">エンハンサー用システムプロンプト（確認・カスタマイズ）</div>
+        <div class="subhead" data-i18n="enh_sys_subhead">エンハンサー用システムプロンプト（確認・カスタマイズ）</div>
         <div class="row-2">
           <div class="field">
-            <label for="enhEditStyleSelect">確認・編集するテンプレート</label>
+            <label for="enhEditStyleSelect" data-i18n="enh_edit_template">確認・編集するテンプレート</label>
             <select id="enhEditStyleSelect">
-              <option value="h3_enhance">H3向け英語強化（標準）</option>
-              <option value="h3_structured">H3構造化テンプレート (summary / detailed_description / overall_soundscape)</option>
-              <option value="translate_faithful">忠実な英訳のみ</option>
+              <option value="h3_enhance" data-i18n="enh_style_standard">H3向け英語強化（標準）</option>
+              <option value="h3_structured" data-i18n="enh_style_structured">H3構造化テンプレート (summary / detailed_description / overall_soundscape)</option>
+              <option value="translate_faithful" data-i18n="enh_style_faithful">忠実な英訳のみ</option>
             </select>
           </div>
           <div class="field">
-            <label for="enhDefaultStyle">起動時の既定モード</label>
+            <label for="enhDefaultStyle" data-i18n="enh_default_mode">起動時の既定モード</label>
             <select id="enhDefaultStyle">
-              <option value="h3_enhance">H3向け英語強化（標準）</option>
-              <option value="h3_structured">H3構造化テンプレート</option>
-              <option value="translate_faithful">忠実な英訳のみ</option>
+              <option value="h3_enhance" data-i18n="enh_style_standard">H3向け英語強化（標準）</option>
+              <option value="h3_structured" data-i18n="enh_style_structured_short">H3構造化テンプレート</option>
+              <option value="translate_faithful" data-i18n="enh_style_faithful">忠実な英訳のみ</option>
             </select>
           </div>
         </div>
         <div class="field">
           <div class="label-row">
-            <label for="enhSysPromptEditor">LLM へ渡すシステムプロンプト <span id="enhSysStatusBadge" class="badge badge-muted">既定</span></label>
-            <button type="button" id="btnResetEnhSysPrompt" class="btn btn-xs">↺ このテンプレートを既定に戻す</button>
+            <label for="enhSysPromptEditor"><span data-i18n="enh_sys_label">LLM へ渡すシステムプロンプト</span> <span id="enhSysStatusBadge" class="badge badge-muted" data-i18n="enh_sys_default">既定</span></label>
+            <button type="button" id="btnResetEnhSysPrompt" class="btn btn-xs" data-i18n="btn_reset_enh_sys">↺ このテンプレートを既定に戻す</button>
           </div>
           <textarea id="enhSysPromptEditor" rows="9" style="font-family: Consolas, monospace; font-size: 11.5px;"></textarea>
         </div>
 
         <div id="enhProbeStatus" class="status-msg"></div>
         <div class="action-bar">
-          <button type="button" id="btnSaveEnhancer" class="btn btn-primary">設定を保存</button>
+          <button type="button" id="btnSaveEnhancer" class="btn btn-primary" data-i18n="btn_save_enhancer">設定を保存</button>
         </div>
       </div>
     </div>
@@ -600,12 +614,12 @@
     <div class="modal-dialog modal-prompt-editor">
       <div class="modal-head">
         <div class="prompt-editor-head-left">
-          <span id="promptEditorTitle" class="modal-title">プロンプト拡大編集</span>
+          <span id="promptEditorTitle" class="modal-title" data-i18n="pe_title">プロンプト拡大編集</span>
           <div id="promptEditorTabs" class="prompt-editor-tabs"></div>
         </div>
         <div class="head-actions">
-          <span id="promptEditorStats" class="badge badge-muted">0文字 / 1行</span>
-          <button type="button" id="btnClosePromptEditor" class="btn btn-xs">✕ 閉じる</button>
+          <span id="promptEditorStats" class="badge badge-muted">0 / 1</span>
+          <button type="button" id="btnClosePromptEditor" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
         </div>
       </div>
       <div class="prompt-editor-body">
@@ -613,10 +627,10 @@
         <textarea id="promptEditorTextarea" class="prompt-editor-textarea" spellcheck="false"></textarea>
       </div>
       <div class="prompt-editor-foot">
-        <span class="prompt-editor-shortcut">Ctrl+Enter で適用して閉じる / タブ切替で各プロンプト間を移動できます</span>
+        <span class="prompt-editor-shortcut" data-i18n="pe_shortcut">Ctrl+Enter で適用して閉じる / タブ切替で各プロンプト間を移動できます</span>
         <div class="head-actions">
-          <button type="button" id="btnCancelPromptEditor" class="btn btn-sm">変更を破棄</button>
-          <button type="button" id="btnApplyPromptEditor" class="btn btn-sm btn-primary">適用して閉じる</button>
+          <button type="button" id="btnCancelPromptEditor" class="btn btn-sm" data-i18n="pe_discard">変更を破棄</button>
+          <button type="button" id="btnApplyPromptEditor" class="btn btn-sm btn-primary" data-i18n="pe_apply">適用して閉じる</button>
         </div>
       </div>
     </div>
@@ -626,7 +640,7 @@
   <div id="appDialogModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-dialog modal-app-dialog">
       <div class="modal-head">
-        <span id="appDialogTitle" class="modal-title">確認</span>
+        <span id="appDialogTitle" class="modal-title" data-i18n="dlg_confirm">確認</span>
         <button type="button" id="btnCloseAppDialog" class="btn btn-xs">✕</button>
       </div>
       <div class="app-dialog-body">
@@ -636,8 +650,8 @@
         <div id="appDialogFields" class="app-dialog-fields hidden"></div>
       </div>
       <div class="app-dialog-foot">
-        <button type="button" id="btnAppDialogCancel" class="btn btn-sm">キャンセル</button>
-        <button type="button" id="btnAppDialogConfirm" class="btn btn-sm btn-primary">OK</button>
+        <button type="button" id="btnAppDialogCancel" class="btn btn-sm" data-i18n="dlg_cancel">キャンセル</button>
+        <button type="button" id="btnAppDialogConfirm" class="btn btn-sm btn-primary" data-i18n="dlg_ok">OK</button>
       </div>
     </div>
   </div>
@@ -646,10 +660,10 @@
   <div id="mediaModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-dialog">
       <div class="modal-head">
-        <span id="modalTitle" class="modal-title">プレビュー</span>
+        <span id="modalTitle" class="modal-title">Preview</span>
         <div class="head-actions">
-          <a id="modalDownloadBtn" class="btn btn-xs btn-accent" href="#">⬇ ダウンロード</a>
-          <button type="button" id="btnCloseModal" class="btn btn-xs">✕ 閉じる</button>
+          <a id="modalDownloadBtn" class="btn btn-xs btn-accent" href="#" data-i18n="dl_btn">⬇ ダウンロード</a>
+          <button type="button" id="btnCloseModal" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
         </div>
       </div>
       <div id="modalBody" class="modal-body"></div>
@@ -657,6 +671,7 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
+  <script src="/i18n.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
