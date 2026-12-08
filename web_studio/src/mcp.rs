@@ -12,7 +12,11 @@ use crate::store::{
     CutLinkSource, CutRecord, KeyframeEntry, ProjectData, ProjectStore, TakeAssets, TakeRecord,
     make_unique_id, mime_from_ext, now_unix_secs, sanitize_id,
 };
-use crate::{AppState, build_take_from_body, load_vision_images_for_enhance, submit_generation_job};
+use crate::zip_io;
+use crate::{
+    AppState, build_prepared_backup_entries, build_take_from_body, load_vision_images_for_enhance,
+    plan_project_backup_files, submit_generation_job,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::net::TcpStream;
@@ -417,6 +421,7 @@ fn dispatch_tool(state: &AppState, sid: Option<&str>, name: &str, args: &JsonVal
         "list_projects" => tool_list_projects(state, sid),
         "create_project" => tool_create_project(state, sid, args),
         "select_project" => tool_select_project(state, sid, args),
+        "backup_project" => tool_backup_project(state, sid, args),
         "delete_project" => tool_delete_project(state, sid, args),
         "list_cuts" => tool_list_cuts(state, sid, args),
         "create_cut" => tool_create_cut(state, sid, args),
@@ -1067,7 +1072,8 @@ fn tool_enhance_prompt(state: &AppState, sid: Option<&str>, args: &JsonValue) ->
                         sm.get_u64("frames").unwrap_or(124) as usize
                     };
                     aligned_v = align_h3_frames(rf).min(362);
-                    assets_v = sm.get("assets").map(TakeAssets::from_json).unwrap_or_default();
+                    let raw_assets = sm.get("assets").map(TakeAssets::from_json).unwrap_or_default();
+                    assets_v = filter_disabled_assets(&raw_assets, sm.get("disabled_materials"));
                     amode_v = sm.get_str("audio_mode").unwrap_or("auto").to_string();
                     if args.get_str("enhance_style").is_none() {
                         if let Some(st_s) = sm.get_str("enhance_style") {
@@ -1246,6 +1252,90 @@ fn tool_select_project(state: &AppState, sid: Option<&str>, args: &JsonValue) ->
         "cuts".into(),
         JsonValue::Array(proj.cuts.iter().map(CutRecord::to_json).collect()),
     );
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_backup_project(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let include_history = args.get_bool("include_history").unwrap_or(true);
+    let include_renders = args.get_bool("include_renders").unwrap_or(false);
+    let save_to = args.get_str("save_to").filter(|s| !s.trim().is_empty());
+
+    let (proj_json_bytes, files, summary) = {
+        let st = state.store.lock().unwrap();
+        let proj = match st.load_project(&pid) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        };
+        match plan_project_backup_files(&st, &proj, include_history, include_renders) {
+            Ok(x) => x,
+            Err(e) => return tool_err(e),
+        }
+    };
+
+    let base_url = base_http_url(state);
+    let download_url = format!(
+        "{}/api/projects/{}/backup?include_history={}&include_renders={}",
+        base_url,
+        pid,
+        if include_history { 1 } else { 0 },
+        if include_renders { 1 } else { 0 }
+    );
+
+    let mut saved_path_str: Option<String> = None;
+    let mut actual_bytes: Option<u64> = None;
+    if let Some(dst_raw) = save_to {
+        let dst_p = Path::new(dst_raw);
+        let final_dst = if dst_p.is_dir() || dst_raw.ends_with('\\') || dst_raw.ends_with('/') {
+            dst_p.join(&summary.file_name)
+        } else {
+            dst_p.to_path_buf()
+        };
+        if let Some(parent) = final_dst.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return tool_err(format!("Failed to create destination dir: {}", e));
+                }
+            }
+        }
+        let entries = match build_prepared_backup_entries(proj_json_bytes, files) {
+            Ok(e) => e,
+            Err(e) => return tool_err(e),
+        };
+        let mut f = match fs::File::create(&final_dst) {
+            Ok(f) => f,
+            Err(e) => return tool_err(format!("Failed to create backup zip: {}", e)),
+        };
+        match zip_io::write_zip64_store(&entries, &mut f) {
+            Ok(n) => {
+                actual_bytes = Some(n);
+                saved_path_str = Some(final_dst.to_string_lossy().to_string());
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&final_dst);
+                return tool_err(e);
+            }
+        }
+    }
+
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(pid));
+    m.insert("project_name".into(), JsonValue::Str(summary.project_name));
+    m.insert("include_history".into(), JsonValue::Bool(include_history));
+    m.insert("include_renders".into(), JsonValue::Bool(include_renders));
+    m.insert("file_name".into(), JsonValue::Str(summary.file_name));
+    m.insert("file_count".into(), JsonValue::Number(summary.file_count as f64));
+    m.insert(
+        "estimated_size_bytes".into(),
+        JsonValue::Number(actual_bytes.unwrap_or(summary.estimated_size_bytes) as f64),
+    );
+    m.insert("download_url".into(), JsonValue::Str(download_url));
+    if let Some(sp) = saved_path_str {
+        m.insert("saved_to".into(), JsonValue::Str(sp));
+    }
     tool_result(JsonValue::from_obj(m), false)
 }
 
@@ -1918,6 +2008,7 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         }
         sm.insert("assets".into(), assets.to_json());
         sm.insert("enhanced_prompt".into(), JsonValue::Null);
+        sm.insert("enhanced_negative_prompt".into(), JsonValue::Null);
         let settings_val = JsonValue::from_obj(sm);
         proj.cuts[cidx].settings = Some(settings_val.clone());
         let cut_clone = proj.cuts[cidx].clone();
@@ -2117,6 +2208,7 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         let dm_val = JsonValue::from_obj(dm);
         sm.insert("disabled_materials".into(), dm_val.clone());
         sm.insert("enhanced_prompt".into(), JsonValue::Null);
+        sm.insert("enhanced_negative_prompt".into(), JsonValue::Null);
         let settings_val = JsonValue::from_obj(sm);
         proj.cuts[cidx].settings = Some(settings_val.clone());
         let cut_clone = proj.cuts[cidx].clone();
@@ -2367,6 +2459,7 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         sm.insert("disabled_materials".into(), JsonValue::from_obj(dm));
     }
     sm.insert("enhanced_prompt".into(), JsonValue::Null);
+    sm.insert("enhanced_negative_prompt".into(), JsonValue::Null);
     let settings_val = JsonValue::from_obj(sm);
     proj.cuts[cidx].settings = Some(settings_val.clone());
     let cut_clone = proj.cuts[cidx].clone();
@@ -3220,6 +3313,17 @@ pub fn tools_manifest() -> JsonValue {
             "Select an active project by ID and return its cuts.",
             vec![("project_id", prop("string", "Project ID to select."))],
             &["project_id"],
+        ),
+        tool_def(
+            "backup_project",
+            "Return a project backup ZIP download URL (optionally saving the ZIP to save_to). Choose whether to include generation history and sequence renders.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("include_history", prop("boolean", "Include generated takes & outputs (default true).")),
+                ("include_renders", prop("boolean", "Include sequence rendered videos (default false).")),
+                ("save_to", prop("string", "Optional local file path or directory to save the ZIP directly.")),
+            ],
+            &[],
         ),
         tool_def(
             "delete_project",

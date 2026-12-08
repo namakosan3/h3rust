@@ -1786,6 +1786,13 @@ impl JobManager {
         any_q || self.has_running_job().is_some()
     }
 
+    pub fn has_active_jobs_for_project(&self, project_id: &str) -> bool {
+        let guard = self.jobs.lock().unwrap();
+        guard
+            .values()
+            .any(|j| j.project_id == project_id && (j.status == "running" || j.status == "queued"))
+    }
+
     pub fn active_take_ids(&self) -> std::collections::HashSet<String> {
         let guard = self.jobs.lock().unwrap();
         guard

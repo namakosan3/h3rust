@@ -63,6 +63,7 @@
 | `list_projects` | プロジェクト一覧と選択中プロジェクトを取得 | なし |
 | `create_project` | プロジェクトを新規作成 | `name` (必須), `default_width`, `default_height`, `default_fps`, `select` |
 | `select_project` | 操作対象プロジェクトを選択 | `project_id` (必須) |
+| `backup_project` | プロジェクトのバックアップ ZIP ダウンロード URL を取得（任意でローカル保存も可） | `project_id`, `include_history` (既定 `true`), `include_renders` (既定 `false`), `save_to` |
 | `delete_project` | プロジェクトを削除 | `project_id` (必須) |
 | `list_cuts` | プロジェクト内のカット一覧（カット番号昇順）を取得 | `project_id` |
 | `create_cut` | カットを新規作成 | `project_id`, `number`, `name`, `select` |

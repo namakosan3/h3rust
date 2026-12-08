@@ -1,10 +1,10 @@
 use crate::json::JsonValue;
 use crate::store::mime_from_ext;
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct HttpRequest {
     pub method: String,
@@ -12,6 +12,7 @@ pub struct HttpRequest {
     pub query: HashMap<String, String>,
     pub headers: HashMap<String, String>, // lowercased keys
     pub body: Vec<u8>,
+    pub body_file: Option<PathBuf>,
 }
 
 pub fn percent_decode(s: &str) -> String {
@@ -50,7 +51,10 @@ pub fn percent_encode_rfc5987(s: &str) -> String {
     out
 }
 
-pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
+pub fn read_request_with_spool_dir(
+    stream: &mut TcpStream,
+    spool_dir: Option<&Path>,
+) -> Result<HttpRequest, String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut req_line = String::new();
     let n = reader.read_line(&mut req_line).map_err(|e| e.to_string())?;
@@ -101,6 +105,103 @@ pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     let is_chunked = headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+
+    // Stream large project restore uploads directly to a temporary file (O(1) RAM, up to 64 GiB)
+    let spool_to_file = method == "POST"
+        && path.starts_with("/api/projects/")
+        && path.ends_with("/restore")
+        && spool_dir.is_some();
+
+    if spool_to_file {
+        let dir = spool_dir.unwrap().join("_tmp_uploads");
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir _tmp_uploads: {}", e))?;
+        let tmp_path = dir.join(format!("{}.zip", crate::store::make_unique_id("restore")));
+        let max_bytes: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB cap
+        let res: Result<(), String> = (|| {
+            let mut out = File::create(&tmp_path).map_err(|e| format!("create temp zip: {}", e))?;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut written: u64 = 0;
+            if is_chunked {
+                loop {
+                    let mut size_line = String::new();
+                    let n = reader.read_line(&mut size_line).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    let hex = size_line
+                        .trim()
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if hex.is_empty() {
+                        continue;
+                    }
+                    let mut rem = u64::from_str_radix(hex, 16)
+                        .map_err(|_| format!("invalid chunk size: {}", hex))?;
+                    if rem == 0 {
+                        let mut tr = String::new();
+                        loop {
+                            tr.clear();
+                            let tn = reader.read_line(&mut tr).map_err(|e| e.to_string())?;
+                            if tn == 0 || tr.trim().is_empty() {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    if written.saturating_add(rem) > max_bytes {
+                        return Err("payload too large".to_string());
+                    }
+                    while rem > 0 {
+                        let to_read = (rem as usize).min(buf.len());
+                        reader
+                            .read_exact(&mut buf[..to_read])
+                            .map_err(|e| format!("read chunk body: {}", e))?;
+                        out.write_all(&buf[..to_read])
+                            .map_err(|e| format!("write temp zip: {}", e))?;
+                        rem -= to_read as u64;
+                        written += to_read as u64;
+                    }
+                    let mut crlf = [0u8; 2];
+                    let _ = reader.read_exact(&mut crlf);
+                }
+            } else {
+                let content_len: u64 = headers
+                    .get("content-length")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if content_len > max_bytes {
+                    return Err("payload too large".to_string());
+                }
+                let mut rem = content_len;
+                while rem > 0 {
+                    let to_read = (rem as usize).min(buf.len());
+                    reader
+                        .read_exact(&mut buf[..to_read])
+                        .map_err(|e| format!("read upload body: {}", e))?;
+                    out.write_all(&buf[..to_read])
+                        .map_err(|e| format!("write temp zip: {}", e))?;
+                    rem -= to_read as u64;
+                }
+            }
+            out.flush().map_err(|e| format!("flush temp zip: {}", e))?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        return Ok(HttpRequest {
+            method,
+            path,
+            query,
+            headers,
+            body: Vec::new(),
+            body_file: Some(tmp_path),
+        });
+    }
+
     let mut body = Vec::new();
     if is_chunked {
         loop {
@@ -148,7 +249,7 @@ pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
             .get("content-length")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        // Cap upload size at 2 GiB
+        // Cap in-memory upload size at 2 GiB
         if content_len > 2 * 1024 * 1024 * 1024 {
             return Err("payload too large".to_string());
         }
@@ -164,6 +265,7 @@ pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         query,
         headers,
         body,
+        body_file: None,
     })
 }
 

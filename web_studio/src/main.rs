@@ -7,19 +7,21 @@ mod mcp;
 mod media;
 mod sha256;
 mod store;
+mod zip_io;
 
 use config::AppConfig;
 use engine::{JobManager, JobMeta, ModelInventory, PendingEnhance, align_h3_frames, detect_gpus, resolve_generation_plan, system_prompt_presets_json};
 use enhancer::{EnhanceContext, EnhancerConfig};
-use http::{HttpRequest, read_request, send_bytes, send_error, send_file, send_json};
+use http::{HttpRequest, read_request_with_spool_dir, send_bytes, send_error, send_file, send_json};
 use json::JsonValue;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use store::{CutLinkSource, CutRecord, ProjectStore, TakeAssets, TakeRecord, make_unique_id, now_unix_secs, sanitize_id};
+use store::{CutLinkSource, CutRecord, ProjectData, ProjectStore, TakeAssets, TakeRecord, make_unique_id, now_unix_secs, sanitize_id};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
@@ -98,11 +100,21 @@ fn serve_web_asset(stream: &mut TcpStream, cfg: &AppConfig, file: &str, mime: &s
     send_bytes(stream, 200, "OK", mime, embedded.as_bytes());
 }
 
+struct TempFileGuard(Option<PathBuf>);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
-    let req = match read_request(&mut stream) {
+    let req = match read_request_with_spool_dir(&mut stream, Some(&state.cfg.data_dir)) {
         Ok(r) => r,
         Err(_) => return,
     };
+    let _tmp_guard = TempFileGuard(req.body_file.clone());
 
     // Streamable HTTP MCP endpoint (/mcp)
     if req.path == "/mcp" || req.path == "/mcp/" {
@@ -203,6 +215,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         ("GET", ["api", "projects"]) => handle_list_projects(&mut stream, &state),
         ("POST", ["api", "projects"]) => handle_create_project(&mut stream, &req, &state),
         ("GET", ["api", "projects", pid]) => handle_get_project(&mut stream, pid, &state),
+        ("GET", ["api", "projects", pid, "backup-info"]) => handle_backup_info(&mut stream, pid, &state),
+        ("GET", ["api", "projects", pid, "backup"]) => handle_backup_project(&mut stream, pid, &req, &state),
+        ("POST", ["api", "projects", pid, "restore"]) => handle_restore_project(&mut stream, pid, &req, &state),
         ("PATCH", ["api", "projects", pid]) => handle_update_project(&mut stream, pid, &req, &state),
         ("DELETE", ["api", "projects", pid]) => handle_delete_project(&mut stream, pid, &state),
         ("POST", ["api", "projects", pid, "cuts"]) => handle_create_cut(&mut stream, pid, &req, &state),
@@ -1545,4 +1560,499 @@ fn handle_enhance_prompt(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
         }
         Err(e) => send_error(stream, 400, &e),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Project Backup (ZIP64 streaming) & Restore (atomic replace)
+// ---------------------------------------------------------------------------
+
+pub(crate) struct BackupPlanSummary {
+    pub project_name: String,
+    pub file_name: String,
+    pub file_count: usize,
+    pub estimated_size_bytes: u64,
+}
+
+fn sanitize_backup_file_stem(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n' | '\t' => '_',
+            _ => c,
+        })
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', ' ', '_']);
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn collect_cut_referenced_asset_ids(proj: &ProjectData) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for c in &proj.cuts {
+        if let Some(ref settings) = c.settings {
+            if let Some(assets_v) = settings.get("assets") {
+                TakeAssets::from_json(assets_v).collect_ids(&mut ids);
+            }
+        }
+    }
+    ids
+}
+
+fn build_filtered_project_for_backup(
+    proj: &ProjectData,
+    include_history: bool,
+    include_renders: bool,
+) -> (ProjectData, Vec<(String, PathBuf)>, u64) {
+    let mut out = proj.clone();
+    if !include_history {
+        out.takes.clear();
+        for c in &mut out.cuts {
+            c.active_take_id = None;
+            c.link_source = None;
+            if let Some(JsonValue::Object(ref mut sm)) = c.settings {
+                sm.insert("link_source".into(), JsonValue::Null);
+                sm.insert("last_key_link_source".into(), JsonValue::Null);
+            }
+        }
+        let keep_ids = collect_cut_referenced_asset_ids(&out);
+        out.assets.retain(|id, _| keep_ids.contains(id));
+    }
+    if !include_renders {
+        out.renders.clear();
+    }
+    (out, Vec::new(), 0)
+}
+
+pub(crate) fn plan_project_backup_files(
+    st: &ProjectStore,
+    proj: &ProjectData,
+    include_history: bool,
+    include_renders: bool,
+) -> Result<(Vec<u8>, Vec<(String, PathBuf, u64)>, BackupPlanSummary), String> {
+    let (filtered, _, _) = build_filtered_project_for_backup(proj, include_history, include_renders);
+    let proj_json_bytes = filtered.to_json().to_pretty_string().into_bytes();
+
+    let adir = st.assets_dir(&proj.id)?;
+    let odir = st.outputs_dir(&proj.id)?;
+    let rdir = st.renders_dir(&proj.id)?;
+
+    let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // 1. Assets
+    for meta in filtered.assets.values() {
+        let fname = meta.file_name();
+        let p = adir.join(&fname);
+        if let Ok(md) = fs::metadata(&p) {
+            if md.is_file() {
+                let rel = format!("assets/{}", fname);
+                if seen.insert(rel.clone()) {
+                    files.push((rel, p, md.len()));
+                }
+            }
+        }
+    }
+
+    // 2. Outputs (when include_history)
+    if include_history {
+        if let Ok(rd) = fs::read_dir(&odir) {
+            let mut out_entries: Vec<(String, PathBuf, u64)> = Vec::new();
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Ok(md) = fs::metadata(&p) {
+                    if md.is_file() {
+                        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                            if fname.ends_with(".cancel") {
+                                continue;
+                            }
+                            let rel = format!("outputs/{}", fname);
+                            if seen.insert(rel.clone()) {
+                                out_entries.push((rel, p, md.len()));
+                            }
+                        }
+                    }
+                }
+            }
+            out_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            files.extend(out_entries);
+        }
+    }
+
+    // 3. Renders (when include_renders)
+    if include_renders {
+        for r in &filtered.renders {
+            let p = rdir.join(&r.file_name);
+            if let Ok(md) = fs::metadata(&p) {
+                if md.is_file() {
+                    let rel = format!("renders/{}", r.file_name);
+                    if seen.insert(rel.clone()) {
+                        files.push((rel, p, md.len()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Exact Store ZIP64 size estimate (zero disk content hashing)
+    let mut total_payload = proj_json_bytes.len() as u64;
+    let mut header_overhead = 30u64 + "project.json".len() as u64 + 46 + "project.json".len() as u64;
+    for (rel, _, sz) in &files {
+        total_payload += *sz;
+        header_overhead += 30 + rel.len() as u64 + 46 + rel.len() as u64 + 28;
+    }
+    let estimated_size_bytes = total_payload + header_overhead + 98;
+    let stem = sanitize_backup_file_stem(&proj.name, &proj.id);
+    let suffix = match (include_history, include_renders) {
+        (true, true) => "full",
+        (true, false) => "with_history",
+        (false, true) => "settings_and_renders",
+        (false, false) => "settings_only",
+    };
+    let file_name = format!("h3rust_backup_{}_{}.zip", stem, suffix);
+    let summary = BackupPlanSummary {
+        project_name: proj.name.clone(),
+        file_name,
+        file_count: files.len() + 1,
+        estimated_size_bytes,
+    };
+    Ok((proj_json_bytes, files, summary))
+}
+
+pub(crate) fn build_prepared_backup_entries(
+    proj_json_bytes: Vec<u8>,
+    files: Vec<(String, PathBuf, u64)>,
+) -> Result<Vec<zip_io::PreparedZipEntry>, String> {
+    let mut entries = Vec::with_capacity(files.len() + 1);
+    entries.push(zip_io::PreparedZipEntry::from_bytes("project.json", proj_json_bytes));
+    for (rel, path, _) in files {
+        entries.push(zip_io::PreparedZipEntry::from_file(rel, path)?);
+    }
+    Ok(entries)
+}
+
+fn dir_files_stats(dir: &Path, skip_cancel: bool) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut total = 0u64;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if skip_cancel {
+                if let Some(n) = p.file_name().and_then(|x| x.to_str()) {
+                    if n.ends_with(".cancel") {
+                        continue;
+                    }
+                }
+            }
+            if let Ok(md) = fs::metadata(&p) {
+                if md.is_file() {
+                    count += 1;
+                    total += md.len();
+                }
+            }
+        }
+    }
+    (count, total)
+}
+
+fn handle_backup_info(stream: &mut TcpStream, pid: &str, state: &AppState) {
+    let st = state.store.lock().unwrap();
+    let proj = match st.load_project(pid) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(stream, 404, &e);
+            return;
+        }
+    };
+    let adir = match st.assets_dir(&proj.id) {
+        Ok(d) => d,
+        Err(e) => {
+            send_error(stream, 500, &e);
+            return;
+        }
+    };
+    let odir = match st.outputs_dir(&proj.id) {
+        Ok(d) => d,
+        Err(e) => {
+            send_error(stream, 500, &e);
+            return;
+        }
+    };
+    let rdir = match st.renders_dir(&proj.id) {
+        Ok(d) => d,
+        Err(e) => {
+            send_error(stream, 500, &e);
+            return;
+        }
+    };
+
+    let cut_asset_ids = collect_cut_referenced_asset_ids(&proj);
+    let mut cut_assets_count = 0usize;
+    let mut cut_assets_bytes = 0u64;
+    let mut all_assets_count = 0usize;
+    let mut all_assets_bytes = 0u64;
+    for (id, meta) in &proj.assets {
+        if let Ok(md) = fs::metadata(adir.join(meta.file_name())) {
+            if md.is_file() {
+                all_assets_count += 1;
+                all_assets_bytes += md.len();
+                if cut_asset_ids.contains(id) {
+                    cut_assets_count += 1;
+                    cut_assets_bytes += md.len();
+                }
+            }
+        }
+    }
+    let (outputs_count, outputs_bytes) = dir_files_stats(&odir, true);
+    let (renders_count, renders_bytes) = dir_files_stats(&rdir, false);
+    let has_active_jobs = state.jobs.has_active_jobs_for_project(&proj.id);
+
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(proj.id));
+    m.insert("project_name".into(), JsonValue::Str(proj.name));
+    m.insert("cut_count".into(), JsonValue::Number(proj.cuts.len() as f64));
+    m.insert("take_count".into(), JsonValue::Number(proj.takes.len() as f64));
+    m.insert("render_count".into(), JsonValue::Number(proj.renders.len() as f64));
+    m.insert("cut_assets_count".into(), JsonValue::Number(cut_assets_count as f64));
+    m.insert("cut_assets_bytes".into(), JsonValue::Number(cut_assets_bytes as f64));
+    m.insert("all_assets_count".into(), JsonValue::Number(all_assets_count as f64));
+    m.insert("all_assets_bytes".into(), JsonValue::Number(all_assets_bytes as f64));
+    m.insert("outputs_count".into(), JsonValue::Number(outputs_count as f64));
+    m.insert("outputs_bytes".into(), JsonValue::Number(outputs_bytes as f64));
+    m.insert("renders_count".into(), JsonValue::Number(renders_count as f64));
+    m.insert("renders_bytes".into(), JsonValue::Number(renders_bytes as f64));
+    m.insert("has_active_jobs".into(), JsonValue::Bool(has_active_jobs));
+    send_json(stream, 200, &JsonValue::from_obj(m));
+}
+
+fn parse_query_bool(req: &HttpRequest, key: &str, default: bool) -> bool {
+    match req.query.get(key).map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref v) if v == "1" || v == "true" || v == "yes" || v == "on" => true,
+        Some(ref v) if v == "0" || v == "false" || v == "no" || v == "off" => false,
+        _ => default,
+    }
+}
+
+fn handle_backup_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: &AppState) {
+    let include_history = parse_query_bool(req, "include_history", true);
+    let include_renders = parse_query_bool(req, "include_renders", false);
+
+    let (proj_json_bytes, files, summary) = {
+        let st = state.store.lock().unwrap();
+        let proj = match st.load_project(pid) {
+            Ok(p) => p,
+            Err(e) => {
+                send_error(stream, 404, &e);
+                return;
+            }
+        };
+        match plan_project_backup_files(&st, &proj, include_history, include_renders) {
+            Ok(x) => x,
+            Err(e) => {
+                send_error(stream, 500, &e);
+                return;
+            }
+        }
+    };
+
+    let entries = match build_prepared_backup_entries(proj_json_bytes, files) {
+        Ok(e) => e,
+        Err(e) => {
+            send_error(stream, 500, &e);
+            return;
+        }
+    };
+
+    let total_size = zip_io::compute_zip64_store_size(&entries);
+    let ascii_fallback: String = summary
+        .file_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    let encoded_name = http::percent_encode_rfc5987(&summary.file_name);
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"; filename*=UTF-8''{}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        total_size, ascii_fallback, encoded_name
+    );
+    if stream.write_all(hdr.as_bytes()).is_err() {
+        return;
+    }
+    let _ = zip_io::write_zip64_store(&entries, stream);
+}
+
+fn handle_restore_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: &AppState) {
+    if sanitize_id(pid).is_err() {
+        send_error(stream, 400, "invalid project id");
+        return;
+    }
+    if state.jobs.has_active_jobs_for_project(pid) {
+        send_error(
+            stream,
+            409,
+            "このプロジェクトに実行中または待機中の動画生成ジョブがあるためリストアできません（完了またはキャンセル後に実行してください）",
+        );
+        return;
+    }
+    let Some(ref zip_path) = req.body_file else {
+        send_error(stream, 400, "バックアップ ZIP ファイルが送信されていません");
+        return;
+    };
+    if fs::metadata(zip_path).map(|m| m.len()).unwrap_or(0) < 22 {
+        send_error(stream, 400, "有効な ZIP ファイルではありません");
+        return;
+    }
+
+    let name_mode = req
+        .query
+        .get("name_mode")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "keep".to_string());
+
+    // Confirm target project exists & remember its current name
+    let (target_dir, current_name, root_dir) = {
+        let st = state.store.lock().unwrap();
+        let cur_proj = match st.load_project(pid) {
+            Ok(p) => p,
+            Err(e) => {
+                send_error(stream, 404, &e);
+                return;
+            }
+        };
+        let pdir = match st.project_dir(pid) {
+            Ok(d) => d,
+            Err(e) => {
+                send_error(stream, 400, &e);
+                return;
+            }
+        };
+        (pdir, cur_proj.name, st.root_dir.clone())
+    };
+
+    let stage_dir = root_dir.join(format!("_restore_stage_{}", make_unique_id("stg")));
+    struct DirCleanupGuard(Option<PathBuf>);
+    impl Drop for DirCleanupGuard {
+        fn drop(&mut self) {
+            if let Some(d) = self.0.take() {
+                let _ = fs::remove_dir_all(d);
+            }
+        }
+    }
+    let mut stage_guard = DirCleanupGuard(Some(stage_dir.clone()));
+
+    let (extracted_files, extracted_bytes) = match zip_io::extract_project_zip(zip_path, &stage_dir) {
+        Ok(x) => x,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+
+    // Parse & validate project.json inside staged directory
+    let staged_json_path = stage_dir.join("project.json");
+    let raw_json = match fs::read_to_string(&staged_json_path) {
+        Ok(s) => s,
+        Err(e) => {
+            send_error(stream, 400, &format!("project.json 読み込み失敗: {}", e));
+            return;
+        }
+    };
+    let parsed_val = match json::parse_json(&raw_json) {
+        Ok(v) => v,
+        Err(e) => {
+            send_error(stream, 400, &format!("project.json が不正です: {}", e));
+            return;
+        }
+    };
+    let Some(mut restored) = ProjectData::from_json(&parsed_val) else {
+        send_error(stream, 400, "project.json のデータ構造が不正です");
+        return;
+    };
+
+    let backup_project_name = restored.name.clone();
+    restored.id = pid.to_string();
+    restored.updated_at = now_unix_secs();
+    if name_mode != "backup" {
+        restored.name = current_name;
+    }
+    // Normalize any in-flight take states from backup snapshot
+    for t in &mut restored.takes {
+        if t.status == "running" || t.status == "queued" {
+            t.status = "cancelled".to_string();
+            if t.error.is_none() {
+                t.error = Some("バックアップ時の未完了ジョブをキャンセル状態へ変換しました".to_string());
+            }
+        }
+    }
+    if restored.cuts.is_empty() {
+        let cid = make_unique_id("cut");
+        restored.last_selected_cut_id = Some(cid.clone());
+        restored.cuts.push(CutRecord {
+            id: cid,
+            number: 0,
+            name: "Cut 0".to_string(),
+            active_take_id: None,
+            link_source: None,
+            settings: None,
+            created_at: now_unix_secs(),
+        });
+    }
+
+    if let Err(e) = fs::write(&staged_json_path, restored.to_json().to_pretty_string()) {
+        send_error(stream, 500, &format!("project.json 更新失敗: {}", e));
+        return;
+    }
+
+    // Atomic directory swap under store lock
+    let old_backup_dir = root_dir.join(format!("_restore_old_{}", make_unique_id("old")));
+    {
+        let _st = state.store.lock().unwrap();
+        if state.jobs.has_active_jobs_for_project(pid) {
+            send_error(
+                stream,
+                409,
+                "このプロジェクトで動画生成が開始されたためリストアを中止しました",
+            );
+            return;
+        }
+        if target_dir.exists() {
+            if let Err(e) = fs::rename(&target_dir, &old_backup_dir) {
+                send_error(
+                    stream,
+                    500,
+                    &format!("既存プロジェクトの退避に失敗しました（別プロセスがファイルを開いている可能性があります）: {}", e),
+                );
+                return;
+            }
+        }
+        if let Err(e) = fs::rename(&stage_dir, &target_dir) {
+            // Rollback
+            if old_backup_dir.exists() {
+                let _ = fs::rename(&old_backup_dir, &target_dir);
+            }
+            send_error(stream, 500, &format!("リストア反映に失敗しました: {}", e));
+            return;
+        }
+        // Stage moved into target_dir successfully; disarm stage cleanup and remove old dir
+        stage_guard.0 = None;
+    }
+    if old_backup_dir.exists() {
+        let _ = fs::remove_dir_all(&old_backup_dir);
+    }
+
+    let mut m = JsonValue::obj();
+    m.insert("ok".into(), JsonValue::Bool(true));
+    m.insert("project_id".into(), JsonValue::Str(restored.id));
+    m.insert("project_name".into(), JsonValue::Str(restored.name));
+    m.insert("backup_project_name".into(), JsonValue::Str(backup_project_name));
+    m.insert("cuts".into(), JsonValue::Number(restored.cuts.len() as f64));
+    m.insert("takes".into(), JsonValue::Number(restored.takes.len() as f64));
+    m.insert("renders".into(), JsonValue::Number(restored.renders.len() as f64));
+    m.insert("assets".into(), JsonValue::Number(restored.assets.len() as f64));
+    m.insert("extracted_files".into(), JsonValue::Number(extracted_files as f64));
+    m.insert("extracted_bytes".into(), JsonValue::Number(extracted_bytes as f64));
+    send_json(stream, 200, &JsonValue::from_obj(m));
 }

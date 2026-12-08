@@ -47,6 +47,8 @@
         <label for="projectSelect" data-i18n="project_label">プロジェクト</label>
         <select id="projectSelect"></select>
         <button id="btnNewProject" class="btn btn-sm" data-i18n="btn_new_project">+ 新規</button>
+        <button id="btnBackupProject" class="btn btn-sm" data-i18n="btn_backup_project" data-i18n-title="btn_backup_tip" title="選択中プロジェクトをZIPでバックアップ">📦 バックアップ</button>
+        <button id="btnRestoreProject" class="btn btn-sm" data-i18n="btn_restore_project" data-i18n-title="btn_restore_tip" title="バックアップZIPから選択中プロジェクトを置き換えてリストア">📥 リストア</button>
       </div>
       <div class="control-group">
         <label for="gpuSelect" data-i18n="gpu_label">利用GPU</label>
@@ -702,6 +704,91 @@
         </div>
       </div>
       <div id="takeSettingsBody" class="take-settings-body"></div>
+    </div>
+  </div>
+
+  <!-- Project Backup Modal -->
+  <div id="backupModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-app-dialog modal-backup">
+      <div class="modal-head">
+        <span class="modal-title" data-i18n="bk_modal_title">📦 プロジェクトのバックアップ (ZIP)</span>
+        <button type="button" id="btnCloseBackupModal" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
+      </div>
+      <div class="app-dialog-body">
+        <div id="bkProjectSummary" class="bk-summary"></div>
+        <div id="bkActiveWarn" class="bk-warn hidden" data-i18n="bk_active_warn">⚠ このプロジェクトで生成ジョブが進行中です。完了後のバックアップをおすすめします。</div>
+        <div class="bk-options">
+          <label class="bk-opt-row">
+            <input type="checkbox" id="bkIncludeHistory" checked />
+            <div>
+              <strong data-i18n="bk_inc_history">生成履歴を含める</strong>
+              <div id="bkHistorySize" class="hint" style="margin:2px 0 0"></div>
+            </div>
+          </label>
+          <label class="bk-opt-row">
+            <input type="checkbox" id="bkIncludeRenders" />
+            <div>
+              <strong data-i18n="bk_inc_renders">連続レンダリング済み動画も含める</strong>
+              <div id="bkRendersSize" class="hint" style="margin:2px 0 0"></div>
+            </div>
+          </label>
+        </div>
+        <div class="bk-total-box">
+          <span data-i18n="bk_est_total">ZIP 予想サイズ</span>
+          <strong id="bkEstTotal">—</strong>
+        </div>
+      </div>
+      <div class="app-dialog-foot">
+        <button type="button" id="btnCancelBackupModal" class="btn btn-sm" data-i18n="dlg_cancel">キャンセル</button>
+        <button type="button" id="btnDownloadBackup" class="btn btn-sm btn-primary" data-i18n="bk_download_btn">⬇ ZIP をダウンロード</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Project Restore Modal -->
+  <div id="restoreModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-app-dialog modal-backup">
+      <div class="modal-head">
+        <span class="modal-title" data-i18n="rs_modal_title">📥 バックアップからリストア</span>
+        <button type="button" id="btnCloseRestoreModal" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
+      </div>
+      <div class="app-dialog-body">
+        <div id="rsTargetBanner" class="bk-warn"></div>
+        <div class="field" style="margin-top:10px">
+          <label for="restoreZipInput" data-i18n="rs_file_label">バックアップ ZIP ファイルを選択</label>
+          <input id="restoreZipInput" type="file" accept=".zip,application/zip" />
+          <div id="rsFileMeta" class="hint" style="margin:4px 0 0"></div>
+        </div>
+        <div class="bk-options" style="margin-top:10px">
+          <label class="bk-opt-row">
+            <input type="radio" name="rsNameMode" value="keep" checked />
+            <div>
+              <strong id="rsNameKeepLabel" data-i18n="rs_name_keep">現在のプロジェクト名を維持する</strong>
+              <div class="hint" style="margin:2px 0 0" data-i18n="rs_name_keep_desc">別名で新規作成したプロジェクトに読み込むときにおすすめ</div>
+            </div>
+          </label>
+          <label class="bk-opt-row">
+            <input type="radio" name="rsNameMode" value="backup" />
+            <div>
+              <strong data-i18n="rs_name_backup">バックアップ時のプロジェクト名を使用する</strong>
+              <div class="hint" style="margin:2px 0 0" data-i18n="rs_name_backup_desc">ZIP 内の project.json に記録されたプロジェクト名に置き換えます</div>
+            </div>
+          </label>
+        </div>
+        <div id="rsProgressWrap" class="hidden" style="margin-top:10px">
+          <div class="job-top">
+            <span id="rsProgressText">アップロード中...</span>
+            <span id="rsProgressPct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="rsProgressFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+      </div>
+      <div class="app-dialog-foot">
+        <button type="button" id="btnCancelRestoreModal" class="btn btn-sm" data-i18n="dlg_cancel">キャンセル</button>
+        <button type="button" id="btnExecuteRestore" class="btn btn-sm btn-danger" disabled data-i18n="rs_exec_btn">選択中プロジェクトを置き換えてリストア</button>
+      </div>
     </div>
   </div>
 

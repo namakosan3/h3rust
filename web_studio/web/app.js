@@ -3453,6 +3453,185 @@ function bindEvents() {
     showToast(`プロジェクト「${p.name}」を作成しました`);
   });
 
+  // Project Backup & Restore Modals
+  let currentBackupInfo = null;
+  let isRestoringProject = false;
+
+  function fmtBytes(n) {
+    const v = Number(n) || 0;
+    if (v >= 1024 * 1024 * 1024) return `${(v / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+    if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MiB`;
+    if (v >= 1024) return `${(v / 1024).toFixed(1)} KiB`;
+    return `${v} B`;
+  }
+
+  function updateBackupSizeEstimate() {
+    if (!currentBackupInfo) return;
+    const info = currentBackupInfo;
+    const incHist = $("bkIncludeHistory").checked;
+    const incRend = $("bkIncludeRenders").checked;
+    const assetsBytes = incHist ? info.all_assets_bytes : info.cut_assets_bytes;
+    const histBytes = incHist ? info.outputs_bytes : 0;
+    const rendBytes = incRend ? info.renders_bytes : 0;
+    const total = assetsBytes + histBytes + rendBytes;
+    $("bkHistorySize").textContent = incHist
+      ? `履歴 ${info.take_count}件 (${fmtBytes(info.outputs_bytes)}) ＋ 全素材 ${info.all_assets_count}件 (${fmtBytes(info.all_assets_bytes)})`
+      : `OFF時: カット設定＆参照素材 ${info.cut_assets_count}件のみ (${fmtBytes(info.cut_assets_bytes)})`;
+    $("bkRendersSize").textContent = `連続レンダリング ${info.render_count}本 (${fmtBytes(info.renders_bytes)})`;
+    $("bkEstTotal").textContent = `約 ${fmtBytes(total)}`;
+  }
+
+  function closeBackupModal() {
+    $("backupModal").classList.add("hidden");
+  }
+
+  $("btnBackupProject").addEventListener("click", async () => {
+    if (!state.project) return showToast("プロジェクトが選択されていません");
+    try {
+      await flushSaveCutSettings();
+      const info = await api(`/api/projects/${state.project.id}/backup-info`);
+      currentBackupInfo = info;
+      $("bkProjectSummary").textContent =
+        `対象プロジェクト: 「${info.project_name}」 (カット: ${info.cut_count} / 履歴: ${info.take_count} / 連続レンダリング: ${info.render_count})`;
+      $("bkActiveWarn").classList.toggle("hidden", !info.has_active_jobs);
+      $("bkIncludeHistory").checked = true;
+      $("bkIncludeRenders").checked = false;
+      updateBackupSizeEstimate();
+      $("backupModal").classList.remove("hidden");
+    } catch (e) {
+      showToast(`バックアップ情報の取得に失敗: ${e.message}`, 5000);
+    }
+  });
+  $("bkIncludeHistory").addEventListener("change", updateBackupSizeEstimate);
+  $("bkIncludeRenders").addEventListener("change", updateBackupSizeEstimate);
+  $("btnCloseBackupModal").addEventListener("click", closeBackupModal);
+  $("btnCancelBackupModal").addEventListener("click", closeBackupModal);
+  $("backupModal").addEventListener("click", (e) => {
+    if (e.target === $("backupModal")) closeBackupModal();
+  });
+  $("btnDownloadBackup").addEventListener("click", () => {
+    if (!state.project) return;
+    const incHist = $("bkIncludeHistory").checked ? 1 : 0;
+    const incRend = $("bkIncludeRenders").checked ? 1 : 0;
+    const url = `/api/projects/${state.project.id}/backup?include_history=${incHist}&include_renders=${incRend}`;
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    closeBackupModal();
+    showToast("バックアップ ZIP のダウンロードを開始しました");
+  });
+
+  function closeRestoreModal() {
+    if (isRestoringProject) return;
+    $("restoreModal").classList.add("hidden");
+  }
+
+  $("btnRestoreProject").addEventListener("click", () => {
+    if (!state.project) return showToast("リストア先のプロジェクトが選択されていません");
+    const curName = state.project.name || state.project.id;
+    $("rsTargetBanner").textContent =
+      `⚠ リストア先「${curName}」の内容（カット・素材・履歴・連続レンダリング）は、選択したバックアップ ZIP の内容で完全に置き換わります。別プロジェクトとして読み込みたい場合は、先に「+ 新規」でプロジェクトを作成してから実行してください。`;
+    $("rsNameKeepLabel").textContent = `現在のプロジェクト名「${curName}」を維持する`;
+    $("restoreZipInput").value = "";
+    $("rsFileMeta").textContent = "";
+    const keepRadio = document.querySelector('input[name="rsNameMode"][value="keep"]');
+    if (keepRadio) keepRadio.checked = true;
+    $("rsProgressWrap").classList.add("hidden");
+    $("rsProgressFill").style.width = "0%";
+    $("rsProgressPct").textContent = "0%";
+    $("btnExecuteRestore").disabled = true;
+    $("restoreModal").classList.remove("hidden");
+  });
+  $("restoreZipInput").addEventListener("change", () => {
+    const file = $("restoreZipInput").files && $("restoreZipInput").files[0];
+    if (file) {
+      $("rsFileMeta").textContent = `選択ファイル: ${file.name} (${fmtBytes(file.size)})`;
+      $("btnExecuteRestore").disabled = false;
+    } else {
+      $("rsFileMeta").textContent = "";
+      $("btnExecuteRestore").disabled = true;
+    }
+  });
+  $("btnCloseRestoreModal").addEventListener("click", closeRestoreModal);
+  $("btnCancelRestoreModal").addEventListener("click", closeRestoreModal);
+  $("restoreModal").addEventListener("click", (e) => {
+    if (e.target === $("restoreModal")) closeRestoreModal();
+  });
+  $("btnExecuteRestore").addEventListener("click", () => {
+    if (!state.project || isRestoringProject) return;
+    const file = $("restoreZipInput").files && $("restoreZipInput").files[0];
+    if (!file) return showToast("バックアップ ZIP ファイルを選択してください");
+    const targetPid = state.project.id;
+    const modeEl = document.querySelector('input[name="rsNameMode"]:checked');
+    const nameMode = modeEl ? modeEl.value : "keep";
+
+    isRestoringProject = true;
+    $("btnExecuteRestore").disabled = true;
+    $("btnCancelRestoreModal").disabled = true;
+    $("btnCloseRestoreModal").disabled = true;
+    $("restoreZipInput").disabled = true;
+    $("rsProgressWrap").classList.remove("hidden");
+    $("rsProgressText").textContent = "ZIP をアップロード中...";
+    $("rsProgressPct").textContent = "0%";
+    $("rsProgressFill").style.width = "0%";
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/projects/${targetPid}/restore?name_mode=${encodeURIComponent(nameMode)}`);
+    xhr.setRequestHeader("Content-Type", "application/zip");
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+        $("rsProgressPct").textContent = `${pct}%`;
+        $("rsProgressFill").style.width = `${pct}%`;
+        if (pct >= 99) {
+          $("rsProgressText").textContent = "ZIP を展開・検証・置換中...";
+        }
+      }
+    };
+    const finishUi = () => {
+      isRestoringProject = false;
+      $("btnCancelRestoreModal").disabled = false;
+      $("btnCloseRestoreModal").disabled = false;
+      $("restoreZipInput").disabled = false;
+      $("btnExecuteRestore").disabled = !($("restoreZipInput").files && $("restoreZipInput").files[0]);
+    };
+    xhr.onload = async () => {
+      let data = {};
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+      } catch {
+        data = { error: xhr.responseText };
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        $("rsProgressFill").style.width = "100%";
+        $("rsProgressPct").textContent = "100%";
+        $("rsProgressText").textContent = "リストア完了！";
+        finishUi();
+        closeRestoreModal();
+        state.formDirty = false;
+        state.selectedCutId = null;
+        await loadProjects(targetPid);
+        showToast(
+          `「${data.project_name || targetPid}」をリストアしました（カット: ${data.cuts ?? 0} / 履歴: ${data.takes ?? 0} / レンダリング: ${data.renders ?? 0}）`,
+          5200
+        );
+      } else {
+        finishUi();
+        $("rsProgressWrap").classList.add("hidden");
+        showToast(`リストア失敗: ${data.error || `HTTP ${xhr.status}`}`, 6000);
+      }
+    };
+    xhr.onerror = () => {
+      finishUi();
+      $("rsProgressWrap").classList.add("hidden");
+      showToast("リストア通信エラーが発生しました", 5000);
+    };
+    xhr.send(file);
+  });
+
   $("btnRefreshGpu").addEventListener("click", async () => {
     const d = await api("/api/gpus");
     const curBus = $("gpuSelect").value;
@@ -4082,6 +4261,10 @@ function bindEvents() {
         activeAppDialog.finish(false);
       } else if (!$("mediaModal").classList.contains("hidden")) {
         closeMediaModal();
+      } else if (!$("backupModal").classList.contains("hidden")) {
+        closeBackupModal();
+      } else if (!$("restoreModal").classList.contains("hidden")) {
+        closeRestoreModal();
       } else if (!$("takeSettingsModal").classList.contains("hidden")) {
         closeTakeSettingsModal();
       } else if (!$("promptEditorModal").classList.contains("hidden")) {
