@@ -9,8 +9,8 @@ use crate::http::{
 use crate::json::{self, JsonValue};
 use crate::media;
 use crate::store::{
-    CutLinkSource, CutRecord, ProjectData, ProjectStore, TakeAssets, TakeRecord, make_unique_id,
-    mime_from_ext, now_unix_secs, sanitize_id,
+    CutLinkSource, CutRecord, KeyframeEntry, ProjectData, ProjectStore, TakeAssets, TakeRecord,
+    make_unique_id, mime_from_ext, now_unix_secs, sanitize_id,
 };
 use crate::{AppState, build_take_from_body, load_vision_images_for_enhance, submit_generation_job};
 use std::collections::{BTreeMap, HashMap};
@@ -31,13 +31,13 @@ Standard workflow:\n\
 To verify prompt enhancement availability, call get_enhancer_status.\n\
 2. Project & Cut: call list_projects / create_project / select_project, then list_cuts / create_cut / select_cut / update_cut / delete_cut.\n\
 3. Settings & Materials: call list_presets if needed, then configure_cut (resolution, duration, prompts, auto_enhance, auto/manual parameters) \
-and set_cut_materials (first_key including extract_prev_cut_last, last_key including extract_next_cut_first, ref_images, ref_videos, audio).\n\
+and set_cut_materials (first_key including extract_prev_cut_last, last_key including extract_next_cut_first, keys for arbitrary 0-based frame_idx keyframes matching ComfyUI MiniMaxH3AddGuide, ref_images, ref_videos, audio).\n\
 4. Generation & Queue: call generate_video with mode='queue' (enqueues to the target GPU's FIFO queue) or mode='sync' (waits for completion with progress updates). \
 Each GPU runs its own independent queue concurrently. Use get_queue to inspect running, queued, and completed jobs, and cancel_generation to cancel jobs.\n\
 5. Model Memory Control: when keep_model=false, GPU memory is released after each generation. \
 When keep_model=true, the model stays loaded until you explicitly set keep_model=false or unload_now=true in configure_runtime. \
 A GPU cannot be unloaded while it has running or queued jobs; cancel that GPU's queue first.\n\
-6. History & Downloads: call list_takes to inspect parameters and outputs, select_take to restore/adopt a take on its cut (GPU selection is preserved), \
+6. History & Downloads: call list_takes to inspect parameters and outputs, select_take to adopt a take for sequence rendering (pass restore_settings=true only when you explicitly want to overwrite the cut's saved settings with the take's historical parameters; GPU selection is preserved), \
 delete_takes to remove non-protected takes, and download_media to save videos, keyframes, reference images/videos, audio, or sequence renders to a local path or get HTTP download URLs.\n\
 7. Sequence Rendering: call render_sequence with start_cut and end_cut to concatenate adopted cuts (missing cut numbers are skipped; linked cuts are auto-trimmed), \
 and list_renders / download_media / delete_render to manage results.";
@@ -635,6 +635,65 @@ fn system_prompt_text_by_id(id: &str) -> Option<String> {
     None
 }
 
+fn filter_disabled_assets(assets: &TakeAssets, disabled: Option<&JsonValue>) -> TakeAssets {
+    let Some(dm) = disabled.filter(|v| matches!(v, JsonValue::Object(_))) else {
+        return assets.clone();
+    };
+    let mut out = assets.clone();
+    if dm.get_bool("first_key").unwrap_or(false) {
+        out.first_key = None;
+    }
+    if dm.get_bool("last_key").unwrap_or(false) {
+        out.last_key = None;
+    }
+    if let Some(arr) = dm.get("keys").and_then(JsonValue::as_array) {
+        let dis: std::collections::HashSet<usize> = arr
+            .iter()
+            .filter_map(JsonValue::as_i64)
+            .filter(|&n| n >= 0)
+            .map(|n| n as usize)
+            .collect();
+        if !dis.is_empty() {
+            out.keys.retain(|k| !dis.contains(&k.frame_idx));
+        }
+    }
+    if let Some(arr) = dm.get("ref_images").and_then(JsonValue::as_array) {
+        let dis: std::collections::HashSet<usize> = arr
+            .iter()
+            .filter_map(JsonValue::as_i64)
+            .filter(|&n| n >= 0)
+            .map(|n| n as usize)
+            .collect();
+        if !dis.is_empty() {
+            out.ref_images = out
+                .ref_images
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| !dis.contains(i))
+                .map(|(_, v)| v)
+                .collect();
+        }
+    }
+    if let Some(arr) = dm.get("ref_videos").and_then(JsonValue::as_array) {
+        let dis: std::collections::HashSet<usize> = arr
+            .iter()
+            .filter_map(JsonValue::as_i64)
+            .filter(|&n| n >= 0)
+            .map(|n| n as usize)
+            .collect();
+        if !dis.is_empty() {
+            out.ref_videos = out
+                .ref_videos
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| !dis.contains(i))
+                .map(|(_, v)| v)
+                .collect();
+        }
+    }
+    out
+}
+
 fn preview_plan_for_settings(
     state: &AppState,
     st: &ProjectStore,
@@ -643,7 +702,10 @@ fn preview_plan_for_settings(
     settings: &JsonValue,
 ) -> Option<JsonValue> {
     let inv = ModelInventory::scan(&state.cfg);
-    let take = build_take_from_body(settings, cut);
+    let mut take = build_take_from_body(settings, cut);
+    if let Some(dm) = settings.get("disabled_materials") {
+        take.assets = filter_disabled_assets(&take.assets, Some(dm));
+    }
     let plan = resolve_generation_plan(
         &state.cfg,
         &inv,
@@ -735,13 +797,21 @@ fn enrich_take_json(base_url: &str, proj: &ProjectData, take: &TakeRecord) -> Js
 
     // Attach asset metadata & URLs for materials referenced by this take
     let mut mat_arr = Vec::new();
-    let mut push_mat = |role: &str, aid: &str| {
+    let mut push_mat = |role: &str, aid: &str, extra: Option<(usize, f64)>| {
         if let Some(am) = proj.assets.get(aid) {
             let mut am_j = match am.to_json() {
                 JsonValue::Object(x) => x,
                 _ => JsonValue::obj(),
             };
             am_j.insert("role".into(), JsonValue::Str(role.to_string()));
+            am_j.insert("sha256".into(), JsonValue::Str(am.id.clone()));
+            if let Some((f_idx, strength)) = extra {
+                let cond_t = ((f_idx as f64 * (5.0 / 3.0)) * 10000.0).round() / 10000.0;
+                am_j.insert("frame_idx".into(), JsonValue::Number(f_idx as f64));
+                am_j.insert("resolved_frame_idx".into(), JsonValue::Number(f_idx as f64));
+                am_j.insert("cond_t_offset".into(), JsonValue::Number(cond_t));
+                am_j.insert("strength".into(), JsonValue::Number(strength));
+            }
             am_j.insert(
                 "download_url".into(),
                 JsonValue::Str(format!("{}/api/projects/{}/assets/{}", base_url, proj.id, aid)),
@@ -749,20 +819,24 @@ fn enrich_take_json(base_url: &str, proj: &ProjectData, take: &TakeRecord) -> Js
             mat_arr.push(JsonValue::from_obj(am_j));
         }
     };
+    let last_frame_idx = take.aligned_frames.saturating_sub(1);
     if let Some(ref aid) = take.assets.first_key {
-        push_mat("first_key", aid);
+        push_mat("first_key", aid, Some((0, 1.0)));
     }
     if let Some(ref aid) = take.assets.last_key {
-        push_mat("last_key", aid);
+        push_mat("last_key", aid, Some((last_frame_idx, 1.0)));
+    }
+    for k in &take.assets.keys {
+        push_mat(&format!("key_f{}", k.frame_idx), &k.asset, Some((k.frame_idx, k.strength)));
     }
     for (i, aid) in take.assets.ref_images.iter().enumerate() {
-        push_mat(&format!("ref_image_{}", i + 1), aid);
+        push_mat(&format!("ref_image_{}", i + 1), aid, None);
     }
     for (i, aid) in take.assets.ref_videos.iter().enumerate() {
-        push_mat(&format!("ref_video_{}", i + 1), aid);
+        push_mat(&format!("ref_video_{}", i + 1), aid, None);
     }
     if let Some(ref aid) = take.assets.audio {
-        push_mat("audio", aid);
+        push_mat("audio", aid, None);
     }
     obj.insert("materials_detail".into(), JsonValue::Array(mat_arr));
 
@@ -1032,8 +1106,10 @@ fn tool_enhance_prompt(state: &AppState, sid: Option<&str>, args: &JsonValue) ->
         style,
         duration_sec: aligned_frames as f64 / fps.max(1) as f64,
         fps,
-        has_first_key: assets.first_key.is_some(),
-        has_last_key: assets.last_key.is_some(),
+        has_first_key: assets.first_key.is_some()
+            || assets.keys.iter().any(|k| k.frame_idx == 0),
+        has_last_key: assets.last_key.is_some()
+            || assets.keys.iter().any(|k| k.frame_idx + 1 == aligned_frames),
         ref_image_count: assets.ref_images.len(),
         ref_video_count: assets.ref_videos.len(),
         has_audio: assets.audio.is_some(),
@@ -1661,9 +1737,35 @@ fn find_latest_done_take_for_cut(proj: &ProjectData, cut: &CutRecord) -> Option<
         .cloned()
 }
 
+fn compute_cut_aligned_frames(sm: &BTreeMap<String, JsonValue>) -> usize {
+    let fps = sm
+        .get("fps")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(24)
+        .clamp(8, 60) as usize;
+    let dmode = sm
+        .get("duration_mode")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("frames");
+    let raw = if dmode == "seconds" {
+        let sec = sm
+            .get("duration_sec")
+            .and_then(JsonValue::as_f64)
+            .unwrap_or(5.0)
+            .clamp(0.2, 20.0);
+        (sec * fps as f64).round().max(5.0) as usize
+    } else {
+        sm.get("frames")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(124)
+            .clamp(5, 362) as usize
+    };
+    align_h3_frames(raw).min(362)
+}
+
 fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
     let Some(slot) = args.get_str("slot") else {
-        return tool_err("slot is required (first_key | last_key | ref_images | ref_videos | audio)");
+        return tool_err("slot is required (first_key | last_key | keys | ref_images | ref_videos | audio)");
     };
     let action = args.get_str("action").unwrap_or("set");
     let pid = match resolve_project_id(state, sid, args) {
@@ -1832,7 +1934,7 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
     }
 
     let kind = match slot {
-        "first_key" | "last_key" => "keyframe",
+        "first_key" | "last_key" | "keys" => "keyframe",
         "ref_images" => "ref_image",
         "ref_videos" => "ref_video",
         "audio" => "audio",
@@ -1849,9 +1951,321 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         Err(e) => return tool_err(e),
     };
     let mut sm = cut_settings_map(&proj, &proj.cuts[cidx]);
+    let aligned_frames = compute_cut_aligned_frames(&sm);
+    let last_frame_idx = aligned_frames.saturating_sub(1);
     let mut assets = sm.get("assets").map(TakeAssets::from_json).unwrap_or_default();
 
-    if action == "clear" {
+    if action == "enable" || action == "disable" {
+        if slot == "audio" {
+            return tool_err("enable/disable is supported for first_key, last_key, keys, ref_images, and ref_videos (for audio use audio_mode)");
+        }
+        let disable = action == "disable";
+        let mut dm = match sm.get("disabled_materials") {
+            Some(JsonValue::Object(o)) => o.clone(),
+            _ => JsonValue::obj(),
+        };
+        let read_usize_set = |key: &str| -> std::collections::BTreeSet<usize> {
+            dm.get(key)
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_i64)
+                        .filter(|&n| n >= 0)
+                        .map(|n| n as usize)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let to_num_arr = |set: &std::collections::BTreeSet<usize>| -> JsonValue {
+            JsonValue::Array(set.iter().map(|&n| JsonValue::Number(n as f64)).collect())
+        };
+
+        match slot {
+            "first_key" => {
+                if assets.first_key.is_none() {
+                    return tool_err("No first_key attached on this cut");
+                }
+                dm.insert("first_key".into(), JsonValue::Bool(disable));
+            }
+            "last_key" => {
+                if assets.last_key.is_none() {
+                    return tool_err("No last_key attached on this cut");
+                }
+                dm.insert("last_key".into(), JsonValue::Bool(disable));
+            }
+            "keys" => {
+                let mut targets: Vec<usize> = Vec::new();
+                if let Some(f) = args.get_i64("frame_idx") {
+                    if f < 0 {
+                        return tool_err(format!("frame_idx must be >= 0 (got {})", f));
+                    }
+                    targets.push(f as usize);
+                }
+                if let Some(arr) = args.get("indices").and_then(JsonValue::as_array) {
+                    for v in arr {
+                        if let Some(n) = v.as_i64() {
+                            if n < 0 {
+                                return tool_err(format!("frame_idx must be >= 0 (got {})", n));
+                            }
+                            targets.push(n as usize);
+                        }
+                    }
+                }
+                let mut aid_filter: std::collections::HashSet<String> = std::collections::HashSet::new();
+                if let Some(aid) = args.get_str("asset_id").filter(|s| !s.is_empty()) {
+                    aid_filter.insert(aid.to_string());
+                }
+                if let Some(arr) = args.get("asset_ids").and_then(JsonValue::as_array) {
+                    for v in arr {
+                        if let Some(aid) = v.as_str().filter(|s| !s.is_empty()) {
+                            aid_filter.insert(aid.to_string());
+                        }
+                    }
+                }
+                if !aid_filter.is_empty() {
+                    for k in &assets.keys {
+                        if aid_filter.contains(&k.asset) {
+                            targets.push(k.frame_idx);
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    targets = assets.keys.iter().map(|k| k.frame_idx).collect();
+                }
+                let existing: std::collections::HashSet<usize> =
+                    assets.keys.iter().map(|k| k.frame_idx).collect();
+                let mut dis = read_usize_set("keys");
+                for f in targets {
+                    if !existing.contains(&f) {
+                        return tool_err(format!("No keyframe attached at frame_idx={}", f));
+                    }
+                    if disable {
+                        dis.insert(f);
+                    } else {
+                        dis.remove(&f);
+                    }
+                }
+                dm.insert("keys".into(), to_num_arr(&dis));
+            }
+            "ref_images" | "ref_videos" => {
+                let list = if slot == "ref_images" {
+                    &assets.ref_images
+                } else {
+                    &assets.ref_videos
+                };
+                let mut targets: Vec<usize> = Vec::new();
+                if let Some(idx) = args.get_i64("index") {
+                    if idx < 0 || (idx as usize) >= list.len() {
+                        return tool_err(format!(
+                            "index {} out of range for {} (len={})",
+                            idx,
+                            slot,
+                            list.len()
+                        ));
+                    }
+                    targets.push(idx as usize);
+                }
+                if let Some(arr) = args.get("indices").and_then(JsonValue::as_array) {
+                    for v in arr {
+                        if let Some(idx) = v.as_i64() {
+                            if idx < 0 || (idx as usize) >= list.len() {
+                                return tool_err(format!(
+                                    "index {} out of range for {} (len={})",
+                                    idx,
+                                    slot,
+                                    list.len()
+                                ));
+                            }
+                            targets.push(idx as usize);
+                        }
+                    }
+                }
+                let mut aid_filter: std::collections::HashSet<String> = std::collections::HashSet::new();
+                if let Some(aid) = args.get_str("asset_id").filter(|s| !s.is_empty()) {
+                    aid_filter.insert(aid.to_string());
+                }
+                if let Some(arr) = args.get("asset_ids").and_then(JsonValue::as_array) {
+                    for v in arr {
+                        if let Some(aid) = v.as_str().filter(|s| !s.is_empty()) {
+                            aid_filter.insert(aid.to_string());
+                        }
+                    }
+                }
+                if !aid_filter.is_empty() {
+                    for (i, aid) in list.iter().enumerate() {
+                        if aid_filter.contains(aid) {
+                            targets.push(i);
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    targets = (0..list.len()).collect();
+                }
+                let mut dis = read_usize_set(slot);
+                for i in targets {
+                    if disable {
+                        dis.insert(i);
+                    } else {
+                        dis.remove(&i);
+                    }
+                }
+                dm.insert(slot.into(), to_num_arr(&dis));
+            }
+            _ => {}
+        }
+
+        let dm_val = JsonValue::from_obj(dm);
+        sm.insert("disabled_materials".into(), dm_val.clone());
+        sm.insert("enhanced_prompt".into(), JsonValue::Null);
+        let settings_val = JsonValue::from_obj(sm);
+        proj.cuts[cidx].settings = Some(settings_val.clone());
+        let cut_clone = proj.cuts[cidx].clone();
+        if let Err(e) = st.save_project(&proj) {
+            return tool_err(e);
+        }
+        let plan = preview_plan_for_settings(state, &st, &proj, &cut_clone, &settings_val);
+        let active_assets = filter_disabled_assets(&assets, Some(&dm_val));
+        let mut m = JsonValue::obj();
+        m.insert("project_id".into(), JsonValue::Str(pid));
+        m.insert("cut_id".into(), JsonValue::Str(cut_clone.id));
+        m.insert("aligned_frames".into(), JsonValue::Number(aligned_frames as f64));
+        m.insert("assets".into(), assets.to_json());
+        m.insert("active_assets".into(), active_assets.to_json());
+        m.insert("disabled_materials".into(), dm_val);
+        m.insert("resolved_plan".into(), plan.unwrap_or(JsonValue::Null));
+        return tool_result(JsonValue::from_obj(m), false);
+    }
+
+    if slot == "keys" {
+        if action == "clear" {
+            if let Some(f_raw) = args.get_i64("frame_idx") {
+                if f_raw < 0 {
+                    return tool_err(format!("frame_idx must be >= 0 (got {})", f_raw));
+                }
+                let f_idx = f_raw as usize;
+                assets.keys.retain(|k| k.frame_idx != f_idx);
+                if f_idx == 0 {
+                    assets.first_key = None;
+                    sm.insert("link_source".into(), JsonValue::Null);
+                    proj.cuts[cidx].link_source = None;
+                }
+                if f_idx == last_frame_idx {
+                    assets.last_key = None;
+                    sm.insert("last_key_link_source".into(), JsonValue::Null);
+                }
+            } else {
+                assets.keys.clear();
+                assets.first_key = None;
+                assets.last_key = None;
+                sm.insert("link_source".into(), JsonValue::Null);
+                sm.insert("last_key_link_source".into(), JsonValue::Null);
+                proj.cuts[cidx].link_source = None;
+            }
+        } else if action == "set" || action == "add" {
+            let mut incoming: Vec<KeyframeEntry> = Vec::new();
+            let mut seen_in_batch: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+            if let Some(arr) = args.get("keys").and_then(JsonValue::as_array) {
+                if arr.is_empty() && action == "add" {
+                    return tool_err("keys array must not be empty for action='add'");
+                }
+                for item in arr {
+                    let Some(f_raw) = item.get_i64("frame_idx") else {
+                        return tool_err("Each entry in keys requires integer frame_idx (0-based)");
+                    };
+                    if f_raw < 0 || (f_raw as usize) >= aligned_frames {
+                        return tool_err(format!(
+                            "frame_idx {} exceeds this cut's aligned length {} frames (valid: 0..{})",
+                            f_raw, aligned_frames, last_frame_idx
+                        ));
+                    }
+                    let f_idx = f_raw as usize;
+                    if !seen_in_batch.insert(f_idx) {
+                        return tool_err(format!(
+                            "Duplicate frame_idx {} in keys (only one keyframe per frame_idx is allowed)",
+                            f_idx
+                        ));
+                    }
+                    let strength = item
+                        .get_f64("strength")
+                        .filter(|x| x.is_finite())
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 2.0);
+                    let ids = match ingest_material_items(&st, &mut proj, "keyframe", item) {
+                        Ok(v) => v,
+                        Err(e) => return tool_err(e),
+                    };
+                    let Some(aid) = ids.into_iter().next() else {
+                        return tool_err(format!(
+                            "Key entry at frame_idx {} requires file_path, asset_id, or data_base64",
+                            f_idx
+                        ));
+                    };
+                    incoming.push(KeyframeEntry {
+                        asset: aid,
+                        frame_idx: f_idx,
+                        strength,
+                    });
+                }
+            } else {
+                let Some(f_raw) = args.get_i64("frame_idx") else {
+                    return tool_err(
+                        "Provide frame_idx (with file_path/asset_id/data_base64) or keys=[{frame_idx, file_path|asset_id, strength?}]",
+                    );
+                };
+                if f_raw < 0 || (f_raw as usize) >= aligned_frames {
+                    return tool_err(format!(
+                        "frame_idx {} exceeds this cut's aligned length {} frames (valid: 0..{})",
+                        f_raw, aligned_frames, last_frame_idx
+                    ));
+                }
+                let f_idx = f_raw as usize;
+                let strength = args
+                    .get_f64("strength")
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 2.0);
+                let ids = match ingest_material_items(&st, &mut proj, "keyframe", args) {
+                    Ok(v) => v,
+                    Err(e) => return tool_err(e),
+                };
+                let Some(aid) = ids.into_iter().next() else {
+                    return tool_err("Provide file_path, asset_id, or data_base64 for the keyframe");
+                };
+                incoming.push(KeyframeEntry {
+                    asset: aid,
+                    frame_idx: f_idx,
+                    strength,
+                });
+            }
+
+            if action == "set" {
+                assets.keys.clear();
+                assets.first_key = None;
+                assets.last_key = None;
+                sm.insert("link_source".into(), JsonValue::Null);
+                sm.insert("last_key_link_source".into(), JsonValue::Null);
+                proj.cuts[cidx].link_source = None;
+            }
+            for entry in incoming {
+                // Prevent two keys on the exact same frame_idx (does NOT affect ref_images)
+                assets.keys.retain(|k| k.frame_idx != entry.frame_idx);
+                if entry.frame_idx == 0 {
+                    assets.first_key = None;
+                    sm.insert("link_source".into(), JsonValue::Null);
+                    proj.cuts[cidx].link_source = None;
+                }
+                if entry.frame_idx == last_frame_idx {
+                    assets.last_key = None;
+                    sm.insert("last_key_link_source".into(), JsonValue::Null);
+                }
+                assets.keys.push(entry);
+            }
+            assets.keys.sort_by_key(|k| k.frame_idx);
+        } else {
+            return tool_err(format!("Unsupported action '{}' for slot 'keys' (use set | add | clear)", action));
+        }
+    } else if action == "clear" {
         match slot {
             "first_key" => {
                 assets.first_key = None;
@@ -1878,6 +2292,7 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         match slot {
             "first_key" => {
                 if let Some(id) = new_ids.into_iter().next() {
+                    assets.keys.retain(|k| k.frame_idx != 0);
                     assets.first_key = Some(id);
                     sm.insert("link_source".into(), JsonValue::Null);
                     proj.cuts[cidx].link_source = None;
@@ -1885,6 +2300,7 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
             }
             "last_key" => {
                 if let Some(id) = new_ids.into_iter().next() {
+                    assets.keys.retain(|k| k.frame_idx != last_frame_idx);
                     assets.last_key = Some(id);
                     sm.insert("last_key_link_source".into(), JsonValue::Null);
                 }
@@ -1924,6 +2340,32 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         }
     }
     sm.insert("assets".into(), assets.to_json());
+    // Newly uploaded / updated materials in this slot default to enabled (checked)
+    if let Some(JsonValue::Object(mut dm)) = sm.get("disabled_materials").cloned() {
+        match slot {
+            "first_key" => {
+                dm.insert("first_key".into(), JsonValue::Bool(false));
+            }
+            "last_key" => {
+                dm.insert("last_key".into(), JsonValue::Bool(false));
+            }
+            "keys" => {
+                dm.insert("keys".into(), JsonValue::Array(Vec::new()));
+                if action == "set" || action == "clear" {
+                    dm.insert("first_key".into(), JsonValue::Bool(false));
+                    dm.insert("last_key".into(), JsonValue::Bool(false));
+                }
+            }
+            "ref_images" if action != "add" => {
+                dm.insert("ref_images".into(), JsonValue::Array(Vec::new()));
+            }
+            "ref_videos" if action != "add" => {
+                dm.insert("ref_videos".into(), JsonValue::Array(Vec::new()));
+            }
+            _ => {}
+        }
+        sm.insert("disabled_materials".into(), JsonValue::from_obj(dm));
+    }
     sm.insert("enhanced_prompt".into(), JsonValue::Null);
     let settings_val = JsonValue::from_obj(sm);
     proj.cuts[cidx].settings = Some(settings_val.clone());
@@ -1936,6 +2378,7 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
     let mut m = JsonValue::obj();
     m.insert("project_id".into(), JsonValue::Str(pid));
     m.insert("cut_id".into(), JsonValue::Str(cut_clone.id));
+    m.insert("aligned_frames".into(), JsonValue::Number(aligned_frames as f64));
     m.insert("assets".into(), assets.to_json());
     m.insert("resolved_plan".into(), plan.unwrap_or(JsonValue::Null));
     tool_result(JsonValue::from_obj(m), false)
@@ -1972,6 +2415,12 @@ fn tool_generate_video_inner(
         };
         let cut = &proj.cuts[cidx];
         let mut sm = cut_settings_map(&proj, cut);
+        if let Some(dm) = sm.get("disabled_materials").cloned() {
+            let full_assets = sm.get("assets").map(TakeAssets::from_json).unwrap_or_default();
+            let active_assets = filter_disabled_assets(&full_assets, Some(&dm));
+            sm.insert("cut_assets".into(), full_assets.to_json());
+            sm.insert("assets".into(), active_assets.to_json());
+        }
         sm.insert("cut_id".into(), JsonValue::Str(cut.id.clone()));
         sm.insert("cut_number".into(), JsonValue::Number(cut.number as f64));
         sm.insert("cut_name".into(), JsonValue::Str(cut.name.clone()));
@@ -2239,9 +2688,10 @@ fn tool_select_take(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
         Err(e) => return tool_err(e),
     };
     let adopt = args.get_bool("adopt").unwrap_or(true);
+    let restore_settings = args.get_bool("restore_settings").unwrap_or(false);
     let base_url = base_http_url(state);
 
-    let (cut_clone, take_json, settings_val) = {
+    let (cut_clone, take_json, settings_val, adopted) = {
         let st = state.store.lock().unwrap();
         let mut proj = match st.load_project(&pid) {
             Ok(p) => p,
@@ -2250,7 +2700,6 @@ fn tool_select_take(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
         let Some(take) = proj.takes.iter().find(|t| t.id == tid).cloned() else {
             return tool_err(format!("Take not found: {}", tid));
         };
-        let settings_val = settings_from_take_json(&take);
         let cidx = if let Some(i) = proj.cuts.iter().position(|c| c.id == take.cut_id) {
             i
         } else if let Some(i) = proj.cuts.iter().position(|c| c.number == take.cut_number) {
@@ -2258,18 +2707,27 @@ fn tool_select_take(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
         } else {
             return tool_err("Cut for this take no longer exists");
         };
-        proj.cuts[cidx].settings = Some(settings_val.clone());
-        proj.cuts[cidx].link_source = take.link_source.clone();
-        if adopt && take.status == "done" {
+        let settings_val = if restore_settings {
+            let sv = settings_from_take_json(&take);
+            proj.cuts[cidx].settings = Some(sv.clone());
+            proj.cuts[cidx].link_source = take.link_source.clone();
+            Some(sv)
+        } else {
+            None
+        };
+        let adopted = if adopt && take.status == "done" {
             proj.cuts[cidx].active_take_id = Some(take.id.clone());
-        }
+            true
+        } else {
+            false
+        };
         proj.last_selected_cut_id = Some(proj.cuts[cidx].id.clone());
         let cut_clone = proj.cuts[cidx].clone();
         if let Err(e) = st.save_project(&proj) {
             return tool_err(e);
         }
         let tj = enrich_take_json(&base_url, &proj, &take);
-        (cut_clone, tj, settings_val)
+        (cut_clone, tj, settings_val, adopted)
     };
 
     // Note: intentionally preserves selected GPU in session
@@ -2282,7 +2740,12 @@ fn tool_select_take(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
     m.insert("project_id".into(), JsonValue::Str(pid));
     m.insert("cut".into(), cut_clone.to_json());
     m.insert("take".into(), take_json);
-    m.insert("restored_settings".into(), settings_val);
+    m.insert("adopted".into(), JsonValue::Bool(adopted));
+    m.insert("settings_restored".into(), JsonValue::Bool(restore_settings));
+    m.insert(
+        "restored_settings".into(),
+        settings_val.unwrap_or(JsonValue::Null),
+    );
     tool_result(JsonValue::from_obj(m), false)
 }
 
@@ -2852,24 +3315,53 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "set_cut_materials",
-            "Assign, append, extract, or clear cut materials: first_key (including previous cut's last frame), last_key (including next cut's first frame), ref_images (up to 9), ref_videos (up to 3), and audio.",
+            "Assign, append, toggle enable/disable, extract, or clear cut materials (first_key, last_key, keys, ref_images, ref_videos, audio).",
             vec![
                 ("project_id", prop("string", "Project ID (defaults to selected project).")),
                 ("cut_id", prop("string", "Cut ID (defaults to selected cut).")),
                 ("cut_number", prop("integer", "Cut number (alternative to cut_id).")),
-                ("slot", prop_enum(&["first_key", "last_key", "ref_images", "ref_videos", "audio"], "Target material slot.")),
-                ("action", prop_enum(&["set", "add", "clear", "extract_prev_cut_last", "extract_next_cut_first", "extract_from_take"], "Operation to perform (default 'set').")),
+                ("slot", prop_enum(&["first_key", "last_key", "keys", "ref_images", "ref_videos", "audio"], "Target material slot.")),
+                ("action", prop_enum(&["set", "add", "clear", "enable", "disable", "extract_prev_cut_last", "extract_next_cut_first", "extract_from_take"], "Operation (default 'set'). 'enable'/'disable' toggles use in generation without removing.")),
                 ("file_path", prop("string", "Local file path to attach.")),
-                ("file_paths", prop_str_array("Multiple local file paths (for ref_images / ref_videos).")),
-                ("asset_id", prop("string", "Existing project asset ID to reuse.")),
-                ("asset_ids", prop_str_array("Multiple existing project asset IDs to reuse.")),
-                ("data_base64", prop("string", "Base64-encoded file content (optional alternative to file_path).")),
-                ("filename", prop("string", "Filename with extension when using data_base64.")),
-                ("source_take_id", prop("string", "Source take ID when action='extract_from_take'.")),
-                ("extract_mode", prop_enum(&["first", "last", "time", "frame"], "Frame extraction position for action='extract_from_take'.")),
-                ("time_sec", prop("number", "Timestamp in seconds when extract_mode='time'.")),
-                ("frame_idx", prop("integer", "0-based frame index when extract_mode='frame'.")),
-                ("audio_mode", prop_enum(&["auto", "dialogue", "lock", "silence"], "Optional audio mode update when slot='audio'.")),
+                ("file_paths", prop_str_array("Multiple local file paths (ref_images / ref_videos).")),
+                ("asset_id", prop("string", "Existing asset ID (SHA-256) to attach or target for enable/disable.")),
+                ("asset_ids", prop_str_array("Multiple existing asset IDs to attach or target for enable/disable.")),
+                ("data_base64", prop("string", "Base64 file content (alternative to file_path).")),
+                ("filename", prop("string", "Filename with extension for data_base64.")),
+                ("frame_idx", prop("integer", "0-based frame index for slot='keys' (must be < aligned frames) or extract_mode='frame'.")),
+                ("index", prop("integer", "0-based item index for enable/disable on ref_images/ref_videos.")),
+                ("indices", {
+                    let mut it = JsonValue::obj();
+                    it.insert("type".into(), JsonValue::Str("integer".into()));
+                    let mut a = JsonValue::obj();
+                    a.insert("type".into(), JsonValue::Str("array".into()));
+                    a.insert("items".into(), JsonValue::from_obj(it));
+                    a.insert("description".into(), JsonValue::Str("0-based indices (ref_images/ref_videos) or frame numbers (keys) for enable/disable. Omit to toggle all in slot.".into()));
+                    JsonValue::from_obj(a)
+                }),
+                ("strength", prop("number", "Optional guide strength for slot='keys' (default 1.0).")),
+                ("keys", {
+                    let mut item_props = JsonValue::obj();
+                    item_props.insert("frame_idx".into(), prop("integer", "0-based frame index (< aligned frames)."));
+                    item_props.insert("file_path".into(), prop("string", "Local image path."));
+                    item_props.insert("asset_id".into(), prop("string", "Existing asset ID (SHA-256)."));
+                    item_props.insert("data_base64".into(), prop("string", "Base64 image bytes."));
+                    item_props.insert("filename".into(), prop("string", "Filename for data_base64."));
+                    item_props.insert("strength".into(), prop("number", "Optional strength (default 1.0)."));
+                    let mut item_schema = JsonValue::obj();
+                    item_schema.insert("type".into(), JsonValue::Str("object".into()));
+                    item_schema.insert("properties".into(), JsonValue::from_obj(item_props));
+                    item_schema.insert("required".into(), JsonValue::Array(vec![JsonValue::Str("frame_idx".into())]));
+                    let mut arr_schema = JsonValue::obj();
+                    arr_schema.insert("type".into(), JsonValue::Str("array".into()));
+                    arr_schema.insert("items".into(), JsonValue::from_obj(item_schema));
+                    arr_schema.insert("description".into(), JsonValue::Str("Batch keyframes for slot='keys' (set/add).".into()));
+                    JsonValue::from_obj(arr_schema)
+                }),
+                ("source_take_id", prop("string", "Source take ID for action='extract_from_take'.")),
+                ("extract_mode", prop_enum(&["first", "last", "time", "frame"], "Frame position for action='extract_from_take'.")),
+                ("time_sec", prop("number", "Timestamp in seconds for extract_mode='time'.")),
+                ("audio_mode", prop_enum(&["auto", "dialogue", "lock", "silence"], "Audio mode when slot='audio'.")),
             ],
             &["slot"],
         ),
@@ -2927,11 +3419,12 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "select_take",
-            "Select a take from history: switch to its cut, restore all of its generation settings and materials (keeping current GPU selection), and optionally adopt it for sequence rendering.",
+            "Select or adopt a take from history on its cut (keeping current GPU selection). By default only adopts the take for sequence rendering without overwriting the cut's saved settings; set restore_settings=true to explicitly overwrite cut settings and materials with the take's historical values.",
             vec![
                 ("project_id", prop("string", "Project ID (defaults to selected project).")),
                 ("take_id", prop("string", "Take ID to select.")),
-                ("adopt", prop("boolean", "Adopt this take as the cut's active take when status='done' (default true).")),
+                ("adopt", prop("boolean", "Adopt this take as the cut's active take for sequence rendering when status='done' (default true).")),
+                ("restore_settings", prop("boolean", "Overwrite the cut's saved generation settings and materials with this take's historical parameters (default false).")),
             ],
             &["take_id"],
         ),
@@ -3013,5 +3506,80 @@ mod tests {
         let enc = enhancer::base64_encode(orig);
         let dec = enhancer::base64_decode(&enc).expect("decode");
         assert_eq!(dec, orig);
+    }
+
+    #[test]
+    fn take_assets_keys_roundtrip_sorted_and_deduped() {
+        let raw = json::parse_json(
+            r#"{
+                "ref_images": ["aaa111"],
+                "ref_videos": [],
+                "first_key": null,
+                "last_key": null,
+                "keys": [
+                    {"asset": "ccc333", "frame_idx": 126},
+                    {"asset": "aaa111", "frame_idx": 0, "strength": 1.0},
+                    {"asset": "bbb222", "frame_idx": 42},
+                    {"asset": "ddd444", "frame_idx": 42}
+                ]
+            }"#,
+        )
+        .expect("parse");
+        let parsed = TakeAssets::from_json(&raw);
+        // Same image allowed in BOTH ref_images and keys[frame_idx=0]
+        assert_eq!(parsed.ref_images, vec!["aaa111".to_string()]);
+        // Sorted ascending, duplicate frame 42 resolved to last entry
+        assert_eq!(parsed.keys.len(), 3);
+        assert_eq!(parsed.keys[0].frame_idx, 0);
+        assert_eq!(parsed.keys[0].asset, "aaa111");
+        assert_eq!(parsed.keys[1].frame_idx, 42);
+        assert_eq!(parsed.keys[1].asset, "ddd444");
+        assert_eq!(parsed.keys[2].frame_idx, 126);
+        assert_eq!(parsed.keys[2].asset, "ccc333");
+        // RoPE cond_t offset matches (5/3) * frame_idx
+        assert!((parsed.keys[2].cond_t_offset() - 210.0).abs() < 1e-4);
+
+        let re = parsed.to_json();
+        let reparsed = TakeAssets::from_json(&re);
+        assert_eq!(reparsed.keys.len(), 3);
+        assert_eq!(reparsed.keys[1].frame_idx, 42);
+        assert_eq!(reparsed.keys[1].asset, "ddd444");
+    }
+
+    #[test]
+    fn filter_disabled_assets_excludes_unchecked_items() {
+        let raw = json::parse_json(
+            r#"{
+                "first_key": "fk1",
+                "last_key": "lk1",
+                "keys": [
+                    {"asset": "k10", "frame_idx": 10},
+                    {"asset": "k20", "frame_idx": 20}
+                ],
+                "ref_images": ["img0", "img1", "img2"],
+                "ref_videos": ["vid0", "vid1"],
+                "audio": "aud0"
+            }"#,
+        )
+        .expect("parse assets");
+        let assets = TakeAssets::from_json(&raw);
+        let dm = json::parse_json(
+            r#"{
+                "first_key": true,
+                "last_key": false,
+                "keys": [10],
+                "ref_images": [0, 2],
+                "ref_videos": [1]
+            }"#,
+        )
+        .expect("parse dm");
+        let filtered = filter_disabled_assets(&assets, Some(&dm));
+        assert_eq!(filtered.first_key, None);
+        assert_eq!(filtered.last_key.as_deref(), Some("lk1"));
+        assert_eq!(filtered.keys.len(), 1);
+        assert_eq!(filtered.keys[0].frame_idx, 20);
+        assert_eq!(filtered.ref_images, vec!["img1".to_string()]);
+        assert_eq!(filtered.ref_videos, vec!["vid0".to_string()]);
+        assert_eq!(filtered.audio.as_deref(), Some("aud0"));
     }
 }

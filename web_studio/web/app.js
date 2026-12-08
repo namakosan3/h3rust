@@ -9,10 +9,18 @@ const state = {
   assets: {
     first_key: null,
     last_key: null,
+    keys: [],
     ref_images: [],
     ref_videos: [],
     audio: null,
     ref_audios: [],
+  },
+  disabledMaterials: {
+    first_key: false,
+    last_key: false,
+    keys: [],
+    ref_images: [],
+    ref_videos: [],
   },
   linkSource: null,
   lastKeyLinkSource: null,
@@ -21,6 +29,8 @@ const state = {
   planTimer: null,
   cutSaveTimer: null,
   isApplyingCutForm: false,
+  formDirty: false,
+  inspectedTake: null,
   isSubmittingGen: false,
   queue: { lanes: [], running: null, running_jobs: [], running_count: 0, queued: [], queued_count: 0, active_count: 0, recent: [], workers: [] },
   trackedActiveJobs: new Map(),
@@ -83,7 +93,7 @@ function getWidthHeight() {
   };
 }
 
-function updateDurationDisplay() {
+function currentAlignedFrames() {
   const fps = Math.max(8, Math.min(60, Number($("fpsInput").value) || 24));
   let raw = 124;
   if (state.durationMode === "seconds") {
@@ -92,9 +102,78 @@ function updateDurationDisplay() {
   } else {
     raw = Math.max(5, Number($("framesInput").value) || 124);
   }
-  const aligned = alignFrames(raw);
+  return Math.min(362, alignFrames(raw));
+}
+
+function defaultDisabledMaterials() {
+  return {
+    first_key: false,
+    last_key: false,
+    keys: [],
+    ref_images: [],
+    ref_videos: [],
+  };
+}
+
+function normalizeDisabledMaterials(raw, assets = null) {
+  const base = defaultDisabledMaterials();
+  if (!raw || typeof raw !== "object") return base;
+  const a = assets || state.assets || {};
+  base.first_key = !!(raw.first_key && a.first_key);
+  base.last_key = !!(raw.last_key && a.last_key);
+  const keyFrames = new Set((a.keys || []).map((k) => Number(k.frame_idx)));
+  base.keys = [...new Set((raw.keys || []).map(Number).filter((n) => Number.isInteger(n) && n >= 0 && (!assets || keyFrames.has(n))))].sort((x, y) => x - y);
+  const imgLen = (a.ref_images || []).length;
+  base.ref_images = [...new Set((raw.ref_images || []).map(Number).filter((n) => Number.isInteger(n) && n >= 0 && (!assets || n < imgLen)))].sort((x, y) => x - y);
+  const vidLen = (a.ref_videos || []).length;
+  base.ref_videos = [...new Set((raw.ref_videos || []).map(Number).filter((n) => Number.isInteger(n) && n >= 0 && (!assets || n < vidLen)))].sort((x, y) => x - y);
+  return base;
+}
+
+function getActiveAssetsForGeneration() {
+  const a = state.assets || {};
+  const dm = normalizeDisabledMaterials(state.disabledMaterials, a);
+  const disKeys = new Set(dm.keys);
+  const disImgs = new Set(dm.ref_images);
+  const disVids = new Set(dm.ref_videos);
+  return {
+    first_key: dm.first_key ? null : a.first_key || null,
+    last_key: dm.last_key ? null : a.last_key || null,
+    keys: normalizeKeysList(a.keys).filter((k) => !disKeys.has(k.frame_idx)),
+    ref_images: (a.ref_images || []).filter((_, i) => !disImgs.has(i)),
+    ref_videos: (a.ref_videos || []).filter((_, i) => !disVids.has(i)),
+    audio: a.audio || null,
+    ref_audios: [...(a.ref_audios || [])],
+  };
+}
+
+function normalizeKeysList(rawKeys, assetMap = null) {
+  const byFrame = new Map();
+  for (const item of rawKeys || []) {
+    if (!item || typeof item !== "object") continue;
+    const aid = item.asset || item.asset_id;
+    const fIdx = Number(item.frame_idx);
+    if (!aid || !Number.isInteger(fIdx) || fIdx < 0) continue;
+    if (assetMap && !assetMap[aid]) continue;
+    const strVal = Number(item.strength);
+    const strength = Number.isFinite(strVal) ? Math.max(0, Math.min(2, strVal)) : 1.0;
+    byFrame.set(fIdx, { asset: String(aid), frame_idx: fIdx, strength });
+  }
+  return [...byFrame.values()].sort((a, b) => a.frame_idx - b.frame_idx);
+}
+
+function updateDurationDisplay() {
+  const fps = Math.max(8, Math.min(60, Number($("fpsInput").value) || 24));
+  const aligned = currentAlignedFrames();
   const realSec = (aligned / fps).toFixed(2);
   $("alignedDurationInfo").textContent = `${aligned}f / ${realSec}s`;
+  const keyInp = $("addKeyFrameIdx");
+  if (keyInp) {
+    keyInp.max = String(Math.max(0, aligned - 1));
+  }
+  if (state.project && state.assets && state.assets.keys && state.assets.keys.length) {
+    renderMaterialSlots();
+  }
 }
 
 function renderEngineStatus() {
@@ -437,16 +516,18 @@ async function refreshEnhancerStatusBadge() {
 }
 
 function currentEnhanceSourceKey() {
+  const act = getActiveAssetsForGeneration();
   return JSON.stringify([
     $("promptText").value.trim(),
     $("negPromptText").value.trim(),
     $("enhanceStyleSelect").value,
     $("sysPromptText").value.trim(),
-    state.assets.first_key || "",
-    state.assets.last_key || "",
-    state.assets.ref_images || [],
-    state.assets.ref_videos || [],
-    state.assets.audio || "",
+    act.first_key || "",
+    act.last_key || "",
+    act.keys || [],
+    act.ref_images || [],
+    act.ref_videos || [],
+    act.audio || "",
     $("audioModeSelect").value || "auto",
   ]);
 }
@@ -763,11 +844,13 @@ function defaultCutSettings() {
     assets: {
       first_key: null,
       last_key: null,
+      keys: [],
       ref_images: [],
       ref_videos: [],
       audio: null,
       ref_audios: [],
     },
+    disabled_materials: defaultDisabledMaterials(),
     link_source: null,
     last_key_link_source: null,
   };
@@ -814,11 +897,13 @@ function settingsFromTake(t) {
     assets: {
       first_key: (t.assets && t.assets.first_key) || null,
       last_key: (t.assets && t.assets.last_key) || null,
+      keys: normalizeKeysList(t.assets && t.assets.keys),
       ref_images: [...((t.assets && t.assets.ref_images) || [])],
       ref_videos: [...((t.assets && t.assets.ref_videos) || [])],
       audio: (t.assets && t.assets.audio) || null,
       ref_audios: [...((t.assets && t.assets.ref_audios) || [])],
     },
+    disabled_materials: defaultDisabledMaterials(),
     link_source: t.link_source ? { ...t.link_source } : null,
     last_key_link_source: t.last_key_link_source ? { ...t.last_key_link_source } : null,
   };
@@ -869,11 +954,13 @@ function collectCutSettingsFromForm() {
     assets: {
       first_key: state.assets.first_key || null,
       last_key: state.assets.last_key || null,
+      keys: normalizeKeysList(state.assets.keys),
       ref_images: [...(state.assets.ref_images || [])],
       ref_videos: [...(state.assets.ref_videos || [])],
       audio: state.assets.audio || null,
       ref_audios: [...(state.assets.ref_audios || [])],
     },
+    disabled_materials: normalizeDisabledMaterials(state.disabledMaterials, state.assets),
     link_source: state.linkSource ? { ...state.linkSource } : null,
     last_key_link_source: state.lastKeyLinkSource ? { ...state.lastKeyLinkSource } : null,
   };
@@ -961,11 +1048,13 @@ function applyCutSettingsToForm(rawSettings, cutMeta = null) {
     state.assets = {
       first_key: validAid(a.first_key),
       last_key: validAid(a.last_key),
+      keys: normalizeKeysList(a.keys, assetMap),
       ref_images: (a.ref_images || []).map(validAid).filter(Boolean),
       ref_videos: (a.ref_videos || []).map(validAid).filter(Boolean),
       audio: validAid(a.audio),
       ref_audios: (a.ref_audios || []).map(validAid).filter(Boolean),
     };
+    state.disabledMaterials = normalizeDisabledMaterials(s.disabled_materials, state.assets);
 
     const enP = (s.enhanced_prompt || "").trim();
     const enN = (s.enhanced_negative_prompt || "").trim();
@@ -989,6 +1078,7 @@ function applyCutSettingsToForm(rawSettings, cutMeta = null) {
       state.assets.last_key && s.last_key_link_source ? { ...s.last_key_link_source } : null;
   } finally {
     state.isApplyingCutForm = false;
+    state.formDirty = false;
   }
 
   renderMaterialSlots();
@@ -1001,6 +1091,7 @@ function scheduleSaveCutSettings() {
   if (state.isApplyingCutForm || !state.project || !state.selectedCutId) return;
   const cut = (state.project.cuts || []).find((c) => c.id === state.selectedCutId);
   if (!cut) return;
+  state.formDirty = true;
   const snap = collectCutSettingsFromForm();
   cut.settings = snap;
   cut.link_source = snap.link_source ? { ...snap.link_source } : null;
@@ -1018,8 +1109,12 @@ function flushSaveCutSettings(opts = {}) {
   if (state.isApplyingCutForm || !state.project || !state.selectedCutId) {
     return Promise.resolve();
   }
+  if (!opts.force && !state.formDirty) {
+    return Promise.resolve();
+  }
   const cut = (state.project.cuts || []).find((c) => c.id === state.selectedCutId);
   if (!cut) return Promise.resolve();
+  state.formDirty = false;
   const snap = collectCutSettingsFromForm();
   cut.settings = snap;
   cut.link_source = snap.link_source ? { ...snap.link_source } : null;
@@ -1180,9 +1275,25 @@ function renderRenders() {
   }
   for (const r of renders) {
     const url = `/api/projects/${state.project.id}/renders/${encodeURIComponent(r.file_name)}`;
-    const segDesc = (r.segments || [])
-      .map((s) => `#${s.cut_number}(${s.used_duration_sec}s${s.trimmed ? "✂" : ""})`)
-      .join(" → ");
+    const segCount = Array.isArray(r.segments) ? r.segments.length : 0;
+    const createdStr = r.created_at
+      ? (() => {
+          const d = new Date(r.created_at * 1000);
+          const pad = (n) => String(n).padStart(2, "0");
+          return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        })()
+      : "";
+    const defaultRangeName = `Cut ${r.start_cut} 〜 Cut ${r.end_cut}`;
+    const metaParts = [];
+    if (r.name !== defaultRangeName && r.start_cut !== undefined && r.end_cut !== undefined) {
+      metaParts.push(defaultRangeName);
+    }
+    if (segCount > 0) {
+      metaParts.push(`${segCount}カット`);
+    }
+    if (createdStr) {
+      metaParts.push(createdStr);
+    }
     const div = document.createElement("div");
     div.className = "render-item";
     div.innerHTML = `
@@ -1190,7 +1301,7 @@ function renderRenders() {
         <strong>${escapeHtml(r.name)}</strong>
         <span>${r.duration_sec}s</span>
       </div>
-      <div class="cut-meta">${escapeHtml(segDesc)}</div>
+      <div class="cut-meta">${escapeHtml(metaParts.join(" | "))}</div>
       <div class="hist-btns" style="margin-top:5px">
         <button class="btn btn-xs btn-accent" data-act="play">${escapeHtml(t("btn_play"))}</button>
         <a class="btn btn-xs" href="${url}?download=1&name=${encodeURIComponent(r.name + '.mp4')}">${escapeHtml(t("dl_btn"))}</a>
@@ -1307,6 +1418,7 @@ function renderHistory() {
     const matCount =
       (t.assets.first_key ? 1 : 0) +
       (t.assets.last_key ? 1 : 0) +
+      (t.assets.keys || []).length +
       (t.assets.ref_images || []).length +
       (t.assets.ref_videos || []).length +
       (t.assets.audio ? 1 : 0);
@@ -1350,16 +1462,15 @@ function renderHistory() {
           ${fmtDate(t.created_at)} | ${t.resolved_model} | ${escapeHtml(formatTakeModeLabel(t))}${formatTakeGpuLabel(t) ? ` | ${escapeHtml(formatTakeGpuLabel(t))}` : ""} | seed:${t.seed} | CFG:${t.cfg} | ${t.aligned_frames}f@${t.fps}fps | ${t.elapsed_sec}s | 素材:${matCount}
         </div>
         <div class="hist-btns">
-          ${t.status === "done" ? `<button class="btn btn-xs btn-accent" data-act="play">${escapeHtml(window.t("btn_play"))}</button>` : ""}
           ${t.status === "done" ? `<button class="btn btn-xs" data-act="popup">${escapeHtml(window.t("btn_popup_play"))}</button>` : ""}
+          <button class="btn btn-xs" data-act="inspect">${escapeHtml(window.t("btn_inspect_take"))}</button>
           <button class="btn btn-xs" data-act="load">${escapeHtml(window.t("btn_load_take"))}</button>
-          ${t.enhanced_prompt || t.enhanced_negative_prompt ? `<button class="btn btn-xs" data-act="show_en">${escapeHtml(window.t("btn_show_enhanced"))}</button>` : ""}
           ${t.status === "done" && !isActive ? `<button class="btn btn-xs" data-act="adopt">${escapeHtml(window.t("btn_adopt"))}</button>` : ""}
         </div>
       </div>
     `;
     const selectFn = () => {
-      loadTakeIntoForm(t, { play: t.status === "done" });
+      selectHistoryTake(t);
     };
     div.addEventListener("click", (e) => {
       if (e.target.closest("button, input, a, label")) return;
@@ -1372,55 +1483,37 @@ function renderHistory() {
         selectFn();
       });
     }
-    const pb = div.querySelector('[data-act="play"]');
-    if (pb) pb.addEventListener("click", selectFn);
     const popb = div.querySelector('[data-act="popup"]');
     if (popb) {
-      popb.addEventListener("click", () => {
-        if (t.status !== "done") return;
-        loadTakeIntoForm(t, { play: true });
-        openPopupForCurrentPlayer(0);
+      popb.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openTakeVideoPopup(t);
       });
     }
-    div.querySelector('[data-act="load"]').addEventListener("click", () => {
-      loadTakeIntoForm(t, { play: t.status === "done" });
-      showToast("履歴の設定とマテリアル参照をフォームへ読み込みました（GPU設定は維持）");
+    const inspb = div.querySelector('[data-act="inspect"]');
+    if (inspb) {
+      inspb.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openTakeSettingsModal(t);
+      });
+    }
+    div.querySelector('[data-act="load"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      requestLoadTakeIntoForm(t);
     });
-    const sen = div.querySelector('[data-act="show_en"]');
-    if (sen) {
-      sen.addEventListener("click", () => {
-        const parts = [];
-        parts.push("【元のプロンプト】\n" + (t.prompt || "(なし)"));
-        if (t.enhanced_prompt) {
-          parts.push("【✨ 強化されたプロンプト（英語）】\n" + t.enhanced_prompt);
-        }
-        if (t.negative_prompt) {
-          parts.push("【元のネガティブプロンプト】\n" + t.negative_prompt);
-        }
-        if (t.enhanced_negative_prompt) {
-          parts.push("【✨ 強化されたネガティブプロンプト（英語）】\n" + t.enhanced_negative_prompt);
-        }
-        openTextModal(`プロンプト比較 (Cut #${t.cut_number} / seed ${t.seed})`, parts.join("\n\n----------------------------------------\n\n"));
-      });
-    }
     const ab = div.querySelector('[data-act="adopt"]');
     if (ab) {
-      ab.addEventListener("click", async () => {
-        const takeSettings = settingsFromTake(t);
+      ab.addEventListener("click", async (e) => {
+        e.stopPropagation();
         await api(`/api/projects/${state.project.id}/cuts/${t.cut_id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             active_take_id: t.id,
-            settings: takeSettings,
-            link_source: takeSettings.link_source,
           }),
         });
         await loadProject(state.project.id, { preserveForm: true });
-        if (state.selectedCutId === t.cut_id) {
-          loadTakeIntoForm(t, { play: t.status === "done", skipSave: true });
-        }
-        showToast(`Cut #${t.cut_number} の採用テイクとパラメーター設定を更新しました`);
+        showToast(`Cut #${t.cut_number} の採用テイクを変更しました（連続レンダリングに反映）`);
       });
     }
     list.appendChild(div);
@@ -1478,6 +1571,9 @@ function playTake(t) {
   };
   pushMat("開始キー", t.assets.first_key);
   pushMat("終了キー", t.assets.last_key);
+  (t.assets.keys || []).forEach((k) => {
+    if (k && k.asset) pushMat(`キー f${k.frame_idx}`, k.asset);
+  });
   (t.assets.ref_images || []).forEach((aid, i) => pushMat(`参照画${i + 1}`, aid));
   (t.assets.ref_videos || []).forEach((aid, i) => pushMat(`参照動画${i + 1}`, aid));
   pushMat("音声", t.assets.audio);
@@ -1526,6 +1622,377 @@ function openRenderPopup(r) {
   });
 }
 
+function selectHistoryTake(t) {
+  if (!t) return;
+  if (t.status === "done" && (t.video_preview || t.video_master)) {
+    playTake(t);
+  } else {
+    state.selectedTakeId = t.id;
+    renderHistory();
+  }
+}
+
+function openTakeVideoPopup(t) {
+  if (!state.project || !t || t.status !== "done") return;
+  const srcName = t.video_preview || t.video_master;
+  if (!srcName) return;
+  const url = `/api/projects/${state.project.id}/outputs/${encodeURIComponent(srcName)}`;
+  const title = `Cut #${t.cut_number} ${t.cut_name || ""} | seed ${t.seed} | ${t.resolved_model}`.trim();
+  const dlUrl = `${url}?download=1&name=${encodeURIComponent(`cut${t.cut_number}_s${t.seed}_preview.mp4`)}`;
+  const mainVid = $("mainVideo");
+  if (mainVid && !mainVid.paused) {
+    mainVid.pause();
+  }
+  openMediaModal(url, title, "mp4", {
+    downloadUrl: dlUrl,
+    startTime: 0,
+    syncBackToMain: false,
+  });
+}
+
+function diffTakeWithCurrentForm(t) {
+  const cur = collectCutSettingsFromForm();
+  const next = settingsFromTake(t);
+  const diffs = [];
+  const curCutNum = parseInt($("cutNumberInput").value, 10);
+  const curCutName = ($("cutNameInput").value || "").trim();
+  const nextCutName = (t.cut_name || "").trim();
+  if (!Number.isNaN(curCutNum) && curCutNum !== t.cut_number) {
+    diffs.push(`カット番号: #${curCutNum} → #${t.cut_number}`);
+  } else if (t.cut_id && state.selectedCutId && t.cut_id !== state.selectedCutId) {
+    diffs.push(`対象カット: 別のカット (#${t.cut_number})`);
+  }
+  if (curCutName !== nextCutName) {
+    diffs.push(`カット名: ${curCutName || "(空)"} → ${nextCutName || "(空)"}`);
+  }
+  if (cur.width !== next.width || cur.height !== next.height) {
+    diffs.push(`解像度: ${cur.width}×${cur.height} → ${next.width}×${next.height}`);
+  }
+  if (cur.duration_mode !== next.duration_mode) {
+    diffs.push(`尺モード: ${cur.duration_mode} → ${next.duration_mode}`);
+  } else if (cur.duration_mode === "seconds") {
+    if (Math.abs((cur.duration_sec || 0) - (next.duration_sec || 0)) > 0.01) {
+      diffs.push(`秒数: ${cur.duration_sec}s → ${next.duration_sec}s`);
+    }
+  } else if (cur.frames !== next.frames) {
+    diffs.push(`フレーム数: ${cur.frames}f → ${next.frames}f`);
+  }
+  if (cur.fps !== next.fps) {
+    diffs.push(`FPS: ${cur.fps} → ${next.fps}`);
+  }
+  if (cur.seed !== next.seed) {
+    diffs.push(`シード値: ${cur.seed} → ${next.seed}`);
+  }
+  if (Math.abs((cur.cfg || 1) - (next.cfg || 1)) > 1e-4) {
+    diffs.push(`CFG: ${cur.cfg} → ${next.cfg}`);
+  }
+  if ((cur.system_prompt_id || "none") !== (next.system_prompt_id || "none") || (cur.system_prompt || "").trim() !== (next.system_prompt || "").trim()) {
+    diffs.push("システムプロンプト");
+  }
+  if ((cur.prompt || "").trim() !== (next.prompt || "").trim()) {
+    diffs.push("プロンプト");
+  }
+  if ((cur.negative_prompt || "").trim() !== (next.negative_prompt || "").trim()) {
+    diffs.push("ネガティブプロンプト");
+  }
+  if (!!cur.auto_enhance !== !!next.auto_enhance || (cur.enhance_style || "") !== (next.enhance_style || "")) {
+    diffs.push("プロンプト強化設定");
+  }
+  if ((cur.enhanced_prompt || "").trim() !== (next.enhanced_prompt || "").trim() || (cur.enhanced_negative_prompt || "").trim() !== (next.enhanced_negative_prompt || "").trim()) {
+    diffs.push("強化後プロンプト");
+  }
+  if ((cur.audio_mode || "auto") !== (next.audio_mode || "auto")) {
+    diffs.push(`音声モード: ${cur.audio_mode} → ${next.audio_mode}`);
+  }
+  if ((cur.param_mode || "auto") !== (next.param_mode || "auto")) {
+    diffs.push(`パラメーターモード: ${cur.param_mode} → ${next.param_mode}`);
+  } else if (cur.param_mode === "auto") {
+    if ((cur.priority || "speed") !== (next.priority || "speed")) {
+      diffs.push(`自動プリセット: ${cur.priority} → ${next.priority}`);
+    }
+  } else {
+    const cmpKeys = ["model", "lora", "lora_strength", "lora_mode", "preset", "steps", "sampler", "scheduler", "attn", "previz_scale", "offload_layers", "sigmas", "video_vae_int8", "fl2va_mode"];
+    const cmpCur = cur.manual_params || {};
+    const cmpNext = next.manual_params || {};
+    if (cmpKeys.some((k) => String(cmpCur[k] ?? "") !== String(cmpNext[k] ?? ""))) {
+      diffs.push("マニュアル詳細パラメーター");
+    }
+  }
+  const ca = getActiveAssetsForGeneration();
+  const na = next.assets || {};
+  const arrEq = (a, b) => {
+    const aa = a || [];
+    const bb = b || [];
+    return aa.length === bb.length && aa.every((v, i) => v === bb[i]);
+  };
+  if ((ca.first_key || null) !== (na.first_key || null)) diffs.push("開始キーフレーム");
+  if ((ca.last_key || null) !== (na.last_key || null)) diffs.push("終了キーフレーム");
+  const normK = (list) =>
+    normalizeKeysList(list).map((k) => `${k.frame_idx}:${k.asset}:${k.strength}`);
+  if (!arrEq(normK(ca.keys), normK(na.keys))) diffs.push("指定コマキーフレーム");
+  if (!arrEq(ca.ref_images, na.ref_images)) diffs.push("参照画像");
+  if (!arrEq(ca.ref_videos, na.ref_videos)) diffs.push("参照動画");
+  if ((ca.audio || null) !== (na.audio || null)) diffs.push("音声ファイル");
+  return diffs;
+}
+
+async function requestLoadTakeIntoForm(t) {
+  if (!t) return;
+  const diffs = diffTakeWithCurrentForm(t);
+  if (diffs.length > 0) {
+    const ok = await showConfirmDialog({
+      title: window.t("dlg_load_take_title"),
+      message: window.t("dlg_load_take_msg"),
+      detail: window.t("dlg_load_take_detail", {
+        num: t.cut_number,
+        name: t.cut_name || `Cut ${t.cut_number}`,
+      }),
+      items: diffs,
+      confirmText: window.t("dlg_load_take_btn"),
+      danger: false,
+    });
+    if (!ok) return;
+  }
+  loadTakeIntoForm(t, { play: false });
+  closeTakeSettingsModal();
+  showToast("履歴の設定とマテリアル参照を中央ペインへ読み込みました（GPU設定は維持）");
+}
+
+function closeTakeSettingsModal() {
+  state.inspectedTake = null;
+  const modal = $("takeSettingsModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+function openTakeSettingsModal(t) {
+  if (!state.project || !t) return;
+  state.inspectedTake = t;
+  const modal = $("takeSettingsModal");
+  const body = $("takeSettingsBody");
+  const s = settingsFromTake(t);
+  const assetMap = (state.project && state.project.assets) || {};
+  const gpuLabel = formatTakeGpuLabel(t) || "—";
+
+  const prioLabels = {
+    fastest: window.t("prio_fastest"),
+    speed: window.t("prio_speed"),
+    balanced: window.t("prio_balanced"),
+    quality: window.t("prio_quality"),
+  };
+  const audioModeLabels = {
+    auto: window.t("audio_mode_auto"),
+    dialogue: window.t("audio_mode_dialogue"),
+    lock: window.t("audio_mode_lock"),
+    silence: window.t("audio_mode_silence"),
+  };
+  const enhStyleLabels = {
+    h3_enhance: window.t("enh_style_standard"),
+    h3_structured: window.t("enh_style_structured_short"),
+    translate_faithful: window.t("enh_style_faithful"),
+  };
+  const sysPresetOpt = [...$("sysPromptSelect").options].find((o) => o.value === (s.system_prompt_id || "none"));
+  const sysPresetLabel = sysPresetOpt ? sysPresetOpt.textContent : s.system_prompt_id || "none";
+
+  $("takeSettingsTitle").textContent = `${window.t("ts_modal_title")} — Cut #${t.cut_number} ${t.cut_name || ""}`.trim();
+
+  const kv = (label, val) => `
+    <div class="ts-kv">
+      <div class="ts-kv-label">${escapeHtml(label)}</div>
+      <div class="ts-kv-val">${escapeHtml(String(val ?? "—"))}</div>
+    </div>
+  `;
+  const promptBlock = (label, text, extraCls = "") => {
+    const trimmed = (text || "").trim();
+    return `
+      <div class="ts-prompt-block">
+        <div class="ts-prompt-label">${label}</div>
+        <pre class="ts-pre ${trimmed ? extraCls : "ts-empty"}">${escapeHtml(trimmed || "(なし)")}</pre>
+      </div>
+    `;
+  };
+
+  const mp = s.manual_params || {};
+  const durationSummary =
+    s.duration_mode === "seconds"
+      ? `${s.duration_sec}s (${t.aligned_frames}f @ ${s.fps}fps)`
+      : `${s.frames}f → 実尺 ${t.aligned_frames}f (${(t.aligned_frames / Math.max(1, s.fps)).toFixed(2)}s @ ${s.fps}fps)`;
+
+  const paramDetailHtml =
+    s.param_mode === "manual"
+      ? `
+        <div class="ts-grid">
+          ${kv(window.t("m_model"), mp.model || "auto")}
+          ${kv("LoRA", mp.lora || "auto")}
+          ${kv(window.t("m_lora_strength"), `${mp.lora_strength ?? 1.0} / ${mp.lora_mode || "comfy"}`)}
+          ${kv(window.t("m_preset"), mp.preset === "custom" ? `custom (${mp.steps ?? 4} steps)` : mp.preset || "express3")}
+          ${kv(window.t("m_sampler"), `${mp.sampler || "euler"} / ${mp.scheduler || "simple"}`)}
+          ${kv(window.t("m_attn"), mp.attn || "dense-fp8-hq")}
+          ${kv(window.t("m_previz_scale"), mp.previz_scale ?? 0.5)}
+          ${kv(window.t("m_offload"), mp.offload_layers ?? -1)}
+          ${kv(window.t("m_sigmas"), mp.sigmas || "(自動)")}
+          ${kv(window.t("m_vae_int8"), mp.video_vae_int8 !== false ? "ON" : "OFF")}
+          ${kv(window.t("m_fl2va_mode"), mp.fl2va_mode ? "ON" : "OFF")}
+        </div>
+      `
+      : `
+        <div class="ts-grid">
+          ${kv("モード", window.t("pmode_auto"))}
+          ${kv("プロファイル", prioLabels[s.priority] || s.priority)}
+          ${kv("実使用モデル", t.resolved_model || "—")}
+          ${kv("実使用 LoRA", t.resolved_lora || "—")}
+        </div>
+      `;
+
+  const linkInfoFirst = t.link_source
+    ? `🔗 Cut #${t.link_source.source_cut_number} (${t.link_source.is_last_frame ? "最終フレーム" : `${Number(t.link_source.point_sec || 0).toFixed(2)}s`})`
+    : "";
+  const linkInfoLast = t.last_key_link_source
+    ? `🔗 Cut #${t.last_key_link_source.source_cut_number} (先頭フレーム)`
+    : "";
+
+  body.innerHTML = `
+    <div class="ts-meta-bar">
+      <span class="badge badge-accent">#${t.cut_number} ${escapeHtml(t.cut_name || "Cut " + t.cut_number)}</span>
+      <span>${escapeHtml(fmtDate(t.created_at))}</span>
+      <span>| ${escapeHtml(t.resolved_model || "—")}</span>
+      <span>| ${escapeHtml(formatTakeModeLabel(t))}</span>
+      <span>| GPU: ${escapeHtml(gpuLabel)}</span>
+      <span>| ${escapeHtml(String(t.elapsed_sec ?? 0))}s</span>
+    </div>
+
+    <div class="ts-section">
+      <div class="ts-section-title">基本設定・解像度・尺</div>
+      <div class="ts-grid">
+        ${kv("カット番号 / 名前", `#${t.cut_number} ${t.cut_name || ""}`.trim())}
+        ${kv(window.t("resolution_label"), `${s.width} × ${s.height}`)}
+        ${kv("尺 / FPS", durationSummary)}
+        ${kv(window.t("seed_label"), s.seed)}
+        ${kv("CFG", s.cfg)}
+        ${kv("音声モード", audioModeLabels[s.audio_mode] || s.audio_mode)}
+      </div>
+    </div>
+
+    <div class="ts-section">
+      <div class="ts-section-title">プロンプト設定</div>
+      <div class="ts-grid" style="margin-bottom:8px">
+        ${kv("システムプロンプトプリセット", sysPresetLabel)}
+        ${kv("プロンプト強化", s.auto_enhance ? `ON (${enhStyleLabels[s.enhance_style] || s.enhance_style})` : "OFF")}
+      </div>
+      ${promptBlock("システムプロンプト", s.system_prompt)}
+      ${promptBlock("プロンプト（元の入力）", s.prompt)}
+      ${promptBlock("ネガティブプロンプト（元の入力）", s.negative_prompt)}
+      ${s.enhanced_prompt || s.enhanced_negative_prompt ? promptBlock("✨ 強化されたプロンプト（英語）", s.enhanced_prompt, "ts-enhanced") : ""}
+      ${s.enhanced_negative_prompt ? promptBlock("✨ 強化されたネガティブプロンプト（英語）", s.enhanced_negative_prompt, "ts-enhanced") : ""}
+    </div>
+
+    <div class="ts-section">
+      <div class="ts-section-title">マテリアル</div>
+      <div class="ts-mats-grid">
+        <div class="ts-mat-slot">
+          <div class="ts-mat-head"><span>${escapeHtml(window.t("first_key_label"))}</span><span>${escapeHtml(linkInfoFirst)}</span></div>
+          <div class="ts-mat-items" data-ts-slot="first_key"></div>
+        </div>
+        <div class="ts-mat-slot">
+          <div class="ts-mat-head"><span>${escapeHtml(window.t("last_key_label"))}</span><span>${escapeHtml(linkInfoLast)}</span></div>
+          <div class="ts-mat-items" data-ts-slot="last_key"></div>
+        </div>
+        <div class="ts-mat-slot ts-mat-slot-wide">
+          <div class="ts-mat-head"><span>${escapeHtml(window.t("keys_label"))}</span><span>${(s.assets && s.assets.keys ? s.assets.keys.length : 0)}枚（コマ番号昇順・丸めなし）</span></div>
+          <div class="ts-mat-items" data-ts-slot="keys"></div>
+        </div>
+        <div class="ts-mat-slot">
+          <div class="ts-mat-head"><span>${escapeHtml(window.t("ref_images_label"))}</span></div>
+          <div class="ts-mat-items" data-ts-slot="ref_images"></div>
+        </div>
+        <div class="ts-mat-slot">
+          <div class="ts-mat-head"><span>${escapeHtml(window.t("ref_videos_label"))}</span></div>
+          <div class="ts-mat-items" data-ts-slot="ref_videos"></div>
+        </div>
+        <div class="ts-mat-slot ts-mat-slot-wide">
+          <div class="ts-mat-head"><span>${escapeHtml(window.t("audio_slot_label"))}</span><span>${escapeHtml(audioModeLabels[s.audio_mode] || s.audio_mode)}</span></div>
+          <div class="ts-mat-items" data-ts-slot="audio"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="ts-section">
+      <div class="ts-section-title">パラメーター制御（${escapeHtml(s.param_mode === "manual" ? window.t("pmode_manual") : window.t("pmode_auto"))}）</div>
+      ${paramDetailHtml}
+    </div>
+  `;
+
+  const renderTsSlot = (slotKey, ids, tagPrefix) => {
+    const el = body.querySelector(`[data-ts-slot="${slotKey}"]`);
+    if (!el) return;
+    const arr = (Array.isArray(ids) ? ids : ids ? [ids] : []).filter(Boolean);
+    if (!arr.length) {
+      el.innerHTML = `<span class="hint" style="margin:0">${escapeHtml(window.t("mat_empty"))}</span>`;
+      return;
+    }
+    arr.forEach((aid, idx) => {
+      const meta = assetMap[aid];
+      const name = meta ? meta.orig_name : aid;
+      const ext = meta ? meta.ext : "";
+      const url = `/api/projects/${state.project.id}/assets/${aid}`;
+      const tag = tagPrefix ? `[${tagPrefix}${idx + 1}] ` : "";
+      const chip = document.createElement("div");
+      chip.className = "mat-chip";
+      chip.innerHTML = `
+        <span class="mat-preview-trigger" title="クリックで拡大表示・再生">
+          ${meta && isImageExt(ext) ? `<img src="${url}" />` : `<span>${mediaIcon(ext)}</span>`}
+          <span class="mat-name">${escapeHtml(tag + name)}</span>
+        </span>
+        <a href="${url}?download=1" title="ダウンロード">⬇</a>
+      `;
+      chip.querySelector(".mat-preview-trigger").addEventListener("click", () => {
+        openMediaModal(url, tag + name, ext);
+      });
+      el.appendChild(chip);
+    });
+  };
+  const a = s.assets || {};
+  renderTsSlot("first_key", a.first_key, "");
+  renderTsSlot("last_key", a.last_key, "");
+  {
+    const keysEl = body.querySelector('[data-ts-slot="keys"]');
+    const kList = normalizeKeysList(a.keys);
+    if (keysEl) {
+      if (!kList.length) {
+        keysEl.innerHTML = `<span class="hint" style="margin:0">${escapeHtml(window.t("mat_empty"))}</span>`;
+      } else {
+        kList.forEach((k) => {
+          const meta = assetMap[k.asset];
+          const name = meta ? meta.orig_name : k.asset;
+          const ext = meta ? meta.ext : "";
+          const url = `/api/projects/${state.project.id}/assets/${k.asset}`;
+          const condT = ((k.frame_idx * 5) / 3).toFixed(2);
+          const shortHash = k.asset.slice(0, 10);
+          const tag = `[f${k.frame_idx}] `;
+          const chip = document.createElement("div");
+          chip.className = "mat-chip";
+          chip.title = `frame_idx=${k.frame_idx} | cond_t=+${condT} | strength=${k.strength} | sha256=${k.asset}`;
+          chip.innerHTML = `
+            <span class="mat-preview-trigger" title="クリックで拡大表示・再生">
+              ${meta && isImageExt(ext) ? `<img src="${url}" />` : `<span>${mediaIcon(ext)}</span>`}
+              <span class="mat-name">${escapeHtml(tag + name)} <small style="color:var(--muted)">(${shortHash})</small></span>
+            </span>
+            <a href="${url}?download=1" title="ダウンロード">⬇</a>
+          `;
+          chip.querySelector(".mat-preview-trigger").addEventListener("click", () => {
+            openMediaModal(url, tag + name, ext);
+          });
+          keysEl.appendChild(chip);
+        });
+      }
+    }
+  }
+  renderTsSlot("ref_images", a.ref_images, "P");
+  renderTsSlot("ref_videos", a.ref_videos, "V");
+  renderTsSlot("audio", a.audio, "");
+
+  modal.classList.remove("hidden");
+}
+
 function loadTakeIntoForm(t, opts = {}) {
   const switchedCut = !!(state.selectedCutId && t.cut_id && state.selectedCutId !== t.cut_id);
   if (switchedCut) {
@@ -1553,21 +2020,21 @@ function loadTakeIntoForm(t, opts = {}) {
     }
     renderCuts();
     if (!opts.skipSave) {
-      flushSaveCutSettings();
+      flushSaveCutSettings({ force: true });
     }
   }
 
-  if (opts.play !== false && t.status === "done" && (t.video_preview || t.video_master)) {
+  if (opts.play === true && t.status === "done" && (t.video_preview || t.video_master)) {
     playTake(t);
-  } else {
-    state.selectedTakeId = t.id;
-    renderHistory();
   }
 }
 
 function renderMaterialSlots() {
   if (!state.project) return;
-  const renderOne = (slotEl, ids, isMulti, kindLabel) => {
+  state.disabledMaterials = normalizeDisabledMaterials(state.disabledMaterials, state.assets);
+  const dm = state.disabledMaterials;
+
+  const renderOne = (slotEl, ids, isMulti, kindLabel, slotKey) => {
     slotEl.innerHTML = "";
     const arr = (isMulti ? ids : ids ? [ids] : []).filter(Boolean);
     if (!arr.length) {
@@ -1576,16 +2043,36 @@ function renderMaterialSlots() {
       return;
     }
     slotEl.classList.remove("empty");
+    const hasToggle = slotKey !== "audio";
+    const disIdxSet =
+      slotKey === "ref_images"
+        ? new Set(dm.ref_images)
+        : slotKey === "ref_videos"
+          ? new Set(dm.ref_videos)
+          : null;
+    let activeOrd = 0;
+
     arr.forEach((aid, idx) => {
+      const isDisabled =
+        slotKey === "first_key"
+          ? !!dm.first_key
+          : slotKey === "last_key"
+            ? !!dm.last_key
+            : disIdxSet
+              ? disIdxSet.has(idx)
+              : false;
+      if (!isDisabled) activeOrd += 1;
+
       const meta = state.project.assets[aid];
       const name = meta ? meta.orig_name : aid.slice(0, 8);
       const ext = meta ? (meta.ext || "").toLowerCase() : "";
       const isImg = isImageExt(ext);
       const url = `/api/projects/${state.project.id}/assets/${aid}`;
       const chip = document.createElement("div");
-      chip.className = "mat-chip";
-      const tag = isMulti ? `${kindLabel}${idx + 1}: ` : "";
+      chip.className = "mat-chip" + (isDisabled ? " mat-chip-disabled" : "");
+      const tag = isMulti ? (isDisabled ? "OFF: " : `${kindLabel}${activeOrd}: `) : "";
       chip.innerHTML = `
+        ${hasToggle ? `<input type="checkbox" class="mat-enable-chk" ${isDisabled ? "" : "checked"} title="チェック時は動画生成に使用します" />` : ""}
         <span class="mat-preview-trigger" title="クリックで拡大表示・再生">
           ${isImg ? `<img src="${url}" />` : `<span>${mediaIcon(ext)}</span>`}
           <span class="mat-name">${escapeHtml(tag + name)}</span>
@@ -1593,6 +2080,26 @@ function renderMaterialSlots() {
         <a href="${url}?download=1" title="ダウンロード">⬇</a>
         <button type="button" title="外す">×</button>
       `;
+      if (hasToggle) {
+        const chk = chip.querySelector(".mat-enable-chk");
+        chk.addEventListener("change", () => {
+          const enabled = chk.checked;
+          if (slotKey === "first_key") {
+            state.disabledMaterials.first_key = !enabled;
+          } else if (slotKey === "last_key") {
+            state.disabledMaterials.last_key = !enabled;
+          } else if (slotKey === "ref_images" || slotKey === "ref_videos") {
+            const set = new Set(state.disabledMaterials[slotKey] || []);
+            if (enabled) set.delete(idx);
+            else set.add(idx);
+            state.disabledMaterials[slotKey] = [...set].sort((a, b) => a - b);
+          }
+          renderMaterialSlots();
+          markEnhancedStale();
+          schedulePlanPreview();
+          flushSaveCutSettings({ force: true });
+        });
+      }
       chip.querySelector(".mat-preview-trigger").addEventListener("click", () => {
         openMediaModal(url, tag + name, ext);
       });
@@ -1600,31 +2107,142 @@ function renderMaterialSlots() {
         if (slotEl.id === "slot_first_key") {
           state.assets.first_key = null;
           state.linkSource = null;
+          state.disabledMaterials.first_key = false;
         } else if (slotEl.id === "slot_last_key") {
           state.assets.last_key = null;
           state.lastKeyLinkSource = null;
+          state.disabledMaterials.last_key = false;
         } else if (slotEl.id === "slot_audio") {
           state.assets.audio = null;
         } else if (slotEl.id === "slot_ref_images") {
           state.assets.ref_images.splice(idx, 1);
+          state.disabledMaterials.ref_images = (state.disabledMaterials.ref_images || [])
+            .filter((i) => i !== idx)
+            .map((i) => (i > idx ? i - 1 : i));
         } else if (slotEl.id === "slot_ref_videos") {
           state.assets.ref_videos.splice(idx, 1);
+          state.disabledMaterials.ref_videos = (state.disabledMaterials.ref_videos || [])
+            .filter((i) => i !== idx)
+            .map((i) => (i > idx ? i - 1 : i));
         }
         renderMaterialSlots();
         renderCuts();
         markEnhancedStale();
         schedulePlanPreview();
-        flushSaveCutSettings();
+        flushSaveCutSettings({ force: true });
       });
       slotEl.appendChild(chip);
     });
   };
 
-  renderOne($("slot_first_key"), state.assets.first_key, false, "");
-  renderOne($("slot_last_key"), state.assets.last_key, false, "");
-  renderOne($("slot_ref_images"), state.assets.ref_images, true, "P");
-  renderOne($("slot_ref_videos"), state.assets.ref_videos, true, "V");
-  renderOne($("slot_audio"), state.assets.audio, false, "");
+  renderOne($("slot_first_key"), state.assets.first_key, false, "", "first_key");
+  renderOne($("slot_last_key"), state.assets.last_key, false, "", "last_key");
+  {
+    const keysEl = $("slot_keys");
+    if (keysEl) {
+      keysEl.innerHTML = "";
+      const kList = normalizeKeysList(state.assets.keys);
+      state.assets.keys = kList;
+      const aligned = currentAlignedFrames();
+      const disKeySet = new Set(dm.keys || []);
+      if (!kList.length) {
+        keysEl.classList.add("empty");
+        keysEl.textContent = t("mat_empty");
+      } else {
+        keysEl.classList.remove("empty");
+        kList.forEach((k) => {
+          const meta = state.project.assets[k.asset];
+          const name = meta ? meta.orig_name : k.asset;
+          const ext = meta ? meta.ext : "";
+          const url = `/api/projects/${state.project.id}/assets/${k.asset}`;
+          const outOfRange = k.frame_idx >= aligned;
+          const isDisabled = disKeySet.has(k.frame_idx);
+          const chip = document.createElement("div");
+          chip.className =
+            "mat-chip" +
+            (outOfRange && !isDisabled ? " mat-chip-warn" : "") +
+            (isDisabled ? " mat-chip-disabled" : "");
+          chip.title = outOfRange
+            ? `コマ番号 ${k.frame_idx} が実尺 ${aligned}f (0..${aligned - 1}) を超えています | sha256=${k.asset}`
+            : `frame_idx=${k.frame_idx} | cond_t=+${((k.frame_idx * 5) / 3).toFixed(2)} | sha256=${k.asset}`;
+          chip.innerHTML = `
+            <input type="checkbox" class="mat-enable-chk" ${isDisabled ? "" : "checked"} title="チェック時は動画生成に使用します" />
+            <span class="key-frame-tag">f<input type="number" class="key-frame-input" min="0" max="${Math.max(0, aligned - 1)}" value="${k.frame_idx}" /></span>
+            <span class="mat-preview-trigger" title="クリックで拡大表示">
+              ${meta && isImageExt(ext) ? `<img src="${url}" />` : `<span>${mediaIcon(ext)}</span>`}
+              <span class="mat-name">${escapeHtml(name)}</span>
+            </span>
+            ${outOfRange ? `<span class="badge badge-err">範囲外</span>` : ""}
+            <a href="${url}?download=1" title="ダウンロード">⬇</a>
+            <button type="button" title="削除">×</button>
+          `;
+          const kChk = chip.querySelector(".mat-enable-chk");
+          kChk.addEventListener("change", () => {
+            const set = new Set(state.disabledMaterials.keys || []);
+            if (kChk.checked) set.delete(k.frame_idx);
+            else set.add(k.frame_idx);
+            state.disabledMaterials.keys = [...set].sort((a, b) => a - b);
+            renderMaterialSlots();
+            markEnhancedStale();
+            schedulePlanPreview();
+            flushSaveCutSettings({ force: true });
+          });
+          chip.querySelector(".mat-preview-trigger").addEventListener("click", () => {
+            openMediaModal(url, `[f${k.frame_idx}] ${name}`, ext);
+          });
+          const fInp = chip.querySelector(".key-frame-input");
+          fInp.addEventListener("change", () => {
+            const oldF = k.frame_idx;
+            const nextF = parseInt(fInp.value, 10);
+            const curAligned = currentAlignedFrames();
+            if (Number.isNaN(nextF) || nextF < 0 || nextF >= curAligned) {
+              showToast(`コマ番号は 0〜${curAligned - 1} の範囲で指定してください`, 3500);
+              fInp.value = String(oldF);
+              return;
+            }
+            if (nextF !== oldF && state.assets.keys.some((x) => x.frame_idx === nextF)) {
+              showToast(`コマ番号 ${nextF} にはすでに別のキーがあります（同じコマに2枚は置けません）`, 3800);
+              fInp.value = String(oldF);
+              return;
+            }
+            k.frame_idx = nextF;
+            const dSet = new Set(state.disabledMaterials.keys || []);
+            if (dSet.delete(oldF)) dSet.add(nextF);
+            state.disabledMaterials.keys = [...dSet].sort((a, b) => a - b);
+            if (nextF === 0) {
+              state.assets.first_key = null;
+              state.linkSource = null;
+              state.disabledMaterials.first_key = false;
+            }
+            if (nextF === curAligned - 1) {
+              state.assets.last_key = null;
+              state.lastKeyLinkSource = null;
+              state.disabledMaterials.last_key = false;
+            }
+            state.assets.keys = normalizeKeysList(state.assets.keys);
+            renderMaterialSlots();
+            renderCuts();
+            markEnhancedStale();
+            schedulePlanPreview();
+            flushSaveCutSettings({ force: true });
+          });
+          chip.querySelector("button").addEventListener("click", () => {
+            state.assets.keys = (state.assets.keys || []).filter((x) => x.frame_idx !== k.frame_idx);
+            state.disabledMaterials.keys = (state.disabledMaterials.keys || []).filter((f) => f !== k.frame_idx);
+            renderMaterialSlots();
+            renderCuts();
+            markEnhancedStale();
+            schedulePlanPreview();
+            flushSaveCutSettings({ force: true });
+          });
+          keysEl.appendChild(chip);
+        });
+      }
+    }
+  }
+  renderOne($("slot_ref_images"), state.assets.ref_images, true, "P", "ref_images");
+  renderOne($("slot_ref_videos"), state.assets.ref_videos, true, "V", "ref_videos");
+  renderOne($("slot_audio"), state.assets.audio, false, "", "audio");
 
   const banner = $("linkSourceBanner");
   const bannerParts = [];
@@ -1654,10 +2272,22 @@ async function uploadFilesForSlot(slot, files) {
   const kindMap = {
     first_key: "keyframe",
     last_key: "keyframe",
+    keys: "keyframe",
     ref_images: "ref_image",
     ref_videos: "ref_video",
     audio: "audio",
   };
+  let keyFrameIdx = null;
+  if (slot === "keys") {
+    const rawF = parseInt($("addKeyFrameIdx").value, 10);
+    const aligned = currentAlignedFrames();
+    if (Number.isNaN(rawF) || rawF < 0 || rawF >= aligned) {
+      showToast(`コマ番号は 0〜${aligned - 1} の範囲で指定してください（現在の実尺: ${aligned}f）`, 4200);
+      return;
+    }
+    keyFrameIdx = rawF;
+  }
+  const alignedNow = currentAlignedFrames();
   for (const file of files) {
     try {
       const buf = await file.arrayBuffer();
@@ -1672,11 +2302,34 @@ async function uploadFilesForSlot(slot, files) {
       const asset = res.asset;
       state.project.assets[asset.id] = asset;
       if (slot === "first_key") {
+        state.assets.keys = (state.assets.keys || []).filter((k) => k.frame_idx !== 0);
         state.assets.first_key = asset.id;
         state.linkSource = null;
+        state.disabledMaterials.first_key = false;
+        state.disabledMaterials.keys = (state.disabledMaterials.keys || []).filter((f) => f !== 0);
       } else if (slot === "last_key") {
+        state.assets.keys = (state.assets.keys || []).filter((k) => k.frame_idx !== alignedNow - 1);
         state.assets.last_key = asset.id;
         state.lastKeyLinkSource = null;
+        state.disabledMaterials.last_key = false;
+        state.disabledMaterials.keys = (state.disabledMaterials.keys || []).filter((f) => f !== alignedNow - 1);
+      } else if (slot === "keys") {
+        state.assets.keys = (state.assets.keys || []).filter((k) => k.frame_idx !== keyFrameIdx);
+        state.disabledMaterials.keys = (state.disabledMaterials.keys || []).filter((f) => f !== keyFrameIdx);
+        if (keyFrameIdx === 0) {
+          state.assets.first_key = null;
+          state.linkSource = null;
+          state.disabledMaterials.first_key = false;
+        }
+        if (keyFrameIdx === alignedNow - 1) {
+          state.assets.last_key = null;
+          state.lastKeyLinkSource = null;
+          state.disabledMaterials.last_key = false;
+        }
+        state.assets.keys.push({ asset: asset.id, frame_idx: keyFrameIdx, strength: 1.0 });
+        state.assets.keys = normalizeKeysList(state.assets.keys);
+        showToast(`キーフレーム f${keyFrameIdx} に設定: ${file.name}`);
+        break;
       } else if (slot === "audio") {
         state.assets.audio = asset.id;
       } else if (slot === "ref_images") {
@@ -1693,7 +2346,7 @@ async function uploadFilesForSlot(slot, files) {
   markEnhancedStale();
   schedulePlanPreview();
   await ensureSelectedCutRecord();
-  await flushSaveCutSettings();
+  await flushSaveCutSettings({ force: true });
 }
 
 function collectRequestPayload() {
@@ -1744,7 +2397,9 @@ function collectRequestPayload() {
     priority: priorityEl ? priorityEl.value : "speed",
     audio_mode: $("audioModeSelect").value || "auto",
     keep_model: $("keepModelCheck").checked,
-    assets: state.assets,
+    assets: getActiveAssetsForGeneration(),
+    cut_assets: state.assets,
+    disabled_materials: normalizeDisabledMaterials(state.disabledMaterials, state.assets),
     link_source: state.linkSource,
     last_key_link_source: state.lastKeyLinkSource,
     manual_params: {
@@ -2366,6 +3021,8 @@ async function pickAdjacentCutKeyframe(slot, direction, btn) {
     });
     state.project.assets[res.asset.id] = res.asset;
     state.assets[slot] = res.asset.id;
+    if (slot === "first_key") state.disabledMaterials.first_key = false;
+    if (slot === "last_key") state.disabledMaterials.last_key = false;
     if (slot === "first_key" && direction === "prev") {
       state.linkSource = res.link_source;
     } else if (slot === "last_key" && direction === "next") {
@@ -2373,7 +3030,7 @@ async function pickAdjacentCutKeyframe(slot, direction, btn) {
     }
     await ensureSelectedCutRecord();
     markEnhancedStale();
-    await flushSaveCutSettings();
+    await flushSaveCutSettings({ force: true });
     renderCuts();
     renderMaterialSlots();
     schedulePlanPreview();
@@ -2431,11 +3088,13 @@ async function extractAndLinkNextCut(mode, explicitSec = null) {
     baseSettings.assets = baseSettings.assets || {
       first_key: null,
       last_key: null,
+      keys: [],
       ref_images: [],
       ref_videos: [],
       audio: null,
       ref_audios: [],
     };
+    baseSettings.assets.keys = (baseSettings.assets.keys || []).filter((k) => Number(k.frame_idx) !== 0);
     baseSettings.assets.first_key = res.asset.id;
     baseSettings.link_source = res.link_source;
 
@@ -3028,14 +3687,14 @@ function bindEvents() {
     state.lastKeyLinkSource = null;
     renderMaterialSlots();
     renderCuts();
-    flushSaveCutSettings();
+    flushSaveCutSettings({ force: true });
   });
 
   $("btnResetForm").addEventListener("click", () => {
     applyCutSettingsToForm(defaultCutSettings(), null);
     if (state.selectedCutId) {
       renderCuts();
-      flushSaveCutSettings();
+      flushSaveCutSettings({ force: true });
     }
   });
 
@@ -3062,6 +3721,7 @@ function bindEvents() {
         if (res.take && res.take.cut_id) {
           state.selectedCutId = res.take.cut_id;
         }
+        state.formDirty = false;
         if (res.take && (res.take.enhanced_prompt || res.take.enhanced_negative_prompt)) {
           setEnhancedDisplay(res.take.enhanced_prompt, res.take.enhanced_negative_prompt, "自動強化済");
           state.enhancedSourceKey = currentEnhanceSourceKey();
@@ -3399,6 +4059,17 @@ function bindEvents() {
     if (e.target === $("promptEditorModal")) closePromptEditor(true);
   });
 
+  // Take Settings Inspector modal handlers
+  $("btnCloseTakeSettings").addEventListener("click", closeTakeSettingsModal);
+  $("btnTakeSettingsLoad").addEventListener("click", () => {
+    if (state.inspectedTake) {
+      requestLoadTakeIntoForm(state.inspectedTake);
+    }
+  });
+  $("takeSettingsModal").addEventListener("click", (e) => {
+    if (e.target === $("takeSettingsModal")) closeTakeSettingsModal();
+  });
+
   // Media lightbox modal close handlers
   $("btnPopupPlayer").addEventListener("click", () => openPopupForCurrentPlayer(null));
   $("btnCloseModal").addEventListener("click", closeMediaModal);
@@ -3407,16 +4078,18 @@ function bindEvents() {
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (!queueDd.classList.contains("hidden")) {
+      if (activeAppDialog) {
+        activeAppDialog.finish(false);
+      } else if (!$("mediaModal").classList.contains("hidden")) {
+        closeMediaModal();
+      } else if (!$("takeSettingsModal").classList.contains("hidden")) {
+        closeTakeSettingsModal();
+      } else if (!$("promptEditorModal").classList.contains("hidden")) {
+        closePromptEditor(true);
+      } else if (!queueDd.classList.contains("hidden")) {
         closeQueueDropdown();
       } else if (!settingsPop.classList.contains("hidden")) {
         closeSettingsMenu();
-      } else if (activeAppDialog) {
-        activeAppDialog.finish(false);
-      } else if (!$("promptEditorModal").classList.contains("hidden")) {
-        closePromptEditor(true);
-      } else if (!$("mediaModal").classList.contains("hidden")) {
-        closeMediaModal();
       }
     }
   });

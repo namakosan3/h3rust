@@ -76,8 +76,11 @@
 |---|---|---|
 | `list_presets` | システムプロンプト、自動プロファイル、モデル／LoRA 一覧、音声・強化モードを取得 | なし |
 | `configure_cut` | カットの生成パラメーターを設定し、解決済み実行プランを取得 | `width`, `height`, `duration_mode` (`frames`\|`seconds`), `frames`, `duration_sec`, `fps`, `seed`, `cfg`, `system_prompt_id`, `system_prompt`, `prompt`, `negative_prompt`, `auto_enhance` (既定 `false`), `enhance_style`, `enhanced_prompt`, `enhanced_negative_prompt`, `audio_mode`, `param_mode` (`auto`\|`manual`), `priority` (`fastest`\|`speed`\|`balanced`\|`quality`), `seed_manual_from_auto`, `manual_params` |
-| `set_cut_materials` | キーフレーム・参照画像・参照動画・音声を設定／追加／抽出／クリア | `slot` (`first_key`\|`last_key`\|`ref_images`\|`ref_videos`\|`audio`), `action` (`set`\|`add`\|`clear`\|`extract_prev_cut_last`\|`extract_next_cut_first`\|`extract_from_take`), `file_path`, `file_paths`, `asset_id`, `asset_ids`, `data_base64`, `filename`, `source_take_id`, `extract_mode`, `time_sec`, `frame_idx`, `audio_mode` |
+| `set_cut_materials` | キーフレーム（開始／終了／任意コマ `keys`）・参照画像・参照動画・音声を設定／追加／有効化・無効化／抽出／クリア | `slot` (`first_key`\|`last_key`\|`keys`\|`ref_images`\|`ref_videos`\|`audio`), `action` (`set`\|`add`\|`clear`\|`enable`\|`disable`\|`extract_prev_cut_last`\|`extract_next_cut_first`\|`extract_from_take`), `file_path`, `file_paths`, `asset_id`, `asset_ids`, `data_base64`, `filename`, `frame_idx`, `index`, `indices`, `strength` (既定 `1.0`), `keys`, `source_take_id`, `extract_mode`, `time_sec`, `audio_mode` |
 
+- `action: "enable"` / `"disable"` で、素材を削除せずに生成への利用 ON/OFF（画面のチェックボックスと共通）を切り替えられます。`keys` は `frame_idx` / `indices`、`ref_images` / `ref_videos` は `index` / `indices` / `asset_id` で個別指定（省略時はスロット全体）できます。
+
+- `slot: "keys"` では 0 始まりの任意コマ番号 `frame_idx` に何枚でもキーフレームを配置できます（カットの実尺 `17k+5` コマ以上の `frame_idx` はエラー。同一 `frame_idx` の重複のみ禁止し、参照画像 `<Picture 1>` との同一画像併用は許可されます）。
 - `param_mode` を `"auto"` から `"manual"` へ切り替えると、現在の自動設定内容が `manual_params` の初期値に自動反映されます。
 - `first_key` に `action: "extract_prev_cut_last"` を指定すると前カットの最終フレームを、`last_key` に `action: "extract_next_cut_first"` を指定すると次カットの先頭フレームを自動抽出して設定します。
 
@@ -96,7 +99,7 @@
 | ツール名 | 用途 | 主なパラメーター |
 |---|---|---|
 | `list_takes` | 生成履歴の一覧（全設定情報・使用 GPU・素材詳細・ダウンロード URL 付き）を取得 | `project_id`, `cut_id` / `cut_number`, `status`, `limit` |
-| `select_take` | 履歴からカットを選択し、当時の設定と素材を復元（`adopt: true` で採用も更新・GPU 選択は維持） | `project_id`, `take_id` (必須), `adopt` (既定 `true`) |
+| `select_take` | 履歴から採用テイクを更新（既定ではカット設定を上書きしない。`restore_settings: true` 指定時のみ当時の設定と素材を復元・GPU 選択は維持） | `project_id`, `take_id` (必須), `adopt` (既定 `true`), `restore_settings` (既定 `false`) |
 | `delete_takes` | 履歴を削除（採用中・実行中・待機中の履歴は自動保護） | `project_id`, `take_ids` (必須) |
 | `download_media` | 生成動画・音声・サムネイル・素材・連続レンダリング動画を取得／ローカル保存 | `project_id`, `target` (`take_video_preview`\|`take_video_master`\|`take_audio`\|`take_thumb`\|`asset`\|`render`), `take_id` / `asset_id` / `render_id`, `save_to`, `include_base64` (10 MiB 以下のみ) |
 | `render_sequence` | `start_cut`〜`end_cut` の採用テイクを昇順連結（飛番スキップ・接続点自動トリム） | `project_id`, `start_cut` (必須), `end_cut` (必須), `name`, `out_overrides`, `save_to` |

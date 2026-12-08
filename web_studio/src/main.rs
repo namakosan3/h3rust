@@ -879,8 +879,14 @@ pub(crate) fn submit_generation_job(
                 style: enhance_style.clone(),
                 duration_sec: take.aligned_frames as f64 / take.fps.max(1) as f64,
                 fps: take.fps,
-                has_first_key: take.assets.first_key.is_some(),
-                has_last_key: take.assets.last_key.is_some(),
+                has_first_key: take.assets.first_key.is_some()
+                    || take.assets.keys.iter().any(|k| k.frame_idx == 0),
+                has_last_key: take.assets.last_key.is_some()
+                    || take
+                        .assets
+                        .keys
+                        .iter()
+                        .any(|k| k.frame_idx + 1 == take.aligned_frames),
                 ref_image_count: take.assets.ref_images.len(),
                 ref_video_count: take.assets.ref_videos.len(),
                 has_audio: take.assets.audio.is_some(),
@@ -927,7 +933,19 @@ pub(crate) fn submit_generation_job(
             sm.insert("priority".into(), JsonValue::Str(take.priority.clone()));
             sm.insert("audio_mode".into(), JsonValue::Str(take.audio_mode.clone()));
             sm.insert("manual_params".into(), take.manual_params.clone());
-            sm.insert("assets".into(), take.assets.to_json());
+            // Keep all attached cut materials (including unchecked ones) on cut.settings,
+            // while TakeRecord.assets records strictly the enabled materials used for generation.
+            let persisted_assets = body
+                .get("cut_assets")
+                .map(TakeAssets::from_json)
+                .map(|a| a.to_json())
+                .unwrap_or_else(|| take.assets.to_json());
+            sm.insert("assets".into(), persisted_assets);
+            if let Some(dm) = body.get("disabled_materials") {
+                if matches!(dm, JsonValue::Object(_)) {
+                    sm.insert("disabled_materials".into(), dm.clone());
+                }
+            }
             sm.insert(
                 "link_source".into(),
                 take.link_source
@@ -1320,6 +1338,9 @@ pub(crate) fn load_vision_images_for_enhance(
     if let Some(ref aid) = assets.last_key {
         candidates.push(("End Keyframe".to_string(), aid.as_str()));
     }
+    for k in &assets.keys {
+        candidates.push((format!("Keyframe f{}", k.frame_idx), k.asset.as_str()));
+    }
     for (idx, aid) in assets.ref_images.iter().enumerate() {
         candidates.push((format!("<Picture {}>", idx + 1), aid.as_str()));
     }
@@ -1500,8 +1521,10 @@ fn handle_enhance_prompt(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
         style: body.get_str("enhance_style").unwrap_or("h3_enhance").to_string(),
         duration_sec: aligned_frames as f64 / fps.max(1) as f64,
         fps,
-        has_first_key: assets.first_key.is_some(),
-        has_last_key: assets.last_key.is_some(),
+        has_first_key: assets.first_key.is_some()
+            || assets.keys.iter().any(|k| k.frame_idx == 0),
+        has_last_key: assets.last_key.is_some()
+            || assets.keys.iter().any(|k| k.frame_idx + 1 == aligned_frames),
         ref_image_count: assets.ref_images.len(),
         ref_video_count: assets.ref_videos.len(),
         has_audio: assets.audio.is_some(),

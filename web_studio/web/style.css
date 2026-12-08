@@ -696,7 +696,7 @@ input:focus, select:focus, textarea:focus {
 .cut-actions { display: flex; gap: 4px; }
 
 /* Renders list */
-.renders-list { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+.renders-list { display: flex; flex-direction: column; gap: 6px; max-height: 560px; overflow-y: auto; }
 .render-item {
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -810,6 +810,39 @@ input:focus, select:focus, textarea:focus {
   color: #a9c5ff;
   text-decoration: underline;
 }
+.mat-chip-warn {
+  border-color: rgba(226, 88, 102, 0.75);
+  background: rgba(226, 88, 102, 0.14);
+}
+.mat-chip-disabled {
+  opacity: 0.48;
+  border-style: dashed;
+}
+.mat-chip-disabled .mat-name {
+  text-decoration: line-through;
+}
+.mat-enable-chk {
+  width: 14px !important;
+  height: 14px !important;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+.key-frame-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #a9c5ff;
+}
+.key-frame-input {
+  width: 54px !important;
+  padding: 1px 4px !important;
+  font-size: 11px !important;
+  text-align: right;
+}
 
 .modal-backdrop {
   position: fixed;
@@ -822,6 +855,8 @@ input:focus, select:focus, textarea:focus {
   justify-content: center;
   padding: 20px;
 }
+.modal-layer-mid { z-index: 220; }
+.modal-layer-top { z-index: 240; }
 .modal-dialog {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1051,6 +1086,134 @@ input:focus, select:focus, textarea:focus {
   padding: 10px 16px;
   background: #13161f;
   border-top: 1px solid var(--border);
+}
+
+/* Take Settings Inspector Modal */
+.modal-take-settings {
+  width: min(860px, 94vw);
+  max-height: 90vh;
+}
+.take-settings-body {
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+  max-height: calc(90vh - 48px);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ts-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #131722;
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: #cbd4e6;
+}
+.ts-section {
+  background: #131722;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.ts-section-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #b7c3da;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 5px;
+  margin-bottom: 8px;
+}
+.ts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px;
+}
+.ts-kv {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+.ts-kv-label {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.ts-kv-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-word;
+}
+.ts-prompt-block {
+  margin-top: 8px;
+}
+.ts-prompt-block:first-of-type {
+  margin-top: 0;
+}
+.ts-prompt-label {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 4px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ts-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-family: "Segoe UI", "Yu Gothic UI", Consolas, sans-serif;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.ts-pre.ts-empty {
+  color: var(--muted);
+  font-style: italic;
+}
+.ts-pre.ts-enhanced {
+  border-color: rgba(91, 140, 255, 0.45);
+  background: #121726;
+}
+.ts-mats-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.ts-mat-slot {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 9px;
+}
+.ts-mat-slot-wide {
+  grid-column: 1 / -1;
+}
+.ts-mat-head {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.ts-mat-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .toast {

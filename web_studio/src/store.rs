@@ -146,12 +146,59 @@ impl AssetMeta {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct KeyframeEntry {
+    pub asset: String,    // sha256 hex asset id (content fingerprint)
+    pub frame_idx: usize, // 0-based pixel frame index (exact, no latent rounding in MiniMax H3 AddGuide)
+    pub strength: f64,    // default 1.0 (kept for API compatibility; MiniMax H3 AddGuide is 1.0 fixed)
+}
+
+impl KeyframeEntry {
+    pub fn cond_t_offset(&self) -> f64 {
+        // Matches ComfyUI MiniMaxH3AddGuide & h3rust dit.rs: cond_t = origin + (5.0 / 3.0) * resolved_frame_index
+        ((self.frame_idx as f64 * (5.0 / 3.0)) * 10000.0).round() / 10000.0
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("asset".into(), JsonValue::Str(self.asset.clone()));
+        m.insert("frame_idx".into(), JsonValue::Number(self.frame_idx as f64));
+        m.insert("resolved_frame_idx".into(), JsonValue::Number(self.frame_idx as f64));
+        m.insert("cond_t_offset".into(), JsonValue::Number(self.cond_t_offset()));
+        m.insert("strength".into(), JsonValue::Number(self.strength));
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let asset = v
+            .get_str("asset")
+            .or_else(|| v.get_str("asset_id"))
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let f_raw = v.get_i64("frame_idx")?;
+        if f_raw < 0 {
+            return None;
+        }
+        let strength = v
+            .get_f64("strength")
+            .filter(|x| x.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 2.0);
+        Some(Self {
+            asset,
+            frame_idx: f_raw as usize,
+            strength,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TakeAssets {
     pub ref_images: Vec<String>,
     pub ref_videos: Vec<String>,
     pub first_key: Option<String>,
     pub last_key: Option<String>,
+    pub keys: Vec<KeyframeEntry>,
     pub audio: Option<String>,
     pub ref_audios: Vec<String>,
 }
@@ -169,6 +216,9 @@ impl TakeAssets {
         }
         if let Some(id) = &self.last_key {
             out.insert(id.clone());
+        }
+        for k in &self.keys {
+            out.insert(k.asset.clone());
         }
         if let Some(id) = &self.audio {
             out.insert(id.clone());
@@ -197,6 +247,10 @@ impl TakeAssets {
             self.last_key.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
         );
         m.insert(
+            "keys".into(),
+            JsonValue::Array(self.keys.iter().map(KeyframeEntry::to_json).collect()),
+        );
+        m.insert(
             "audio".into(),
             self.audio.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
         );
@@ -217,11 +271,20 @@ impl TakeAssets {
         let opt_str = |k: &str| -> Option<String> {
             v.get_str(k).filter(|s| !s.is_empty()).map(String::from)
         };
+        let mut by_frame: BTreeMap<usize, KeyframeEntry> = BTreeMap::new();
+        if let Some(arr) = v.get("keys").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(k) = KeyframeEntry::from_json(item) {
+                    by_frame.insert(k.frame_idx, k);
+                }
+            }
+        }
         Self {
             ref_images: str_arr("ref_images"),
             ref_videos: str_arr("ref_videos"),
             first_key: opt_str("first_key"),
             last_key: opt_str("last_key"),
+            keys: by_frame.into_values().collect(),
             audio: opt_str("audio"),
             ref_audios: str_arr("ref_audios"),
         }

@@ -291,6 +291,17 @@
             </div>
             <div id="slot_last_key" class="mat-body empty" data-i18n="mat_empty">未設定</div>
           </div>
+          <div class="mat-slot mat-slot-wide" data-slot="keys">
+            <div class="mat-head">
+              <span data-i18n="keys_label">指定コマキーフレーム（任意コマ・何枚でも可）</span>
+              <div class="inline-controls">
+                <label class="mini-label" for="addKeyFrameIdx" data-i18n="key_frame_idx_label">コマ番号:</label>
+                <input id="addKeyFrameIdx" type="number" min="0" max="361" value="0" class="input-xs" />
+                <label class="btn btn-xs"><span data-i18n="btn_add_key">+ キー追加</span><input type="file" accept="image/*" class="hidden-file" data-upload="keys" /></label>
+              </div>
+            </div>
+            <div id="slot_keys" class="mat-body empty" data-i18n="mat_empty">未設定</div>
+          </div>
           <div class="mat-slot" data-slot="ref_images">
             <div class="mat-head">
               <span data-i18n="ref_images_label">参照画像（最大9枚）</span>
@@ -680,8 +691,22 @@
     </div>
   </div>
 
+  <!-- Take Settings Inspector Modal (Read-Only) -->
+  <div id="takeSettingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-take-settings">
+      <div class="modal-head">
+        <span id="takeSettingsTitle" class="modal-title" data-i18n="ts_modal_title">履歴の設定を確認</span>
+        <div class="head-actions">
+          <button type="button" id="btnTakeSettingsLoad" class="btn btn-xs btn-accent" data-i18n="btn_load_take">↺ 設定を呼び出す</button>
+          <button type="button" id="btnCloseTakeSettings" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
+        </div>
+      </div>
+      <div id="takeSettingsBody" class="take-settings-body"></div>
+    </div>
+  </div>
+
   <!-- Unified Confirm / Input Dialog Modal -->
-  <div id="appDialogModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <div id="appDialogModal" class="modal-backdrop modal-layer-top hidden" role="dialog" aria-modal="true">
     <div class="modal-dialog modal-app-dialog">
       <div class="modal-head">
         <span id="appDialogTitle" class="modal-title" data-i18n="dlg_confirm">確認</span>
@@ -701,7 +726,7 @@
   </div>
 
   <!-- Media Lightbox Modal -->
-  <div id="mediaModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <div id="mediaModal" class="modal-backdrop modal-layer-mid hidden" role="dialog" aria-modal="true">
     <div class="modal-dialog">
       <div class="modal-head">
         <span id="modalTitle" class="modal-title">Preview</span>

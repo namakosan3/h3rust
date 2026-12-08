@@ -348,7 +348,9 @@ pub fn resolve_generation_plan(
     let has_ref_images = !take.assets.ref_images.is_empty();
     let has_ref_audios = !take.assets.ref_audios.is_empty();
     let has_any_ref = has_ref_videos || has_ref_images || has_ref_audios;
-    let has_keys = take.assets.first_key.is_some() || take.assets.last_key.is_some();
+    let has_keys = take.assets.first_key.is_some()
+        || take.assets.last_key.is_some()
+        || !take.assets.keys.is_empty();
     let use_cfg = take.cfg > 1.001;
 
     let mut warning: Option<String> = None;
@@ -536,15 +538,84 @@ pub fn resolve_generation_plan(
         args.push("--ref-audio".into());
         args.push(p.to_string_lossy().to_string());
     }
-    if let Some(ref aid) = take.assets.first_key {
-        let (p, _) = store.asset_file_path(proj, aid)?;
-        args.push("--first-key".into());
-        args.push(p.to_string_lossy().to_string());
+    // Validate arbitrary keyframes against aligned frame count (17k+5)
+    let mut non_unit_strength = false;
+    for k in &take.assets.keys {
+        if k.frame_idx >= take.aligned_frames {
+            return Err(format!(
+                "キーフレームのコマ番号 frame_idx={} がカットの実尺 {} コマ（有効範囲: 0..{}）を超えています",
+                k.frame_idx,
+                take.aligned_frames,
+                take.aligned_frames.saturating_sub(1)
+            ));
+        }
+        if (k.strength - 1.0).abs() > 1e-4 {
+            non_unit_strength = true;
+        }
     }
-    if let Some(ref aid) = take.assets.last_key {
-        let (p, _) = store.asset_file_path(proj, aid)?;
-        args.push("--last-key".into());
-        args.push(p.to_string_lossy().to_string());
+    if non_unit_strength && warning.is_none() {
+        warning = Some(
+            "MiniMax H3 の AddGuide には strength 調整がないため、すべてのキーは ComfyUI と同じく strength=1.0 固定で適用されます。"
+                .to_string(),
+        );
+    }
+
+    let last_frame_idx = take.aligned_frames.saturating_sub(1);
+    if !fl2va_mode && !take.assets.keys.is_empty() {
+        // In Ref2VA mode, merge first_key (0), last_key (last_frame_idx), and keys[] in ascending frame_idx order
+        // (same frame deduplicated; identical to chaining MiniMaxH3AddGuide nodes in ComfyUI).
+        let mut ordered_keys: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
+        if let Some(ref aid) = take.assets.first_key {
+            ordered_keys.insert(0, aid.clone());
+        }
+        if let Some(ref aid) = take.assets.last_key {
+            ordered_keys.insert(last_frame_idx, aid.clone());
+        }
+        for k in &take.assets.keys {
+            ordered_keys.insert(k.frame_idx, k.asset.clone());
+        }
+        for (f_idx, aid) in ordered_keys {
+            let (p, _) = store.asset_file_path(proj, &aid)?;
+            args.push("--guide-key".into());
+            args.push(format!("{}:{}", f_idx, p.to_string_lossy()));
+        }
+    } else {
+        // Legacy / FL2VA path: keep --first-key / --last-key and emit any extra guide keys in ascending order
+        let key_at_0 = take.assets.keys.iter().find(|k| k.frame_idx == 0).map(|k| k.asset.as_str());
+        let key_at_last = take
+            .assets
+            .keys
+            .iter()
+            .find(|k| k.frame_idx == last_frame_idx)
+            .map(|k| k.asset.as_str());
+        let eff_first = key_at_0.or(take.assets.first_key.as_deref());
+        let eff_last = key_at_last.or(take.assets.last_key.as_deref());
+        if let Some(aid) = eff_first {
+            let (p, _) = store.asset_file_path(proj, aid)?;
+            args.push("--first-key".into());
+            args.push(p.to_string_lossy().to_string());
+        }
+        if let Some(aid) = eff_last {
+            let (p, _) = store.asset_file_path(proj, aid)?;
+            args.push("--last-key".into());
+            args.push(p.to_string_lossy().to_string());
+        }
+        let mut mid_keys: Vec<(usize, &str)> = take
+            .assets
+            .keys
+            .iter()
+            .filter(|k| {
+                !(k.frame_idx == 0 && eff_first.is_some())
+                    && !(k.frame_idx == last_frame_idx && eff_last.is_some())
+            })
+            .map(|k| (k.frame_idx, k.asset.as_str()))
+            .collect();
+        mid_keys.sort_by_key(|(f, _)| *f);
+        for (f_idx, aid) in mid_keys {
+            let (p, _) = store.asset_file_path(proj, aid)?;
+            args.push("--guide-key".into());
+            args.push(format!("{}:{}", f_idx, p.to_string_lossy()));
+        }
     }
     if fl2va_mode {
         args.push("--fl2va-mode".into());
