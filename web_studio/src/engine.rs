@@ -83,7 +83,7 @@ pub fn detect_gpus(cfg: &AppConfig) -> Vec<GpuInfo> {
                     let dev_id = t[5..rb].trim().parse::<i32>().unwrap_or(0);
                     let rest = t[rb + 1..].trim();
                     let parts: Vec<&str> = rest.split('|').map(|s| s.trim()).collect();
-                    let name = parts.first().copied().unwrap_or("CUDA GPU").to_string();
+                    let name = parts.first().copied().unwrap_or("GPU").to_string();
                     let mut pci_bus = String::new();
                     let mut sm = String::new();
                     let mut free_gib = 0.0f64;
@@ -91,7 +91,7 @@ pub fn detect_gpus(cfg: &AppConfig) -> Vec<GpuInfo> {
                     for p in parts.iter().skip(1) {
                         if let Some(v) = p.strip_prefix("PCI ") {
                             pci_bus = v.split(':').next().unwrap_or(v).trim().to_ascii_uppercase();
-                        } else if let Some(v) = p.strip_prefix("SM ") {
+                        } else if let Some(v) = p.strip_prefix("SM ").or_else(|| p.strip_prefix("GFX ")) {
                             sm = v.trim().to_string();
                         } else if let Some(v) = p.strip_prefix("VRAM ") {
                             let clean = v.trim_end_matches("GiB").trim();

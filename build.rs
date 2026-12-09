@@ -4,6 +4,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+fn mtime(p: &Path) -> SystemTime {
+    fs::metadata(p)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+// ============================================================================
+// CUDA Backend Build (default)
+// ============================================================================
 fn find_cuda_path() -> PathBuf {
     if let Ok(p) = env::var("CUDA_PATH") {
         let pb = PathBuf::from(p);
@@ -55,15 +64,7 @@ fn find_vs_vc_bin() -> (PathBuf, PathBuf) {
     (host_bin, vs_root)
 }
 
-fn mtime(p: &Path) -> SystemTime {
-    fs::metadata(p)
-        .and_then(|m| m.modified())
-        .unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+fn build_cuda(manifest_dir: &Path, out_dir: &Path) {
     let cuda_dir = manifest_dir.join("cuda");
     let cutlass_inc = manifest_dir.join("third_party").join("cutlass").join("include");
     let cutlass_util_inc = manifest_dir
@@ -81,7 +82,6 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=cuda");
 
-    // Collect headers to determine latest header mtime for incremental rebuilds
     let mut cu_files: Vec<PathBuf> = Vec::new();
     let mut newest_header = SystemTime::UNIX_EPOCH;
     if let Ok(entries) = fs::read_dir(&cuda_dir) {
@@ -107,7 +107,6 @@ fn main() {
     }
     cu_files.sort();
 
-    // Persistent object cache inside target/cuda_obj so cargo rebuilds skip unchanged .cu files
     let obj_dir = out_dir.join("cuda_obj");
     fs::create_dir_all(&obj_dir).expect("create cuda_obj dir");
 
@@ -184,4 +183,256 @@ fn main() {
     println!("cargo:rustc-link-lib=cuda");
     println!("cargo:rustc-link-lib=cublas");
     println!("cargo:rustc-link-lib=cublasLt");
+}
+
+// ============================================================================
+// AMD ROCm / HIP Backend Build (RDNA4: gfx1201 / gfx1200)
+// ============================================================================
+fn has_hipcc(root: &Path) -> bool {
+    if cfg!(windows) {
+        root.join("bin").join("hipcc.exe").exists()
+    } else {
+        root.join("bin").join("hipcc").exists()
+    }
+}
+
+fn find_rocm_path() -> PathBuf {
+    for var in ["ROCM_PATH", "HIP_PATH"] {
+        if let Ok(p) = env::var(var) {
+            let pb = PathBuf::from(p.trim());
+            if has_hipcc(&pb) {
+                return pb;
+            }
+        }
+    }
+
+    if cfg!(windows) {
+        // Check standard AMD ROCm Windows installation paths (latest version first)
+        let rocm_base = Path::new(r"C:\Program Files\AMD\ROCm");
+        if let Ok(entries) = fs::read_dir(rocm_base) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && has_hipcc(p))
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                return latest;
+            }
+        }
+
+        // Check C:\ROCm or local Python rocm-sdk-devel installation
+        let fallbacks = [
+            PathBuf::from(r"C:\ROCm"),
+            PathBuf::from(r"C:\work\openai-compatible-chat-qwen3-tts-windows\.venv-tts\Lib\site-packages\_rocm_sdk_devel"),
+        ];
+        for fb in fallbacks {
+            if has_hipcc(&fb) {
+                return fb;
+            }
+        }
+    } else {
+        let opt_rocm = PathBuf::from("/opt/rocm");
+        if has_hipcc(&opt_rocm) {
+            return opt_rocm;
+        }
+    }
+
+    panic!(
+        "ROCm / HIP SDK not found! Set ROCM_PATH or HIP_PATH to a directory containing bin/hipcc."
+    );
+}
+
+fn build_hip(manifest_dir: &Path, out_dir: &Path) {
+    let hip_dir = manifest_dir.join("hip");
+    let rocm_path = find_rocm_path();
+    let hipcc = if cfg!(windows) {
+        rocm_path.join("bin").join("hipcc.exe")
+    } else {
+        rocm_path.join("bin").join("hipcc")
+    };
+
+    let arch_env = env::var("H3_HIP_ARCH").unwrap_or_else(|_| "gfx1201".to_string());
+    let arches: Vec<&str> = arch_env
+        .split([',', ';', ' '])
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=hip");
+    println!("cargo:rerun-if-env-changed=ROCM_PATH");
+    println!("cargo:rerun-if-env-changed=HIP_PATH");
+    println!("cargo:rerun-if-env-changed=H3_HIP_ARCH");
+
+    let mut hip_files: Vec<PathBuf> = Vec::new();
+    let mut newest_header = SystemTime::UNIX_EPOCH;
+    if let Ok(entries) = fs::read_dir(&hip_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                match ext {
+                    "hip" | "cpp" => {
+                        println!("cargo:rerun-if-changed={}", p.display());
+                        hip_files.push(p);
+                    }
+                    "cuh" | "h" | "hpp" => {
+                        println!("cargo:rerun-if-changed={}", p.display());
+                        let t = mtime(&p);
+                        if t > newest_header {
+                            newest_header = t;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    hip_files.sort();
+    assert!(!hip_files.is_empty(), "no .hip source files found in {}", hip_dir.display());
+
+    let obj_dir = out_dir.join("hip_obj");
+    fs::create_dir_all(&obj_dir).expect("create hip_obj dir");
+
+    let build_rs_mtime = mtime(&manifest_dir.join("build.rs"));
+    let obj_ext = if cfg!(windows) { "obj" } else { "o" };
+    let mut objs: Vec<PathBuf> = Vec::new();
+    let mut any_recompiled = false;
+
+    let bitcode_candidates = [
+        rocm_path.join("lib").join("llvm").join("amdgcn").join("bitcode"),
+        rocm_path.join("amdgcn").join("bitcode"),
+        rocm_path.join("lib").join("amdgcn").join("bitcode"),
+    ];
+    let bitcode_dir = bitcode_candidates
+        .into_iter()
+        .find(|p| p.join("ocml.bc").exists());
+
+    for src in &hip_files {
+        let stem = src.file_stem().unwrap().to_str().unwrap();
+        let obj = obj_dir.join(format!("{}.{}", stem, obj_ext));
+
+        let src_mtime = mtime(src);
+        let needs_build = if obj.exists() {
+            let obj_mtime = mtime(&obj);
+            src_mtime > obj_mtime || newest_header > obj_mtime || build_rs_mtime > obj_mtime
+        } else {
+            true
+        };
+
+        if needs_build {
+            let mut cmd = Command::new(&hipcc);
+            cmd.env("ROCM_PATH", &rocm_path)
+                .env("HIP_PATH", &rocm_path)
+                .arg("-c")
+                .arg("-x")
+                .arg("hip")
+                .arg(src)
+                .arg("-o")
+                .arg(&obj)
+                .arg(format!("--rocm-path={}", rocm_path.display()))
+                .arg("-O3")
+                .arg("-std=c++20")
+                .arg("-mno-wavefrontsize64")
+                .arg("-D__HIP_PLATFORM_AMD__")
+                .arg(format!("-I{}", hip_dir.display()))
+                .arg(format!("-I{}", rocm_path.join("include").display()));
+
+            if let Some(ref bc) = bitcode_dir {
+                cmd.arg(format!("--rocm-device-lib-path={}", bc.display()));
+            }
+
+            for arch in &arches {
+                cmd.arg(format!("--offload-arch={}", arch));
+            }
+
+            if cfg!(windows) {
+                cmd.arg("-fms-extensions")
+                    .arg("-fms-compatibility")
+                    .arg("-D_CRT_SECURE_NO_WARNINGS")
+                    .arg("-D_USE_MATH_DEFINES");
+            } else {
+                cmd.arg("-fPIC");
+            }
+
+            let status = cmd.status().unwrap_or_else(|e| {
+                panic!("failed to invoke hipcc for {}: {}", src.display(), e)
+            });
+            if !status.success() {
+                panic!("hipcc failed compiling {}", src.display());
+            }
+            any_recompiled = true;
+        }
+        objs.push(obj);
+    }
+
+    if cfg!(windows) {
+        let static_lib = out_dir.join("h3hip.lib");
+        if any_recompiled || !static_lib.exists() {
+            let llvm_lib = rocm_path.join("lib").join("llvm").join("bin").join("llvm-lib.exe");
+            let archiver = if llvm_lib.exists() {
+                llvm_lib
+            } else {
+                let (msvc_bin, _) = find_vs_vc_bin();
+                msvc_bin.join("lib.exe")
+            };
+
+            let mut cmd = Command::new(&archiver);
+            cmd.arg("/NOLOGO")
+                .arg(format!("/OUT:{}", static_lib.display()));
+            for obj in &objs {
+                cmd.arg(obj);
+            }
+            let status = cmd.status().unwrap_or_else(|e| {
+                panic!("failed to invoke archiver {}: {}", archiver.display(), e)
+            });
+            if !status.success() {
+                panic!("archiver failed creating {}", static_lib.display());
+            }
+        }
+    } else {
+        let static_lib = out_dir.join("libh3hip.a");
+        if any_recompiled || !static_lib.exists() {
+            let mut cmd = Command::new("ar");
+            cmd.arg("rcs").arg(&static_lib);
+            for obj in &objs {
+                cmd.arg(obj);
+            }
+            let status = cmd.status().expect("failed to invoke ar");
+            if !status.success() {
+                panic!("ar failed creating {}", static_lib.display());
+            }
+        }
+    }
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=h3hip");
+
+    let rocm_lib = rocm_path.join("lib");
+    println!("cargo:rustc-link-search=native={}", rocm_lib.display());
+    println!("cargo:rustc-link-lib=amdhip64");
+    println!("cargo:rustc-link-lib=rocblas");
+    if !cfg!(windows) {
+        println!("cargo:rustc-link-lib=stdc++");
+    }
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    let use_hip = env::var_os("CARGO_FEATURE_HIP").is_some();
+    let use_cuda = env::var_os("CARGO_FEATURE_CUDA").is_some();
+
+    if use_hip && use_cuda {
+        panic!(
+            "Features `cuda` and `hip` are mutually exclusive! Build HIP with: cargo build --release --no-default-features --features hip"
+        );
+    }
+
+    if use_hip {
+        build_hip(&manifest_dir, &out_dir);
+    } else {
+        build_cuda(&manifest_dir, &out_dir);
+    }
 }

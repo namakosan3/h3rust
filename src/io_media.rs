@@ -363,7 +363,21 @@ impl DualFfmpegPipe {
         let gpu_arg = gpu_device_id.to_string();
         let audio_af = format!("apad,atrim=0:{:.9}", num_frames as f64 / fps as f64);
 
+        let enc_mode = std::env::var("H3_VIDEO_ENCODER")
+            .unwrap_or_else(|_| "auto".to_string())
+            .to_ascii_lowercase();
+        let resolved_enc = if enc_mode == "auto" {
+            if cfg!(feature = "hip") {
+                if cfg!(windows) { "amf" } else { "cpu" }
+            } else {
+                "nvenc"
+            }
+        } else {
+            enc_mode.as_str()
+        };
+
         // Master: yuv444p10le -> HEVC CQ12 BT.709
+        // Note: AMD AMF HEVC does not support 10-bit 4:4:4, so non-NVENC modes use libx265 for Master.
         let mut master_args: Vec<String> = vec![
             "-y".into(),
             "-v".into(),
@@ -390,21 +404,38 @@ impl DualFfmpegPipe {
         if let Some(wav) = wav_path {
             master_args.extend(["-i".into(), wav.to_string_lossy().to_string()]);
         }
+        if resolved_enc == "nvenc" {
+            master_args.extend([
+                "-c:v".into(),
+                "hevc_nvenc".into(),
+                "-gpu".into(),
+                gpu_arg.clone(),
+                "-profile:v".into(),
+                "rext".into(),
+                "-pix_fmt".into(),
+                "yuv444p16le".into(),
+                "-rc".into(),
+                "constqp".into(),
+                "-qp".into(),
+                "12".into(),
+                "-preset".into(),
+                "p5".into(),
+            ]);
+        } else {
+            master_args.extend([
+                "-c:v".into(),
+                "libx265".into(),
+                "-pix_fmt".into(),
+                "yuv444p10le".into(),
+                "-crf".into(),
+                "12".into(),
+                "-preset".into(),
+                "fast".into(),
+                "-x265-params".into(),
+                "log-level=error".into(),
+            ]);
+        }
         master_args.extend([
-            "-c:v".into(),
-            "hevc_nvenc".into(),
-            "-gpu".into(),
-            gpu_arg.clone(),
-            "-profile:v".into(),
-            "rext".into(),
-            "-pix_fmt".into(),
-            "yuv444p16le".into(),
-            "-rc".into(),
-            "constqp".into(),
-            "-qp".into(),
-            "12".into(),
-            "-preset".into(),
-            "p5".into(),
             "-color_primaries".into(),
             "bt709".into(),
             "-color_trc".into(),
@@ -460,19 +491,65 @@ impl DualFfmpegPipe {
             if let Some(wav) = wav_path {
                 prev_args.extend(["-i".into(), wav.to_string_lossy().to_string()]);
             }
+            match resolved_enc {
+                "nvenc" => {
+                    prev_args.extend([
+                        "-c:v".into(),
+                        "h264_nvenc".into(),
+                        "-gpu".into(),
+                        gpu_arg,
+                        "-pix_fmt".into(),
+                        "yuv420p".into(),
+                        "-rc".into(),
+                        "constqp".into(),
+                        "-qp".into(),
+                        "16".into(),
+                        "-preset".into(),
+                        "p4".into(),
+                    ]);
+                }
+                "amf" => {
+                    prev_args.extend([
+                        "-c:v".into(),
+                        "h264_amf".into(),
+                        "-pix_fmt".into(),
+                        "yuv420p".into(),
+                        "-rc".into(),
+                        "cqp".into(),
+                        "-qp_i".into(),
+                        "16".into(),
+                        "-qp_p".into(),
+                        "16".into(),
+                        "-quality".into(),
+                        "balanced".into(),
+                    ]);
+                }
+                "vaapi" => {
+                    prev_args.extend([
+                        "-vaapi_device".into(),
+                        "/dev/dri/renderD128".into(),
+                        "-vf".into(),
+                        "format=nv12,hwupload".into(),
+                        "-c:v".into(),
+                        "h264_vaapi".into(),
+                        "-qp".into(),
+                        "16".into(),
+                    ]);
+                }
+                _ => {
+                    prev_args.extend([
+                        "-c:v".into(),
+                        "libx264".into(),
+                        "-pix_fmt".into(),
+                        "yuv420p".into(),
+                        "-crf".into(),
+                        "16".into(),
+                        "-preset".into(),
+                        "fast".into(),
+                    ]);
+                }
+            }
             prev_args.extend([
-                "-c:v".into(),
-                "h264_nvenc".into(),
-                "-gpu".into(),
-                gpu_arg,
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-                "-rc".into(),
-                "constqp".into(),
-                "-qp".into(),
-                "16".into(),
-                "-preset".into(),
-                "p4".into(),
                 "-color_primaries".into(),
                 "bt709".into(),
                 "-color_trc".into(),

@@ -22,7 +22,11 @@ fn cmd_info() {
         unsafe { ffi::h3_get_device_count(&mut count) },
         "h3_get_device_count",
     );
-    println!("h3rust (RTX 5090 sm_120a / RTX 4090 sm_89) - {} CUDA device(s):", count);
+    if cfg!(feature = "hip") {
+        println!("h3rust (AMD RDNA4 ROCm/HIP) - {} HIP device(s):", count);
+    } else {
+        println!("h3rust (RTX 5090 sm_120a / RTX 4090 sm_89) - {} CUDA device(s):", count);
+    }
     for id in 0..count {
         let mut info = std::mem::MaybeUninit::<ffi::H3DeviceInfo>::uninit();
         ffi::cuda_check(
@@ -30,17 +34,31 @@ fn cmd_info() {
             "h3_get_device_info",
         );
         let info = unsafe { info.assume_init() };
-        println!(
-            "  [GPU {}] {} | PCI {:02x}:00 | SM {}.{} | {} SMs | VRAM {:.2} / {:.2} GiB",
-            info.device_id,
-            info.name_str(),
-            info.pci_bus_id,
-            info.major,
-            info.minor,
-            info.sm_count,
-            info.free_vram as f64 / (1024.0 * 1024.0 * 1024.0),
-            info.total_vram as f64 / (1024.0 * 1024.0 * 1024.0),
-        );
+        if cfg!(feature = "hip") {
+            println!(
+                "  [GPU {}] {} | PCI {:02x}:00 | GFX {}.{} | {} WGPs | VRAM {:.2} / {:.2} GiB",
+                info.device_id,
+                info.name_str(),
+                info.pci_bus_id,
+                info.major,
+                info.minor,
+                info.sm_count,
+                info.free_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+                info.total_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        } else {
+            println!(
+                "  [GPU {}] {} | PCI {:02x}:00 | SM {}.{} | {} SMs | VRAM {:.2} / {:.2} GiB",
+                info.device_id,
+                info.name_str(),
+                info.pci_bus_id,
+                info.major,
+                info.minor,
+                info.sm_count,
+                info.free_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+                info.total_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
     }
 }
 
@@ -83,7 +101,7 @@ fn cmd_bench_load(path: &str, device: Option<i32>) {
     let dt = t_load.elapsed().as_secs_f64();
     let loaded_gb = arena.buf.bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     println!(
-        "Loaded {} tensors ({:.2} GiB) to RTX 5090 VRAM in {:.3}s ({:.2} GiB/s)",
+        "Loaded {} tensors ({:.2} GiB) to GPU VRAM in {:.3}s ({:.2} GiB/s)",
         arena.tensors.len(),
         loaded_gb,
         dt,
@@ -473,7 +491,7 @@ fn cmd_bench_attn(args: &[String]) {
         i += 1;
     }
     let ctx = cuda_mem::GpuContext::create(device);
-    let pdl: i32 = if ctx.sm_major >= 9 { 1 } else { 0 };
+    let pdl: i32 = if !cfg!(feature = "hip") && ctx.sm_major >= 9 { 1 } else { 0 };
     println!(
         "Benchmarking & verifying SageAttention INT8 + FP8 PV + PV-Skip vs Exact FlashAttention on GPU {}: {} (SM {}.{}, pdl={})",
         ctx.device_id, ctx.device_name, ctx.sm_major, ctx.sm_minor, pdl
@@ -774,8 +792,12 @@ fn cmd_bench_attn(args: &[String]) {
 }
 
 fn print_usage() {
+    #[cfg(feature = "hip")]
+    let banner = "h3rust — MiniMax H3 Standalone Rust + HIP/ROCm C++20 Engine (AMD RDNA4 gfx1200/gfx1201)";
+    #[cfg(not(feature = "hip"))]
+    let banner = "h3rust — MiniMax H3 Standalone Rust + CUDA C++20 Engine (RTX 5090 sm_120a)";
     println!(
-        r#"h3rust — MiniMax H3 Standalone Rust + CUDA C++20 Engine (RTX 5090 sm_120a)
+        r#"{}
 
 Commands:
   h3rust info
@@ -853,7 +875,8 @@ Generate Options (Ref2VA + AddGuide / FL2VA):
   --init-noise-v <bin>              Inject f32 initial video noise binary (for PSNR verification)
   --init-noise-a <bin>              Inject f32 initial audio noise binary (for PSNR verification)
   --dump-latent-dir <dir>           Dump sampled latents & decoded RGB/audio binaries
-  --skip-decode                     Stop after sampling (skip VAE decode & FFmpeg)"#
+  --skip-decode                     Stop after sampling (skip VAE decode & FFmpeg)"#,
+        banner
     );
 }
 
@@ -1517,7 +1540,39 @@ fn cmd_reset_gpu(args: &[String]) {
     );
 }
 
+#[cfg(feature = "hip")]
+fn init_rocm_portable_env() {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if env::var_os("ROCBLAS_TENSILE_LIBPATH").is_none() {
+                for rel in ["rocblas\\library", "lib\\rocblas\\library"] {
+                    let cand = dir.join(rel);
+                    if cand.is_dir() {
+                        unsafe {
+                            env::set_var("ROCBLAS_TENSILE_LIBPATH", &cand);
+                        }
+                        break;
+                    }
+                }
+            }
+            if env::var_os("HIPBLASLT_TENSILE_LIBPATH").is_none() {
+                for rel in ["hipblaslt\\library", "lib\\hipblaslt\\library"] {
+                    let cand = dir.join(rel);
+                    if cand.is_dir() {
+                        unsafe {
+                            env::set_var("HIPBLASLT_TENSILE_LIBPATH", &cand);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn main() {
+    #[cfg(feature = "hip")]
+    init_rocm_portable_env();
     cuda_mem::install_ctrl_handler();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {

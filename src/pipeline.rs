@@ -74,9 +74,16 @@ pub fn resolve_tokenizer_dir() -> PathBuf {
             }
         }
     }
-    let mr = resolve_models_root().join("tokenizer");
+    let models_root = resolve_models_root();
+    let mr = models_root.join("tokenizer");
     if mr.join("vocab.json").is_file() {
         return mr;
+    }
+    if let Some(parent) = models_root.parent() {
+        let comfy_tok = parent.join("comfy").join("text_encoders").join("qwen25_tokenizer");
+        if comfy_tok.join("vocab.json").is_file() {
+            return comfy_tok;
+        }
     }
     PathBuf::from(DEFAULT_TOKENIZER_DIR)
 }
@@ -216,13 +223,33 @@ pub struct ModelPaths {
 impl Default for ModelPaths {
     fn default() -> Self {
         let root = resolve_models_root();
+        let te_dir = root.join("text_encoders");
+        let qwen_awq = te_dir.join("qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors");
+        let qwen_heretic = te_dir.join("qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors");
+        let qwen_path = if qwen_awq.exists() {
+            qwen_awq
+        } else if qwen_heretic.exists() {
+            qwen_heretic
+        } else if let Ok(entries) = fs::read_dir(&te_dir) {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|n| {
+                            let l = n.to_ascii_lowercase();
+                            l.starts_with("qwen3vl") && l.contains("minimax_h3") && l.ends_with(".safetensors")
+                        })
+                        .unwrap_or(false)
+                })
+                .unwrap_or(qwen_awq)
+        } else {
+            qwen_awq
+        };
         Self {
             dit_path: resolve_model_path("ref2va"),
-            qwen_path: root
-                .join("text_encoders")
-                .join("qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")
-                .to_string_lossy()
-                .to_string(),
+            qwen_path: qwen_path.to_string_lossy().to_string(),
             video_vae_path: root
                 .join("vae")
                 .join("minimax_h3_video_vae_fp16.safetensors")

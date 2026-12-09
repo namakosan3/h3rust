@@ -634,7 +634,7 @@ impl MiniMaxH3Dit {
         let bytes = self.arena.buf.bytes;
         let mut copied = false;
         if snapshot.as_ref().map(|p| p.bytes) != Some(bytes) {
-            let mut pinned = PinnedBuf::try_alloc(bytes)?;
+            let mut pinned = PinnedBuf::try_alloc_cold(bytes)?;
             self.arena
                 .buf
                 .copy_to_host(pinned.as_mut_slice(), ctx.transfer_stream());
@@ -1243,8 +1243,8 @@ impl MiniMaxH3Dit {
             audio_patch_w_f32,
             video_out_w_f32,
             audio_out_w_f32,
-            // Programmatic Dependent Launch is Hopper/Blackwell (SM 9.0+) only!
-            enable_pdl: ctx.sm_major >= 9,
+            // Programmatic Dependent Launch is Hopper/Blackwell (SM 9.0+) only (disabled on HIP/RDNA4)!
+            enable_pdl: !cfg!(feature = "hip") && ctx.sm_major >= 9,
         })
     }
 

@@ -18,6 +18,9 @@ pub struct QwenOffloadedLayer {
 
 pub struct Qwen3VL32B {
     pub arena: GpuWeightArena,
+    /// Expanded per-row FP32 scales when `model.embed_tokens.weight_scale` is a scalar
+    /// (`int8_tensorwise`, shape `()` or `[1]`), e.g. ComfyUI `qwen3vl_32b_heretic_minimax_h3_nvfp4`.
+    pub embed_scales_expanded: Option<GpuBuf>,
     pub num_layers: usize,
     pub resident_layers: usize,
     pub offloaded_layers: Vec<QwenOffloadedLayer>,
@@ -263,7 +266,7 @@ impl Qwen3VL32B {
                     total_bytes = align_up_256(total_bytes + meta.nbytes);
                 }
             }
-            let mut host_pinned = PinnedBuf::alloc(total_bytes);
+            let mut host_pinned = PinnedBuf::try_alloc_cold(total_bytes)?;
             let dst_all = host_pinned.as_mut_slice();
             for (off, meta) in layer_metas {
                 parallel_read_range(
@@ -280,8 +283,30 @@ impl Qwen3VL32B {
             });
         }
 
+        let embed_scales_expanded = match (
+            st.tensors.get("model.embed_tokens.weight"),
+            st.tensors.get("model.embed_tokens.weight_scale"),
+        ) {
+            (Some(w_meta), Some(s_meta)) if s_meta.nbytes == 4 => {
+                let vocab = w_meta.shape.first().copied().unwrap_or(151936);
+                let mut raw = [0u8; 4];
+                parallel_read_range(&st.path, s_meta.file_offset, &mut raw, 1)?;
+                let scale_val = f32::from_le_bytes(raw);
+                let expanded = vec![scale_val; vocab];
+                let buf = GpuBuf::alloc(vocab * 4);
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(expanded.as_ptr() as *const u8, vocab * 4)
+                };
+                buf.copy_from_host(bytes, ctx.transfer_stream());
+                ctx.sync_transfer();
+                Some(buf)
+            }
+            _ => None,
+        };
+
         Ok(Self {
             arena,
+            embed_scales_expanded,
             num_layers,
             resident_layers,
             offloaded_layers,
@@ -950,13 +975,18 @@ impl Qwen3VL32B {
         };
         ids_gpu.copy_from_host(id_bytes, stream);
 
+        let embed_scales_ptr = self
+            .embed_scales_expanded
+            .as_ref()
+            .map(|b| b.ptr as *const f32)
+            .unwrap_or_else(|| self.arena.ptr("model.embed_tokens.weight_scale") as *const f32);
         let h_buf = GpuBuf::alloc(seq_len * hidden * 4);
         cuda_check(
             unsafe {
                 ffi::h3_int8_embed_gather_f32(
                     ctx.raw,
                     self.arena.ptr("model.embed_tokens.weight"),
-                    self.arena.ptr("model.embed_tokens.weight_scale") as *const f32,
+                    embed_scales_ptr,
                     ids_gpu.ptr as *const i32,
                     h_buf.ptr as *mut f32,
                     seq_len as i32,

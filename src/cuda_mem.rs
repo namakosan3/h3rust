@@ -90,6 +90,35 @@ impl GpuContext {
                 "h3_get_device_info",
             );
             chosen = Some(unsafe { info.assume_init() });
+        } else if cfg!(feature = "hip") {
+            // Prefer RDNA4 (GFX 12.x) with most free VRAM; fall back to any HIP GPU with most free VRAM.
+            let mut best_free: u64 = 0;
+            for id in 0..count {
+                let mut info = std::mem::MaybeUninit::<ffi::H3DeviceInfo>::uninit();
+                ffi::cuda_check(
+                    unsafe { ffi::h3_get_device_info(id, info.as_mut_ptr()) },
+                    "h3_get_device_info",
+                );
+                let info = unsafe { info.assume_init() };
+                if info.major >= 12 && (chosen.is_none() || info.free_vram > best_free) {
+                    best_free = info.free_vram;
+                    chosen = Some(info);
+                }
+            }
+            if chosen.is_none() {
+                for id in 0..count {
+                    let mut info = std::mem::MaybeUninit::<ffi::H3DeviceInfo>::uninit();
+                    ffi::cuda_check(
+                        unsafe { ffi::h3_get_device_info(id, info.as_mut_ptr()) },
+                        "h3_get_device_info",
+                    );
+                    let info = unsafe { info.assume_init() };
+                    if chosen.is_none() || info.free_vram > best_free {
+                        best_free = info.free_vram;
+                        chosen = Some(info);
+                    }
+                }
+            }
         } else {
             // Prefer RTX 5090 (SM 12.0, >= 120 SMs) with most free VRAM; fall back to RTX 4090 (SM 8.9, >= 100 SMs)
             let mut best_free: u64 = 0;
@@ -125,7 +154,7 @@ impl GpuContext {
             }
         }
 
-        let info = chosen.expect("No RTX 5090 (SM 12.0) or RTX 4090 (SM 8.9) GPU found! Pass --device <id> or --pci-bus <hex> to override.");
+        let info = chosen.expect("No compatible GPU found! Pass --device <id> or --pci-bus <hex> to override.");
         let mut raw: *mut ffi::H3Context = std::ptr::null_mut();
         ffi::cuda_check(
             unsafe { ffi::h3_ctx_create(info.device_id, &mut raw) },
@@ -281,6 +310,7 @@ impl Drop for GpuBuf {
 pub struct PinnedBuf {
     pub ptr: *mut u8,
     pub bytes: usize,
+    is_pinned: bool,
 }
 
 unsafe impl Send for PinnedBuf {}
@@ -296,6 +326,7 @@ impl PinnedBuf {
             return Ok(Self {
                 ptr: std::ptr::null_mut(),
                 bytes: 0,
+                is_pinned: true,
             });
         }
         let mut ptr: *mut c_void = std::ptr::null_mut();
@@ -310,7 +341,44 @@ impl PinnedBuf {
         Ok(Self {
             ptr: ptr as *mut u8,
             bytes,
+            is_pinned: true,
         })
+    }
+
+    /// Allocate host buffer for parked snapshots / one-shot Qwen offload:
+    /// On Windows ROCm/HIP (WDDM), total `hipHostMalloc` pinned memory across the process
+    /// faults `hipMemcpyAsync` with error 719 past ~23 GiB. Using 256B-aligned pageable host
+    /// memory for low-frequency parked snapshots & Qwen layers keeps pinned RAM comfortably
+    /// under ~17 GiB so `keep_model=true` resident mode never hits the WDDM ceiling.
+    pub fn try_alloc_cold(bytes: usize) -> Result<Self, String> {
+        #[cfg(all(feature = "hip", windows))]
+        {
+            if bytes == 0 {
+                return Ok(Self {
+                    ptr: std::ptr::null_mut(),
+                    bytes: 0,
+                    is_pinned: false,
+                });
+            }
+            let layout = std::alloc::Layout::from_size_align(bytes, 256)
+                .map_err(|e| format!("pageable host alloc layout failed: {}", e))?;
+            let ptr = unsafe { std::alloc::alloc(layout) };
+            if ptr.is_null() {
+                return Err(format!(
+                    "pageable host alloc({:.2} GiB) failed",
+                    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                ));
+            }
+            Ok(Self {
+                ptr,
+                bytes,
+                is_pinned: false,
+            })
+        }
+        #[cfg(not(all(feature = "hip", windows)))]
+        {
+            Self::try_alloc(bytes)
+        }
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -325,8 +393,14 @@ impl PinnedBuf {
 impl Drop for PinnedBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            unsafe {
-                let _ = ffi::h3_cuda_free_host(self.ptr as *mut c_void);
+            if self.is_pinned {
+                unsafe {
+                    let _ = ffi::h3_cuda_free_host(self.ptr as *mut c_void);
+                }
+            } else if let Ok(layout) = std::alloc::Layout::from_size_align(self.bytes, 256) {
+                unsafe {
+                    std::alloc::dealloc(self.ptr, layout);
+                }
             }
             self.ptr = std::ptr::null_mut();
         }
