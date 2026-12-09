@@ -165,6 +165,7 @@ pub struct ModelInventory {
     pub diffusion_files: Vec<String>,
     pub lora_files: Vec<String>,
     pub ref2v_turbo_4step: Option<String>,
+    pub ref2v_turbo_8step: Option<String>,
     pub fl2v_turbo_4step: Option<String>,
     pub fl2v_turbo_8step: Option<String>,
 }
@@ -180,6 +181,7 @@ impl ModelInventory {
             diffusion_files: Vec::new(),
             lora_files: Vec::new(),
             ref2v_turbo_4step: None,
+            ref2v_turbo_8step: None,
             fl2v_turbo_4step: None,
             fl2v_turbo_8step: None,
         };
@@ -215,6 +217,8 @@ impl ModelInventory {
                     let low = name.to_ascii_lowercase();
                     if low.contains("ref2v_turbo_4step") {
                         inv.ref2v_turbo_4step = Some(full);
+                    } else if low.contains("ref2v_turbo_8step") {
+                        inv.ref2v_turbo_8step = Some(full);
                     } else if low.contains("fl2v_turbo_4step") {
                         inv.fl2v_turbo_4step = Some(full);
                     } else if low.contains("fl2v_turbo_8step") {
@@ -249,6 +253,10 @@ impl ModelInventory {
         m.insert(
             "ref2v_turbo_4step".into(),
             self.ref2v_turbo_4step.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "ref2v_turbo_8step".into(),
+            self.ref2v_turbo_8step.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
         );
         m.insert(
             "fl2v_turbo_4step".into(),
@@ -452,11 +460,13 @@ pub fn resolve_generation_plan(
     } else if !use_cfg {
         // Auto LoRA when CFG == 1.0 (Turbo distilled)
         let chosen = if is_fl2va_model {
-            if take.priority == "quality" && inv.fl2v_turbo_8step.is_some() {
+            if (take.priority == "max_quality" || take.priority == "quality") && inv.fl2v_turbo_8step.is_some() {
                 inv.fl2v_turbo_8step.clone()
             } else {
                 inv.fl2v_turbo_4step.clone().or_else(|| inv.ref2v_turbo_4step.clone())
             }
+        } else if take.priority == "max_quality" && inv.ref2v_turbo_8step.is_some() {
+            inv.ref2v_turbo_8step.clone()
         } else {
             inv.ref2v_turbo_4step.clone()
         };
@@ -734,6 +744,7 @@ pub fn resolve_generation_plan(
                 "fastest" => 8,
                 "speed" => 12,
                 "quality" => 24,
+                "max_quality" => 32,
                 _ => 16,
             };
             eff_preset = "custom".to_string();
@@ -774,7 +785,7 @@ pub fn resolve_generation_plan(
                     }
                     args.push("--video-vae-int8".into());
                 }
-                "quality" => {
+                "quality" | "max_quality" => {
                     eff_attn = "dense-fp8-hq".to_string();
                     eff_previz_scale = 0.75;
                     eff_vae_int8 = false;
@@ -848,11 +859,27 @@ pub fn resolve_generation_plan(
                         args.push("--preset".into());
                         args.push("turbo4".into());
                     }
+                    eff_sampler = "res_multistep".to_string();
                     eff_attn = "dense-fp8-hq".to_string();
                     eff_vae_int8 = false;
                     args.push("--dense-fp8-hq".into());
                     args.push("--no-video-vae-int8".into());
                     summary = format!("自動・品質優先 [{} / {} / FP8++HQ / FP16-VAE]", model_arg, lora_label);
+                }
+                "max_quality" => {
+                    eff_preset = "turbo8".to_string();
+                    eff_steps = 8;
+                    eff_sampler = "res_multistep".to_string();
+                    eff_attn = "dense-fp8-hq".to_string();
+                    eff_vae_int8 = false;
+                    args.push("--preset".into());
+                    args.push("turbo8".into());
+                    args.push("--dense-fp8-hq".into());
+                    args.push("--no-video-vae-int8".into());
+                    summary = format!(
+                        "自動・最高画質 [{} / Turbo8(8段) / {} / FP8++HQ / FP16-VAE]",
+                        model_arg, lora_label
+                    );
                 }
                 _ => {
                     eff_preset = "turbo4".to_string();
@@ -909,6 +936,7 @@ pub fn resolve_generation_plan(
                 "quality" => {
                     eff_preset = "turbo4".to_string();
                     eff_steps = 4;
+                    eff_sampler = "res_multistep".to_string();
                     eff_attn = "dense-fp8-hq".to_string();
                     eff_previz_scale = 0.75;
                     eff_vae_int8 = false;
@@ -926,6 +954,29 @@ pub fn resolve_generation_plan(
                     } else {
                         args.push("--no-video-vae-int8".into());
                         summary = format!("自動・品質優先 [{} / Turbo4(4段) / FP8++HQ / FP16-VAE]", model_arg);
+                    }
+                }
+                "max_quality" => {
+                    eff_preset = "turbo8".to_string();
+                    eff_steps = 8;
+                    eff_sampler = "res_multistep".to_string();
+                    eff_attn = "dense-fp8-hq".to_string();
+                    eff_previz_scale = 0.75;
+                    eff_vae_int8 = false;
+                    args.push("--preset".into());
+                    args.push("turbo8".into());
+                    args.push("--dense-fp8-hq".into());
+                    if has_ref_videos {
+                        args.push("--previz-scale".into());
+                        args.push("0.75".into());
+                        args.push("--no-video-vae-int8".into());
+                        summary = format!(
+                            "自動・最高画質 [{} / Turbo8(8段) / FP8++HQ / scale 0.75 / FP16-VAE]",
+                            model_arg
+                        );
+                    } else {
+                        args.push("--no-video-vae-int8".into());
+                        summary = format!("自動・最高画質 [{} / Turbo8(8段) / FP8++HQ / FP16-VAE]", model_arg);
                     }
                 }
                 _ => {

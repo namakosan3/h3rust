@@ -570,11 +570,16 @@ input:focus, select:focus, textarea:focus {
 }
 .mat-slot {
   background: #131720;
-  border: 1px dashed var(--border);
+  border: 1px dashed rgba(56, 201, 133, 0.62);
   border-radius: 8px;
   padding: 7px 9px;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
 }
-.mat-slot.drag-over { border-color: var(--accent); background: rgba(91,140,255,.08); }
+.mat-slot.drag-over {
+  border-color: var(--green);
+  background: rgba(56, 201, 133, 0.13);
+  box-shadow: 0 0 0 1px rgba(56, 201, 133, 0.35);
+}
 .mat-slot-wide { grid-column: 1 / -1; }
 .mat-head {
   display: flex;
@@ -628,14 +633,15 @@ input:focus, select:focus, textarea:focus {
   font-size: 11.5px;
 }
 
-.priority-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-@media (max-width: 900px) { .priority-cards { grid-template-columns: repeat(2, 1fr); } }
+.priority-cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 7px; }
+@media (max-width: 1180px) { .priority-cards { grid-template-columns: repeat(3, 1fr); } }
+@media (max-width: 720px) { .priority-cards { grid-template-columns: repeat(2, 1fr); } }
 .prio-card {
-  display: flex; align-items: flex-start; gap: 7px;
+  display: flex; align-items: flex-start; gap: 6px;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 8px;
+  padding: 7px 8px;
   cursor: pointer;
 }
 .prio-card.active { border-color: var(--accent); background: rgba(91,140,255,.12); }

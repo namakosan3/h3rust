@@ -1580,6 +1580,7 @@ fn tool_list_presets(state: &AppState) -> JsonValue {
         ("speed", "Express3 (3 steps) / dense FP8 / INT8-VAE (default)"),
         ("balanced", "Turbo4 (4 steps) / dense FP8-HQ / INT8-VAE (previz scale 0.5 when ref video set)"),
         ("quality", "Turbo4 (4 steps; FL2VA uses Turbo8 if installed) / dense FP8-HQ / FP16-VAE (previz scale 0.75 when ref video set)"),
+        ("max_quality", "Turbo8 (8 steps) / dense FP8-HQ / FP16-VAE (previz scale 0.75 when ref video set)"),
     ] {
         let mut pm = JsonValue::obj();
         pm.insert("id".into(), JsonValue::Str(id.into()));
@@ -3411,7 +3412,7 @@ pub fn tools_manifest() -> JsonValue {
                 ("enhanced_negative_prompt", prop("string", "Pre-enhanced English negative prompt override (or null to clear).")),
                 ("audio_mode", prop_enum(&["auto", "dialogue", "lock", "silence"], "Audio generation/conditioning mode.")),
                 ("param_mode", prop_enum(&["auto", "manual"], "Automatic profile mode or manual detailed parameters.")),
-                ("priority", prop_enum(&["fastest", "speed", "balanced", "quality"], "Automatic profile when param_mode='auto'.")),
+                ("priority", prop_enum(&["fastest", "speed", "balanced", "quality", "max_quality"], "Automatic profile when param_mode='auto'.")),
                 ("seed_manual_from_auto", prop("boolean", "Initialize manual_params from the current auto profile before applying manual_params overrides.")),
                 ("manual_params", manual_params_schema),
             ],
@@ -3483,7 +3484,7 @@ pub fn tools_manifest() -> JsonValue {
                 ("enhance_style", prop_enum(&["h3_enhance", "h3_structured", "translate_faithful"], "Override prompt enhancement style.")),
                 ("seed", prop("integer", "Override seed for this job.")),
                 ("cfg", prop("number", "Override CFG scale for this job.")),
-                ("priority", prop_enum(&["fastest", "speed", "balanced", "quality"], "Override auto priority for this job.")),
+                ("priority", prop_enum(&["fastest", "speed", "balanced", "quality", "max_quality"], "Override auto priority for this job.")),
                 ("prompt", prop("string", "Override prompt for this job.")),
                 ("negative_prompt", prop("string", "Override negative prompt for this job.")),
                 ("timeout_sec", prop("integer", "Max wait seconds when mode='sync' (default 1800).")),

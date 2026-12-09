@@ -455,3 +455,5 @@ Python・PyTorch・CUDA Toolkit・Visual Studio は一切不要です。RTX 5090
    - `<out>_master_10bit444.mp4`: BT.709 10-bit 4:4:4（`yuv444p10le`・HEVC NVENC CQ12・原本編集用）
    - `<out>_preview_8bit420.mp4`: BT.709 8-bit 4:2:0（`yuv420p`・H.264 NVENC CQ16・軽量確認用、`--no-preview` で省略可）
    - `<out>.wav`: 32 kHz ステレオ 16-bit PCM
+5. **ブラウザ UI（Web Studio）での素材登録**
+   - `h3rust-web.exe` のマテリアル欄（**緑色の破線枠**：開始／終了／指定コマキーフレーム、参照画像、参照動画、音声ファイル）は、エクスプローラー等からの **ドラッグ＆ドロップによるアップロード**（参照画像・参照動画は複数同時ドロップ可）に対応しています。詳細は [web_studio/README_WEB.md](web_studio/README_WEB.md) を参照してください。

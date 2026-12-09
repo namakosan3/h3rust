@@ -374,7 +374,7 @@ pub struct TakeRecord {
     pub auto_enhance: Option<bool>,
     pub enhance_style: Option<String>,
     pub param_mode: String, // auto | manual
-    pub priority: String,   // fastest | speed | balanced | quality
+    pub priority: String,   // fastest | speed | balanced | quality | max_quality
     pub manual_params: JsonValue,
     pub audio_mode: String, // auto | dialogue | lock | silence
     pub resolved_model: String,

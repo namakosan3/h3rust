@@ -1375,6 +1375,7 @@ function formatTakeModeLabel(t) {
     speed: "自動・速度優先",
     balanced: "自動・バランス",
     quality: "自動・品質優先",
+    max_quality: "自動・最高画質",
   };
   return map[t.priority] || `自動(${t.priority || "speed"})`;
 }
@@ -1778,6 +1779,7 @@ function openTakeSettingsModal(t) {
     speed: window.t("prio_speed"),
     balanced: window.t("prio_balanced"),
     quality: window.t("prio_quality"),
+    max_quality: window.t("prio_max_quality"),
   };
   const audioModeLabels = {
     auto: window.t("audio_mode_auto"),
