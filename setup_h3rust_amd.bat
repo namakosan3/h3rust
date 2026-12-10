@@ -2,16 +2,18 @@
 setlocal EnableExtensions EnableDelayedExpansion
 
 REM ============================================================================
-REM h3rust Portable One-Click Environment Setup - AMD RDNA3 / RDNA4 (ROCm 7.2.1 / HIP)
+REM h3rust Portable One-Click Environment Setup - AMD RDNA3 / RDNA4 (ROCm 10.2.0 / HIP)
 REM Place h3rust.exe (HIP build) and setup_h3rust_amd.bat in the same folder
 REM and run this file on Windows 10/11 x64 with an AMD RX 7900/7800/7700/7600 or RX 9070/9060.
 REM No Python, PyTorch, ROCm SDK, or Visual Studio installation required!
 REM
 REM Options:
-REM   setup_h3rust_amd.bat                Standard setup (ROCm DLLs + FFmpeg + Tokenizer + Ref2VA INT8 + Turbo LoRA, ~44 GiB)
+REM   setup_h3rust_amd.bat                Standard setup (ROCm 10.2.0 DLLs + GPU-matched Tensile + FFmpeg + Tokenizer + Ref2VA INT8 + Turbo LoRA, ~44 GiB)
 REM   setup_h3rust_amd.bat --w6a8         Use official ComfyUI W6A8 DiT (~14.9 GiB, ~40 GiB total)
 REM   setup_h3rust_amd.bat --with-fl2va   Also download FL2VA DiT model (+19.5 GiB INT8 / +14.9 GiB with --w6a8)
-REM   setup_h3rust_amd.bat --runtime-only Only install ROCm 7.2.1 DLLs + Tensile libs + FFmpeg + Tokenizer (~1.2 GiB)
+REM   setup_h3rust_amd.bat --runtime-only Only install ROCm 10.2.0 DLLs + Tensile + FFmpeg + Tokenizer (~1.5 GiB)
+REM   setup_h3rust_amd.bat --arch gfx1201 Force specific device arch (gfx1100/gfx1101/gfx1102/gfx1200/gfx1201)
+REM   setup_h3rust_amd.bat --all-arches   Install Tensile libs for all 5 RDNA3/RDNA4 architectures
 REM ============================================================================
 
 set "ROOT=%~dp0"
@@ -22,6 +24,8 @@ set "USE_W6A8=0"
 set "RUNTIME_ONLY=0"
 set "NO_PAUSE=0"
 set "SKIP_SPACE_CHECK=0"
+set "TARGET_ARCH="
+set "ALL_ARCHES=0"
 
 :parse_args
 if "%~1"=="" goto args_done
@@ -30,23 +34,30 @@ if /I "%~1"=="--w6a8" set "USE_W6A8=1"
 if /I "%~1"=="--runtime-only" set "RUNTIME_ONLY=1"
 if /I "%~1"=="--no-pause" set "NO_PAUSE=1"
 if /I "%~1"=="--skip-space-check" set "SKIP_SPACE_CHECK=1"
+if /I "%~1"=="--all-arches" set "ALL_ARCHES=1"
+if /I "%~1"=="--arch" (
+    set "TARGET_ARCH=%~2"
+    shift
+)
 if /I "%~1"=="-h" goto show_help
 if /I "%~1"=="--help" goto show_help
 shift
 goto parse_args
 
 :show_help
-echo Usage: setup_h3rust_amd.bat [--w6a8] [--with-fl2va] [--runtime-only] [--no-pause] [--skip-space-check]
+echo Usage: setup_h3rust_amd.bat [--w6a8] [--with-fl2va] [--runtime-only] [--arch gfxXXXX] [--all-arches] [--no-pause] [--skip-space-check]
 echo   --w6a8             Download official ComfyUI W6A8 DiT (14.89 GiB) instead of INT8 (19.53 GiB)
 echo   --with-fl2va       Also download FL2VA DiT model (+19.5 GiB INT8, or +14.9 GiB with --w6a8)
-echo   --runtime-only     Only install ROCm 7.2.1 DLLs/Tensile, FFmpeg, and Qwen tokenizer (skip .safetensors)
+echo   --runtime-only     Only install ROCm 10.2.0 DLLs/Tensile, FFmpeg, and Qwen tokenizer (skip .safetensors)
+echo   --arch gfxXXXX     Install device library for a specific arch (gfx1100/gfx1101/gfx1102/gfx1200/gfx1201)
+echo   --all-arches       Install device libraries for all 5 RDNA3/RDNA4 architectures
 echo   --no-pause         Do not pause at exit
 echo   --skip-space-check Skip free disk space pre-check
 exit /b 0
 
 :args_done
 echo ============================================================================
-echo  h3rust Portable Environment Setup - AMD RDNA3 / RDNA4 (ROCm 7.2.1 / HIP)
+echo  h3rust Portable Environment Setup - AMD RDNA3 / RDNA4 (ROCm 10.2.0 / HIP)
 echo  Target folder: %ROOT%
 echo ============================================================================
 echo.
@@ -94,49 +105,59 @@ if "%VCRT_OK%"=="1" (
 )
 
 REM ----------------------------------------------------------------------------
-REM [2/5] AMD ROCm 7.2.1 Windows Runtime DLLs + RDNA3/RDNA4 (gfx110x/gfx115x/gfx120x) Tensile
+REM [2/5] AMD ROCm 10.2.0 Windows Runtime DLLs + Per-Arch Device Libraries
 REM ----------------------------------------------------------------------------
 echo.
-echo [2/5] Checking AMD ROCm 7.2.1 Runtime DLLs and Tensile libraries...
-set "ROCM_OK=0"
-if exist "%ROOT%amdhip64_7.dll" if exist "%ROOT%rocblas.dll" if exist "%ROOT%libhipblaslt.dll" if exist "%ROOT%rocblas\library\Kernels.so-000-gfx1100.hsaco" if exist "%ROOT%rocblas\library\Kernels.so-000-gfx1201.hsaco" if exist "%ROOT%hipblaslt\library\Kernels.so-000-gfx1100.hsaco" if exist "%ROOT%hipblaslt\library\Kernels.so-000-gfx1201.hsaco" set "ROCM_OK=1"
-if "%ROCM_OK%"=="1" (
-    echo       [SKIP] ROCm 7.2.1 runtime DLLs and gfx110x/gfx120x Tensile libraries already present.
-    goto step_ffmpeg
-)
+echo [2/5] Checking AMD ROCm 10.2.0 Runtime DLLs and Tensile/kpack libraries...
+set "ROCM_BASE=https://stable.repo.amd.com/rocm/core/whl-next"
+set "ROCM_CORE_URL=%ROCM_BASE%/rocm-sdk-core/rocm_sdk_core-10.2.0-py3-none-win_amd64.whl"
+set "ROCM_LIBS_URL=%ROCM_BASE%/rocm-sdk-libraries/rocm_sdk_libraries-10.2.0-py3-none-win_amd64.whl"
 
-set "ROCM_CORE_URL=https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_core-7.2.1-py3-none-win_amd64.whl"
-set "ROCM_LIBS_URL=https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_libraries_custom-7.2.1-py3-none-win_amd64.whl"
-
-if exist "%ROOT%amdhip64_7.dll" if exist "%ROOT%amd_comgr0702.dll" goto step_rocm_libs
-echo       Downloading AMD ROCm 7.2.1 Core runtime wheel (~615 MiB)...
-curl.exe -fL -C - --retry 8 --retry-delay 5 --progress-bar -o "%TMPDIR%\rocm_sdk_core.whl" "%ROCM_CORE_URL%"
+if exist "%ROOT%amdhip64_7.dll" if exist "%ROOT%rocm_kpack.dll" if exist "%ROOT%amd_comgr.dll" if exist "%ROOT%hiprtc0717.dll" goto step_rocm_libs
+echo       Downloading AMD ROCm 10.2.0 Core runtime wheel (~830 MiB)...
+curl.exe -fL -C - --retry 8 --retry-delay 5 --progress-bar -o "%TMPDIR%\rocm_sdk_core_10.whl" "%ROCM_CORE_URL%"
 if errorlevel 1 goto fail
-echo       Extracting amdhip64_7.dll / amd_comgr / hiprtc runtime DLLs...
-powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip = [System.IO.Compression.ZipFile]::OpenRead($env:TMPDIR + '\rocm_sdk_core.whl'); $want = @('amdhip64_7.dll','amd_comgr0702.dll','hiprtc0702.dll','hiprtc-builtins0702.dll'); try { foreach ($e in $zip.Entries) { $name = [System.IO.Path]::GetFileName($e.FullName); if ($e.FullName -like '_rocm_sdk_core/bin/*' -and $want -contains $name) { $dst = Join-Path $env:ROOT $name; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dst, $true) } } } finally { $zip.Dispose() }"
+echo       Extracting amdhip64_7.dll / rocm_kpack.dll / amd_comgr.dll / hiprtc0717.dll...
+powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip = [System.IO.Compression.ZipFile]::OpenRead($env:TMPDIR + '\rocm_sdk_core_10.whl'); $want = @('amdhip64_7.dll','rocm_kpack.dll','amd_comgr.dll','hiprtc0717.dll','hiprtc-builtins0717.dll'); try { foreach ($e in $zip.Entries) { $name = [System.IO.Path]::GetFileName($e.FullName); if ($e.FullName -like '_rocm_sdk_core/bin/*' -and $want -contains $name) { $dst = Join-Path $env:ROOT $name; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dst, $true) } } } finally { $zip.Dispose() }"
 if errorlevel 1 goto fail
-del /q "%TMPDIR%\rocm_sdk_core.whl" 2>nul
+del /q "%TMPDIR%\rocm_sdk_core_10.whl" 2>nul
 
 :step_rocm_libs
-set "ROCM_LIBS_NEED=0"
-if not exist "%ROOT%rocblas.dll" set "ROCM_LIBS_NEED=1"
-if not exist "%ROOT%libhipblaslt.dll" set "ROCM_LIBS_NEED=1"
-if not exist "%ROOT%rocblas\library\Kernels.so-000-gfx1100.hsaco" set "ROCM_LIBS_NEED=1"
-if not exist "%ROOT%rocblas\library\Kernels.so-000-gfx1201.hsaco" set "ROCM_LIBS_NEED=1"
-if not exist "%ROOT%hipblaslt\library\Kernels.so-000-gfx1100.hsaco" set "ROCM_LIBS_NEED=1"
-if not exist "%ROOT%hipblaslt\library\Kernels.so-000-gfx1201.hsaco" set "ROCM_LIBS_NEED=1"
-if "%ROCM_LIBS_NEED%"=="0" goto step_rocm_check
+if exist "%ROOT%rocblas.dll" if exist "%ROOT%libhipblaslt.dll" if exist "%ROOT%libtensilelite-host.dll" if exist "%ROOT%origami.dll" goto step_rocm_devices
+echo       Downloading AMD ROCm 10.2.0 BLAS host libraries wheel (~125 MiB)...
+curl.exe -fL -C - --retry 8 --retry-delay 5 --progress-bar -o "%TMPDIR%\rocm_sdk_libs_10.whl" "%ROCM_LIBS_URL%"
+if errorlevel 1 goto fail
+echo       Extracting rocblas.dll / libhipblaslt.dll / libtensilelite-host.dll / origami.dll...
+powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip = [System.IO.Compression.ZipFile]::OpenRead($env:TMPDIR + '\rocm_sdk_libs_10.whl'); $want = @('rocblas.dll','libhipblaslt.dll','libtensilelite-host.dll','origami.dll'); try { foreach ($e in $zip.Entries) { if (-not $e.Name) { continue }; $fn = $e.FullName; if ($fn -like '_rocm_sdk_libraries/bin/*' -and $want -contains $e.Name -and $fn.Split('/').Count -eq 3) { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $env:ROOT $e.Name), $true) } } } finally { $zip.Dispose() }"
+if errorlevel 1 goto fail
+del /q "%TMPDIR%\rocm_sdk_libs_10.whl" 2>nul
 
-echo       Downloading AMD ROCm 7.2.1 BLAS libraries wheel (~467 MiB)...
-curl.exe -fL -C - --retry 8 --retry-delay 5 --progress-bar -o "%TMPDIR%\rocm_sdk_libs.whl" "%ROCM_LIBS_URL%"
-if errorlevel 1 goto fail
-echo       Extracting rocblas.dll, libhipblaslt.dll, and RDNA3/RDNA4 (gfx110x/gfx115x/gfx120x) Tensile libraries...
-powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip = [System.IO.Compression.ZipFile]::OpenRead($env:TMPDIR + '\rocm_sdk_libs.whl'); $rbDir = Join-Path $env:ROOT 'rocblas\library'; $hbDir = Join-Path $env:ROOT 'hipblaslt\library'; New-Item -ItemType Directory -Force -Path $rbDir,$hbDir | Out-Null; $wantDll = @('rocblas.dll','libhipblaslt.dll'); try { foreach ($e in $zip.Entries) { if (-not $e.Name) { continue }; $fn = $e.FullName; $nm = $e.Name; if ($fn -like '_rocm_sdk_libraries_custom/bin/*' -and $wantDll -contains $nm -and $fn.Split('/').Count -eq 3) { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $env:ROOT $nm), $true) } elseif ($fn -like '_rocm_sdk_libraries_custom/bin/rocblas/library/*') { if ($nm -match 'gfx110|gfx115|gfx120' -or $nm -notmatch 'gfx') { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $rbDir $nm), $true) } } elseif ($fn -like '_rocm_sdk_libraries_custom/bin/hipblaslt/library/*') { if ($nm -match 'gfx110|gfx115|gfx120' -or $nm -notmatch 'gfx') { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $hbDir $nm), $true) } } } } finally { $zip.Dispose() }"
-if errorlevel 1 goto fail
-del /q "%TMPDIR%\rocm_sdk_libs.whl" 2>nul
+:step_rocm_devices
+set "ARCH_LIST="
+if "%ALL_ARCHES%"=="1" (
+    set "ARCH_LIST=gfx1100 gfx1101 gfx1102 gfx1200 gfx1201"
+) else if not "%TARGET_ARCH%"=="" (
+    set "ARCH_LIST=%TARGET_ARCH%"
+) else (
+    for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "$out = (& (Join-Path $env:ROOT 'h3rust.exe') info 2>$null | Out-String); $found = @(); foreach ($a in @('gfx1201','gfx1200','gfx1100','gfx1101','gfx1102')) { if ($out -match $a) { $found += $a } }; if ($found.Count -eq 0) { 'gfx1201 gfx1100' } else { ($found -join ' ') }"`) do set "ARCH_LIST=%%A"
+)
+echo       Target ROCm 10.2.0 device architecture(s): %ARCH_LIST%
+
+for %%A in (%ARCH_LIST%) do (
+    if exist "%ROOT%rocblas\library\Kernels.so-000-%%A.hsaco" if exist "%ROOT%hipblaslt\library\%%A\Kernels.so-000-%%A.hsaco" (
+        echo       [SKIP] Device libraries for %%A already present.
+    ) else (
+        echo       Downloading ROCm 10.2.0 device wheel for %%A...
+        curl.exe -fL -C - --retry 8 --retry-delay 5 --progress-bar -o "%TMPDIR%\rocm_dev_%%A.whl" "%ROCM_BASE%/rocm-sdk-device-%%A/rocm_sdk_device_%%A-10.2.0-py3-none-win_amd64.whl"
+        if errorlevel 1 goto fail
+        echo       Extracting %%A rocBLAS / hipBLASLt / kpack libraries...
+        powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; $arch = '%%A'; $zip = [System.IO.Compression.ZipFile]::OpenRead($env:TMPDIR + '\rocm_dev_' + $arch + '.whl'); $rbDir = Join-Path $env:ROOT 'rocblas\library'; $hbDir = Join-Path $env:ROOT ('hipblaslt\library\' + $arch); $kpDir = Join-Path $env:ROOT '.kpack'; New-Item -ItemType Directory -Force -Path $rbDir,$hbDir,$kpDir | Out-Null; try { foreach ($e in $zip.Entries) { if (-not $e.Name) { continue }; $fn = $e.FullName; if ($fn -like '_rocm_sdk_libraries/bin/rocblas/library/*') { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $rbDir $e.Name), $true) } elseif ($fn -like ('_rocm_sdk_libraries/bin/hipblaslt/library/' + $arch + '/*')) { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $hbDir $e.Name), $true) } elseif ($fn -like '_rocm_sdk_libraries/.kpack/blas_lib_*') { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $kpDir $e.Name), $true) } } } finally { $zip.Dispose() }"
+        if errorlevel 1 goto fail
+        del /q "%TMPDIR%\rocm_dev_%%A.whl" 2>nul
+    )
+)
 
 :step_rocm_check
-
 if not exist "%ROOT%amdhip64_7.dll" (
     echo [ERROR] Failed to extract amdhip64_7.dll!
     goto fail
@@ -145,15 +166,11 @@ if not exist "%ROOT%rocblas.dll" (
     echo [ERROR] Failed to extract rocblas.dll!
     goto fail
 )
-if not exist "%ROOT%rocblas\library\Kernels.so-000-gfx1100.hsaco" (
-    echo [ERROR] Failed to extract rocblas gfx1100 Tensile library!
+if not exist "%ROOT%origami.dll" (
+    echo [ERROR] Failed to extract origami.dll!
     goto fail
 )
-if not exist "%ROOT%rocblas\library\Kernels.so-000-gfx1201.hsaco" (
-    echo [ERROR] Failed to extract rocblas gfx1201 Tensile library!
-    goto fail
-)
-echo       [OK] Installed ROCm 7.2.1 runtime DLLs and RDNA3/RDNA4 Tensile libraries next to h3rust.exe.
+echo       [OK] Installed ROCm 10.2.0 runtime DLLs and device libraries (%ARCH_LIST%) next to h3rust.exe.
 
 REM ----------------------------------------------------------------------------
 REM [3/5] FFmpeg + FFprobe (BtbN GPL Windows build: AMD AMF + NVENC enabled)

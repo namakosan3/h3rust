@@ -1575,11 +1575,43 @@ fn init_rocm_portable_env() {
                             .unwrap_or(false);
                         let mut chosen = cand.clone();
                         if !has_flat_tensile {
-                            for arch in ["gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102"] {
+                            // Prefer the active RDNA3/RDNA4 GPU's exact arch subdir when multiple exist.
+                            let mut detected_arch: Option<String> = None;
+                            let mut dev_count: i32 = 0;
+                            if unsafe { ffi::h3_get_device_count(&mut dev_count) } == 0 {
+                                for id in 0..dev_count {
+                                    let mut info = std::mem::MaybeUninit::<ffi::H3DeviceInfo>::uninit();
+                                    if unsafe { ffi::h3_get_device_info(id, info.as_mut_ptr()) } == 0 {
+                                        let info = unsafe { info.assume_init() };
+                                        if info.major >= 11 {
+                                            let nul = info.name.iter().position(|&b| b == 0).unwrap_or(info.name.len());
+                                            let name = String::from_utf8_lossy(&info.name[..nul]).to_ascii_lowercase();
+                                            for arch in ["gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102"] {
+                                                if name.contains(arch) {
+                                                    detected_arch = Some(arch.to_string());
+                                                    break;
+                                                }
+                                            }
+                                            if detected_arch.is_some() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref arch) = detected_arch {
                                 let sub = cand.join(arch);
                                 if sub.is_dir() {
                                     chosen = sub;
-                                    break;
+                                }
+                            }
+                            if chosen == cand {
+                                for arch in ["gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102"] {
+                                    let sub = cand.join(arch);
+                                    if sub.is_dir() {
+                                        chosen = sub;
+                                        break;
+                                    }
                                 }
                             }
                         }

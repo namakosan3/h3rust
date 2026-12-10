@@ -42,7 +42,7 @@ try {
 } catch {}
 
 $DistDir = Join-Path $Root "dist"
-$StageDir = Join-Path $DistDir ($(if ($Hip) { "h3rust-rocm-amd" } else { "h3rust" }))
+$StageDir = Join-Path $DistDir ($(if ($Hip) { "h3rust-rocm10-amd" } else { "h3rust" }))
 if (Test-Path -LiteralPath $StageDir) { Remove-Item -Recurse -Force -LiteralPath $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
@@ -62,7 +62,7 @@ $Quickstart = @"
    - RDNA4: RX 9070 XT (gfx1201) / RX 9070 (gfx1200)
    - RDNA3: RX 7900 XTX / XT / GRE (gfx1100), RX 7800 XT / 7700 XT (gfx1101),
             RX 7600 (gfx1102)
- Backend: ROCm 7.2.1 / HIP Fat Binary (Wave32 WMMA)
+ Backend: ROCm 10.2.0 / HIP Fat Binary (AMD clang 24, Wave32 WMMA)
  Build commit: $GitRev
 ================================================================================
 
@@ -74,15 +74,16 @@ $Quickstart = @"
 - NO Python, PyTorch, ROCm SDK, or Visual Studio required!
 
 [Setup Steps]
-1. Extract this "h3rust-rocm-amd" folder to any drive with >= 45 GiB free space
+1. Extract this "h3rust-rocm10-amd" folder to any drive with >= 45 GiB free space
    (e.g. C:\work\h3rust_amd).
 2. Double-click "setup_h3rust_amd.bat" (or run it in PowerShell / cmd):
-     .\setup_h3rust_amd.bat                 (Standard: ROCm 7.2.1 DLLs + Tensile + FFmpeg + Tokenizer + Ref2VA INT8 + Turbo LoRA)
+     .\setup_h3rust_amd.bat                 (Standard: ROCm 10.2.0 DLLs + GPU-matched Tensile + FFmpeg + Tokenizer + Ref2VA INT8 + Turbo LoRA)
      .\setup_h3rust_amd.bat --w6a8          (Official ComfyUI W6A8 DiT 14.9 GiB)
      .\setup_h3rust_amd.bat --with-fl2va    (Also downloads FL2VA DiT model)
-     .\setup_h3rust_amd.bat --runtime-only  (ROCm DLLs + Tensile + FFmpeg + Tokenizer only; reuse existing ComfyUI models via H3_MODELS_DIR)
+     .\setup_h3rust_amd.bat --runtime-only  (ROCm 10.2.0 DLLs + Tensile + FFmpeg + Tokenizer only; reuse existing ComfyUI models via H3_MODELS_DIR)
+     .\setup_h3rust_amd.bat --arch gfx1100  (Optional: force specific device arch, or --all-arches for all 5)
    * Interrupted downloads automatically resume on re-run.
-   * h3rust.exe automatically detects .\rocblas\library and .\hipblaslt\library (no env vars needed).
+   * h3rust.exe automatically detects .\rocblas\library and .\hipblaslt\library\<arch> (no env vars needed).
 3. Optional Web Studio UI:
    Extract h3rust-web-portable-win64.zip into this same folder and run start_h3rust_web.bat.
 4. Run a test generation:
@@ -142,7 +143,7 @@ See USAGE_GUIDE.md for full CLI options, manifest batch mode, and 16 GiB / 24 Gi
 )
 
 if (-not $OutZip) {
-    $ZipName = if ($Hip) { "h3rust-portable-win64-rocm-amd.zip" } else { "h3rust-portable-win64.zip" }
+    $ZipName = if ($Hip) { "h3rust-portable-win64-rocm10-amd.zip" } else { "h3rust-portable-win64.zip" }
     $OutZip = Join-Path $DistDir $ZipName
 }
 if (Test-Path -LiteralPath $OutZip) { Remove-Item -Force -LiteralPath $OutZip }
