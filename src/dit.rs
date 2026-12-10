@@ -687,14 +687,15 @@ impl MiniMaxH3Dit {
             DitWeightFormat::Int8ConvRot => {
                 if total_gib >= 28.0 {
                     0
+                } else if cfg!(all(feature = "hip", windows)) {
+                    // On Windows WDDM + AMD HIP (16-24 GiB GPUs, e.g. RX 9070 XT & RX 7900 XTX),
+                    // keeping resident DiT layers pushes medium/long-cut working buffers +
+                    // SageAttention scratch past WDDM's dedicated VRAM residency cap, causing
+                    // silent PCIe paging (verified on RX 7900 XTX 24GB: 109s/step vs 83.4s/step).
+                    // Full async pinned-RAM offload (~28 GB/s) hides >99.8% behind compute.
+                    50
                 } else if total_gib >= 20.0 {
                     22
-                } else if cfg!(all(feature = "hip", windows)) {
-                    // On Windows WDDM + AMD HIP 16 GiB GPUs, keeping 8 resident layers (~2.9 GiB)
-                    // pushes long-cut working buffers + offload stage_bufs past WDDM's dedicated
-                    // VRAM residency cap (~12.5 GiB), causing silent PCIe paging (5-9x GEMM slowdown).
-                    // Full async pinned-RAM offload (~28 GB/s, 22 ms/layer) hides 100% behind compute.
-                    50
                 } else if free_gib < 12.0 {
                     46
                 } else {
@@ -704,6 +705,8 @@ impl MiniMaxH3Dit {
             DitWeightFormat::PackedW4A8ConvRot { bits: 6, .. } => {
                 if total_gib >= 28.0 {
                     0
+                } else if cfg!(all(feature = "hip", windows)) {
+                    50
                 } else if total_gib >= 20.0 {
                     8
                 } else if free_gib < 12.0 {

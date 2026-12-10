@@ -29,7 +29,16 @@
         }                                                                       \
     } while (0)
 
-// RDNA4 (gfx12) does not use NVIDIA PDL; keep as no-op macros.
+// RDNA3 (gfx11) vs RDNA4 (gfx12) device compilation guard
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1152__) || defined(__gfx1153__)
+#define H3_RDNA3_DEVICE 1
+#else
+#define H3_RDNA3_DEVICE 0
+#endif
+
+// RDNA3/RDNA4 (gfx11/gfx12) does not use NVIDIA PDL; keep as no-op macros.
 #define H3_PDL_WAIT()    ((void)0)
 #define H3_PDL_LAUNCH()  ((void)0)
 
@@ -152,6 +161,8 @@ __device__ __forceinline__ uint8_t h3_f32_to_fp8_e4m3_sat(float v) {
 
 struct H3Context {
     int device_id;
+    int arch_major;
+    int arch_minor;
     hipStream_t compute_stream;
     hipStream_t transfer_stream;
     rocblas_handle blas;

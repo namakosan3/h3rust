@@ -25,31 +25,79 @@ using v8i32  = int32_t  __attribute__((ext_vector_type(8)));
 using v2i32  = int32_t  __attribute__((ext_vector_type(2)));
 using v8f16  = _Float16 __attribute__((ext_vector_type(8)));
 using v8bf16 = short    __attribute__((ext_vector_type(8)));
+#if H3_RDNA3_DEVICE
+using v4i32   = int32_t  __attribute__((ext_vector_type(4)));
+using v16f16  = _Float16 __attribute__((ext_vector_type(16)));
+using v16bf16 = short    __attribute__((ext_vector_type(16)));
+
+__device__ __forceinline__ v8i32 wmma_i32_s8_16x16x16_g11(v4i32 a, v4i32 b, v8i32 c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+}
+
+__device__ __forceinline__ v8f32 wmma_f32_f16_16x16x16_g11(v16f16 a, v16f16 b, v8f32 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+__device__ __forceinline__ v8f32 wmma_f32_bf16_16x16x16_g11(v16bf16 a, v16bf16 b, v8f32 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+#endif
 
 __device__ __forceinline__ v8i32 wmma_i32_s8_16x16x16(v2i32 a, v2i32 b, v8i32 c) {
+#if H3_RDNA3_DEVICE
+    (void)a; (void)b;
+    return c;
+#else
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+#endif
 }
 
 __device__ __forceinline__ v8f32 wmma_f32_fp8_16x16x16(v2i32 a, v2i32 b, v8f32 c) {
+#if H3_RDNA3_DEVICE
+    (void)a; (void)b;
+    return c;
+#else
     return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+#endif
 }
 
 __device__ __forceinline__ v8f32 wmma_f32_f16_16x16x16(v8f16 a, v8f16 b, v8f32 c) {
+#if H3_RDNA3_DEVICE
+    (void)a; (void)b;
+    return c;
+#else
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#endif
 }
 
 __device__ __forceinline__ v8f32 wmma_f32_bf16_16x16x16(v8bf16 a, v8bf16 b, v8f32 c) {
+#if H3_RDNA3_DEVICE
+    (void)a; (void)b;
+    return c;
+#else
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+#endif
 }
 
-// Hardware OCP FP8 E4M3FN conversion (v_cvt_pk_fp8_f32 on gfx12)
+// Hardware OCP FP8 E4M3FN conversion (v_cvt_pk_fp8_f32 on gfx12; unused on gfx11)
 __device__ __forceinline__ uint8_t f32_to_e4m3_hw(float v) {
+#if H3_RDNA3_DEVICE
+    return h3_f32_to_fp8_e4m3_sat(v);
+#else
     float c = __builtin_amdgcn_fmed3f(v, 448.0f, -448.0f);
     int32_t pk = __builtin_amdgcn_cvt_pk_fp8_f32(c, 0.0f, 0, false);
     return (uint8_t)(pk & 0xFF);
+#endif
 }
 
 __device__ __forceinline__ int32_t pack_f32x4_to_fp8x4(float a, float b, float c, float d) {
+#if H3_RDNA3_DEVICE
+    uint32_t b0 = h3_f32_to_fp8_e4m3_sat(a);
+    uint32_t b1 = h3_f32_to_fp8_e4m3_sat(b);
+    uint32_t b2 = h3_f32_to_fp8_e4m3_sat(c);
+    uint32_t b3 = h3_f32_to_fp8_e4m3_sat(d);
+    return (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+#else
     a = __builtin_amdgcn_fmed3f(a, 448.0f, -448.0f);
     b = __builtin_amdgcn_fmed3f(b, 448.0f, -448.0f);
     c = __builtin_amdgcn_fmed3f(c, 448.0f, -448.0f);
@@ -57,13 +105,18 @@ __device__ __forceinline__ int32_t pack_f32x4_to_fp8x4(float a, float b, float c
     int32_t w = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
     w = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, w, true);
     return w;
+#endif
 }
 
 // Fast OCP FP8 pack when inputs are guaranteed finite in [0, 448] (e.g. softmax P * 448)
 __device__ __forceinline__ int32_t pack_f32x4_to_fp8x4_noclamp(float a, float b, float c, float d) {
+#if H3_RDNA3_DEVICE
+    return pack_f32x4_to_fp8x4(a, b, c, d);
+#else
     int32_t w = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
     w = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, w, true);
     return w;
+#endif
 }
 
 // Fast branchless RNE FP32 -> BF16 for finite non-NaN softmax probabilities in [0, 1]
@@ -86,6 +139,79 @@ template <> __device__ __forceinline__ __half  sa_from_f32<__half>(float v)  { r
 template <typename T>
 struct PvWmmaTraits;
 
+#if H3_RDNA3_DEVICE
+struct u32x4 { uint32_t u[4]; };
+
+template <>
+struct PvWmmaTraits<h3_bf16> {
+    using FragT = v16bf16;
+    __device__ __forceinline__ static u32x4 pack8_u32(const float p[8]) {
+        u32x4 out;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t u0 = __float_as_uint(p[2 * i]) + 0x8000u;
+            uint32_t u1 = __float_as_uint(p[2 * i + 1]) + 0x8000u;
+            out.u[i] = __builtin_amdgcn_perm(u1, u0, 0x07060302u);
+        }
+        return out;
+    }
+    __device__ __forceinline__ static FragT interleave_u32_to_16(const u32x4& my_u, int klane) {
+        union { uint32_t u[8]; FragT v; } pk;
+        uint32_t perm_lo = (klane == 0) ? 0x05040100u : 0x01000504u;
+        uint32_t perm_hi = (klane == 0) ? 0x07060302u : 0x03020706u;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t peer = H3_SHFL_XOR(my_u.u[i], 16);
+            pk.u[2 * i + 0] = __builtin_amdgcn_perm(peer, my_u.u[i], perm_lo);
+            pk.u[2 * i + 1] = __builtin_amdgcn_perm(peer, my_u.u[i], perm_hi);
+        }
+        return pk.v;
+    }
+    __device__ __forceinline__ static FragT pack16_interleaved(const float p[8], int klane) {
+        return interleave_u32_to_16(pack8_u32(p), klane);
+    }
+    __device__ __forceinline__ static FragT load16(const h3_bf16* ptr) {
+        return *reinterpret_cast<const FragT*>(ptr);
+    }
+    __device__ __forceinline__ static v8f32 mma(FragT a, FragT b, v8f32 c) {
+        return wmma_f32_bf16_16x16x16_g11(a, b, c);
+    }
+};
+
+template <>
+struct PvWmmaTraits<__half> {
+    using FragT = v16f16;
+    __device__ __forceinline__ static u32x4 pack8_u32(const float p[8]) {
+        union { _Float16 h[8]; u32x4 out; } pk;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            pk.h[i] = (_Float16)p[i];
+        }
+        return pk.out;
+    }
+    __device__ __forceinline__ static FragT interleave_u32_to_16(const u32x4& my_u, int klane) {
+        union { uint32_t u[8]; FragT v; } pk;
+        uint32_t perm_lo = (klane == 0) ? 0x05040100u : 0x01000504u;
+        uint32_t perm_hi = (klane == 0) ? 0x07060302u : 0x03020706u;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t peer = H3_SHFL_XOR(my_u.u[i], 16);
+            pk.u[2 * i + 0] = __builtin_amdgcn_perm(peer, my_u.u[i], perm_lo);
+            pk.u[2 * i + 1] = __builtin_amdgcn_perm(peer, my_u.u[i], perm_hi);
+        }
+        return pk.v;
+    }
+    __device__ __forceinline__ static FragT pack16_interleaved(const float p[8], int klane) {
+        return interleave_u32_to_16(pack8_u32(p), klane);
+    }
+    __device__ __forceinline__ static FragT load16(const __half* ptr) {
+        return *reinterpret_cast<const FragT*>(ptr);
+    }
+    __device__ __forceinline__ static v8f32 mma(FragT a, FragT b, v8f32 c) {
+        return wmma_f32_f16_16x16x16_g11(a, b, c);
+    }
+};
+#else
 template <>
 struct PvWmmaTraits<h3_bf16> {
     using FragT = v8bf16;
@@ -127,6 +253,7 @@ struct PvWmmaTraits<__half> {
         return wmma_f32_f16_16x16x16(a, b, c);
     }
 };
+#endif
 
 // ============================================================================
 // Stage 1a: Deterministic 2-stage per-head Key Mean & Smooth-V Stats
@@ -879,7 +1006,11 @@ __global__ void sage_build_sparse_mask_kernel(
 //   - Zero cross-lane shuffles between Softmax and PV WMMA!
 // ============================================================================
 template <typename T, int D, bool ENABLE_PV_SKIP>
+#if H3_RDNA3_DEVICE
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 8))) sage_wmma_attn_kernel(
+#else
 __global__ void __launch_bounds__(256) sage_wmma_attn_kernel(
+#endif
     const int8_t* __restrict__ q_i8,
     const float* __restrict__ q_sc,
     const int8_t* __restrict__ k_i8,
@@ -898,7 +1029,11 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_kernel(
     constexpr int BLOCK_N = 64;
     constexpr int K_STEPS = D / 16;          // 8 for D=128, 4 for D=64
     constexpr int D_CHUNKS = D / 16;         // 8 for D=128, 4 for D=64
+#if H3_RDNA3_DEVICE
+    constexpr int K_STRIDE = D + 16;         // 144B (D=128) or 80B (D=64) -> 16B aligned, 0 bank conflicts for ds_load_b128!
+#else
     constexpr int K_STRIDE = D + 8;          // 136B (D=128) or 72B (D=64) -> 0 bank conflicts!
+#endif
     constexpr int VT_STRIDE = 72;            // 144B -> 0 bank conflicts for ds_load_b128!
     constexpr float LOG2E = 1.4426950408889634f;
 
@@ -916,7 +1051,17 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_kernel(
     int q_row    = min(S_pad - 1, q_actual);
     float q_scale_log2 = q_sc[(size_t)h * S_pad + q_row] * sm_scale * LOG2E;
 
-    // Load Q fragment for this wave into VGPRs (16 VGPRs for D=128, 8 VGPRs for D=64)
+    // Load Q fragment for this wave into VGPRs
+#if H3_RDNA3_DEVICE
+    v4i32 q_reg[K_STEPS];
+    {
+        const int8_t* qp = q_i8 + ((size_t)h * S_pad + q_row) * D;
+        #pragma unroll
+        for (int ks = 0; ks < K_STEPS; ++ks) {
+            q_reg[ks] = *reinterpret_cast<const v4i32*>(qp + ks * 16);
+        }
+    }
+#else
     v2i32 q_reg[K_STEPS];
     {
         const int8_t* qp = q_i8 + ((size_t)h * S_pad + q_row) * D + klane * 8;
@@ -925,10 +1070,11 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_kernel(
             q_reg[ks] = *reinterpret_cast<const v2i32*>(qp + ks * 16);
         }
     }
+#endif
 
     __shared__ alignas(16) int8_t sK[BLOCK_N][K_STRIDE];
     __shared__ alignas(16) T      sVt[D][VT_STRIDE];
-    __shared__ float              sK_sc[BLOCK_N];
+    __shared__ alignas(16) float  sK_sc[BLOCK_N];
 
     v8f32 o_acc[D_CHUNKS];
     #pragma unroll
@@ -983,6 +1129,129 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_kernel(
         for (int nb = 0; nb < 4; ++nb) {
             s_i32[nb] = (v8i32){0, 0, 0, 0, 0, 0, 0, 0};
         }
+#if H3_RDNA3_DEVICE
+        v4i32 ka0 = *reinterpret_cast<const v4i32*>(&sK[ 0 + lane16][0]);
+        v4i32 ka1 = *reinterpret_cast<const v4i32*>(&sK[16 + lane16][0]);
+        #pragma unroll
+        for (int ks = 0; ks < K_STEPS; ++ks) {
+            v4i32 qb = q_reg[ks];
+            int k_col = ks * 16;
+            v4i32 ka2 = *reinterpret_cast<const v4i32*>(&sK[32 + lane16][k_col]);
+            v4i32 ka3 = *reinterpret_cast<const v4i32*>(&sK[48 + lane16][k_col]);
+            s_i32[0] = wmma_i32_s8_16x16x16_g11(ka0, qb, s_i32[0]);
+            s_i32[1] = wmma_i32_s8_16x16x16_g11(ka1, qb, s_i32[1]);
+            if (ks + 1 < K_STEPS) {
+                int nxt_col = (ks + 1) * 16;
+                ka0 = *reinterpret_cast<const v4i32*>(&sK[ 0 + lane16][nxt_col]);
+                ka1 = *reinterpret_cast<const v4i32*>(&sK[16 + lane16][nxt_col]);
+            }
+            s_i32[2] = wmma_i32_s8_16x16x16_g11(ka2, qb, s_i32[2]);
+            s_i32[3] = wmma_i32_s8_16x16x16_g11(ka3, qb, s_i32[3]);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        // 2. Dequantize scores in-place + branchless interior fast-path + row max (gfx11: kv = r*2 + klane)
+        v8f32 s_f32[4];
+        float local_max = -1e30f;
+        bool is_interior = (k_start + BLOCK_N <= S);
+        if (is_interior) {
+            #pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+                int kv_base = nb * 16;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int kv_loc = kv_base + r * 2 + klane;
+                    float sc = (float)s_i32[nb][r] * (q_scale_log2 * sK_sc[kv_loc]);
+                    s_f32[nb][r] = sc;
+                    local_max = fmaxf(local_max, sc);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+                int kv_base = nb * 16;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int kv_loc = kv_base + r * 2 + klane;
+                    float sc = ((k_start + kv_loc) < S)
+                        ? ((float)s_i32[nb][r] * (q_scale_log2 * sK_sc[kv_loc]))
+                        : -1e30f;
+                    s_f32[nb][r] = sc;
+                    local_max = fmaxf(local_max, sc);
+                }
+            }
+        }
+
+        float row_max = fmaxf(local_max, H3_SHFL_XOR(local_max, 16));
+
+        bool wave_skip = false;
+        if constexpr (ENABLE_PV_SKIP) {
+            int skip_ok = (q_actual >= S) || ((m_i > -1e29f) && ((row_max - m_i) < pv_skip_log2));
+            wave_skip = (__all(skip_ok) != 0);
+        }
+
+        if (!wave_skip) {
+            float m_new = fmaxf(m_i, row_max);
+            float alpha = (m_i > -1e29f) ? exp2f(m_i - m_new) : 0.0f;
+
+            u32x4 p_half[4];
+            float local_sum = 0.0f;
+            if (is_interior) {
+                #pragma unroll
+                for (int nb = 0; nb < 4; ++nb) {
+                    float p_tmp[8];
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        float p = exp2f(s_f32[nb][r] - m_new);
+                        p_tmp[r] = p;
+                        local_sum += p;
+                    }
+                    p_half[nb] = Traits::pack8_u32(p_tmp);
+                }
+            } else {
+                #pragma unroll
+                for (int nb = 0; nb < 4; ++nb) {
+                    float p_tmp[8];
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        float p = (s_f32[nb][r] > -1e29f) ? exp2f(s_f32[nb][r] - m_new) : 0.0f;
+                        p_tmp[r] = p;
+                        local_sum += p;
+                    }
+                    p_half[nb] = Traits::pack8_u32(p_tmp);
+                }
+            }
+            float tile_sum = local_sum + H3_SHFL_XOR(local_sum, 16);
+
+            if (alpha != 1.0f) {
+                #pragma unroll
+                for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                    o_acc[dc] *= alpha;
+                }
+            }
+            l_i = l_i * alpha + tile_sum;
+            m_i = m_new;
+
+            // 3. GEMM2: nb outer, dc inner -> 2-slot va ping-pong keeps VGPRs <= 240 (0 spills!)
+            #pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+                PFragT pb = Traits::interleave_u32_to_16(p_half[nb], klane);
+                int v_col = nb * 16;
+                PFragT va0 = Traits::load16(&sVt[0 * 16 + lane16][v_col]);
+                PFragT va1 = Traits::load16(&sVt[1 * 16 + lane16][v_col]);
+                #pragma unroll
+                for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                    PFragT va_cur = (dc & 1) ? va1 : va0;
+                    if (dc + 2 < D_CHUNKS) {
+                        PFragT va_nxt = Traits::load16(&sVt[(dc + 2) * 16 + lane16][v_col]);
+                        if (dc & 1) va1 = va_nxt; else va0 = va_nxt;
+                    }
+                    o_acc[dc] = Traits::mma(va_cur, pb, o_acc[dc]);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+        }
+#else
         #pragma unroll
         for (int ks = 0; ks < K_STEPS; ++ks) {
             v2i32 qb = q_reg[ks];
@@ -1089,16 +1358,42 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_kernel(
                 o_acc[dc] = Traits::mma(va, pb, o_acc[dc]);
             }
         }
+#endif
         __syncthreads();
     }
 
-    // Epilogue: normalize and write O[q_actual, d] (8 contiguous elements per lane!)
+    // Epilogue: normalize and write O[q_actual, d] (128-bit coalesced store)
     if (q_actual < S) {
         float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
         int64_t head_off = (H_per_b > 0)
             ? ((int64_t)(h / H_per_b) * o_sb + (int64_t)(h % H_per_b) * o_sh)
             : ((int64_t)h * o_sh);
         T* o_row = O + (int64_t)q_actual * o_ss + head_off;
+#if H3_RDNA3_DEVICE
+        #pragma unroll
+        for (int dc = 0; dc < D_CHUNKS; ++dc) {
+            alignas(16) T out_vec[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                out_vec[r] = sa_from_f32<T>(o_acc[dc][r] * inv_l);
+            }
+            uint4 ov = *reinterpret_cast<const uint4*>(out_vec);
+            uint32_t s0 = (klane == 0) ? ov.z : ov.x;
+            uint32_t s1 = (klane == 0) ? ov.w : ov.y;
+            uint32_t r0 = H3_SHFL_XOR(s0, 16);
+            uint32_t r1 = H3_SHFL_XOR(s1, 16);
+            uint32_t ev0 = (klane == 0) ? ov.x : r0;
+            uint32_t ev1 = (klane == 0) ? ov.y : r1;
+            uint32_t od0 = (klane == 0) ? r0   : ov.z;
+            uint32_t od1 = (klane == 0) ? r1   : ov.w;
+            uint4 st;
+            st.x = __builtin_amdgcn_perm(od0, ev0, 0x05040100u);
+            st.y = __builtin_amdgcn_perm(od0, ev0, 0x07060302u);
+            st.z = __builtin_amdgcn_perm(od1, ev1, 0x05040100u);
+            st.w = __builtin_amdgcn_perm(od1, ev1, 0x07060302u);
+            *reinterpret_cast<uint4*>(o_row + dc * 16 + klane * 8) = st;
+        }
+#else
         int d_half = klane * 8;
         #pragma unroll
         for (int dc = 0; dc < D_CHUNKS; ++dc) {
@@ -1109,6 +1404,7 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_kernel(
             }
             *reinterpret_cast<uint4*>(o_row + dc * 16 + d_half) = *reinterpret_cast<const uint4*>(out_vec);
         }
+#endif
     }
 }
 
@@ -1117,8 +1413,12 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_kernel(
 //   - Main loop runs [0, S >> 6) with zero OOB branches -> lower VGPRs (+1 wave/SIMD!)
 //   - Single tail block (S & 63) handled cleanly outside the hot loop
 // ============================================================================
-template <typename T, int D>
+template <typename T, int D, bool ENABLE_PV_SKIP = false>
+#if H3_RDNA3_DEVICE
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 8))) sage_wmma_attn_bf16_dense_kernel(
+#else
 __global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
+#endif
     const int8_t* __restrict__ q_i8,
     const float* __restrict__ q_sc,
     const int8_t* __restrict__ k_i8,
@@ -1128,13 +1428,18 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
     int S, int S_pad, int H, int nblk, int nqsb,
     int64_t o_ss, int64_t o_sh,
     float sm_scale,
-    int H_per_b = 0, int64_t o_sb = 0)
+    int H_per_b = 0, int64_t o_sb = 0,
+    float pv_skip_log2 = -1000.0f)
 {
     constexpr int BLOCK_M = 128;
     constexpr int BLOCK_N = 64;
     constexpr int K_STEPS = D / 16;
     constexpr int D_CHUNKS = D / 16;
+#if H3_RDNA3_DEVICE
+    constexpr int K_STRIDE = D + 16;
+#else
     constexpr int K_STRIDE = D + 8;
+#endif
     constexpr int VT_STRIDE = 72;
     constexpr float LOG2E = 1.4426950408889634f;
 
@@ -1153,6 +1458,16 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
     int q_row    = min(S_pad - 1, q_actual);
     float q_scale_log2 = q_sc[(size_t)h * S_pad + q_row] * sm_scale * LOG2E;
 
+#if H3_RDNA3_DEVICE
+    v4i32 q_reg[K_STEPS];
+    {
+        const int8_t* qp = q_i8 + ((size_t)h * S_pad + q_row) * D;
+        #pragma unroll
+        for (int ks = 0; ks < K_STEPS; ++ks) {
+            q_reg[ks] = *reinterpret_cast<const v4i32*>(qp + ks * 16);
+        }
+    }
+#else
     v2i32 q_reg[K_STEPS];
     {
         const int8_t* qp = q_i8 + ((size_t)h * S_pad + q_row) * D + kv_half_off;
@@ -1161,10 +1476,11 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
             q_reg[ks] = *reinterpret_cast<const v2i32*>(qp + ks * 16);
         }
     }
+#endif
 
     __shared__ alignas(16) int8_t sK[BLOCK_N][K_STRIDE];
     __shared__ alignas(16) T      sVt[D][VT_STRIDE];
-    __shared__ float              sK_sc[BLOCK_N];
+    __shared__ alignas(16) float  sK_sc[BLOCK_N];
 
     v8f32 o_acc[D_CHUNKS];
     #pragma unroll
@@ -1182,6 +1498,197 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
     using PFragT = typename Traits::FragT;
 
     int nblk_full = S >> 6;
+#if H3_RDNA3_DEVICE
+    // RDNA3 2-Stage Software-Pipelined K/V Loop (0 extra LDS, 0 extra barriers, 0 branches, 0 spills!):
+    //   - Vt[kb] global_load_b128 flies behind GEMM1(kb) + Softmax(kb)
+    //   - K[kb+1] global_load_b128 flies behind GEMM2(kb)
+    //   - Scalar uint4 registers (no array-to-lambda decay) -> 0 bytes scratch alloca
+    //   - Branchless nxt_kb clamp -> no loop-latch rotation / no VGPR live-range explosion
+    constexpr int K_U4_PER_ROW = D / 16;                         // 8 (D=128) or 4 (D=64)
+    constexpr int K_U4_PER_T   = (BLOCK_N * K_U4_PER_ROW) / 256; // 2 (D=128) or 1 (D=64)
+    constexpr int V_U4_PER_T   = (D * 8) / 256;                  // 4 (D=128) or 2 (D=64)
+
+    if (nblk_full > 0) {
+        const uint4* src_k0 = reinterpret_cast<const uint4*>(k_head_base);
+        uint4 k0 = src_k0[tid];
+        uint4 k1;
+        if constexpr (K_U4_PER_T >= 2) {
+            k1 = src_k0[tid + 256];
+        }
+        float ksc0 = (tid < BLOCK_N) ? ksc_head[tid] : 0.0f;
+        *reinterpret_cast<uint4*>(&sK[tid / K_U4_PER_ROW][(tid % K_U4_PER_ROW) * 16]) = k0;
+        if constexpr (K_U4_PER_T >= 2) {
+            int idx1 = tid + 256;
+            *reinterpret_cast<uint4*>(&sK[idx1 / K_U4_PER_ROW][(idx1 % K_U4_PER_ROW) * 16]) = k1;
+        }
+        if (tid < BLOCK_N) sK_sc[(tid & 1) * 32 + (tid >> 1)] = ksc0;
+        __syncthreads();
+    }
+
+    for (int kb = 0; kb < nblk_full; ++kb) {
+        // 1. Issue ALL Vt[kb] global_load_b128 into scalar registers (overlaps with GEMM1 + Softmax!)
+        const uint4* src_v = reinterpret_cast<const uint4*>(vt_head + (size_t)kb * D * 64);
+        uint4 v0 = src_v[tid];
+        uint4 v1 = src_v[tid + 256];
+        uint4 v2, v3;
+        if constexpr (V_U4_PER_T >= 4) {
+            v2 = src_v[tid + 512];
+            v3 = src_v[tid + 768];
+        }
+        __builtin_amdgcn_sched_barrier(0);
+
+        // 2. GEMM1: S^T[64, 16] = K[kb] @ Q^T with 2-way ka ping-pong (zero exposed LDS latency!)
+        v8i32 s_i32[4];
+        #pragma unroll
+        for (int nb = 0; nb < 4; ++nb) {
+            s_i32[nb] = (v8i32){0, 0, 0, 0, 0, 0, 0, 0};
+        }
+        v4i32 ka0 = *reinterpret_cast<const v4i32*>(&sK[ 0 + lane16][0]);
+        v4i32 ka1 = *reinterpret_cast<const v4i32*>(&sK[16 + lane16][0]);
+        #pragma unroll
+        for (int ks = 0; ks < K_STEPS; ++ks) {
+            v4i32 qb = q_reg[ks];
+            int k_col = ks * 16;
+            v4i32 ka2 = *reinterpret_cast<const v4i32*>(&sK[32 + lane16][k_col]);
+            v4i32 ka3 = *reinterpret_cast<const v4i32*>(&sK[48 + lane16][k_col]);
+            s_i32[0] = wmma_i32_s8_16x16x16_g11(ka0, qb, s_i32[0]);
+            s_i32[1] = wmma_i32_s8_16x16x16_g11(ka1, qb, s_i32[1]);
+            if (ks + 1 < K_STEPS) {
+                int nxt_col = (ks + 1) * 16;
+                ka0 = *reinterpret_cast<const v4i32*>(&sK[ 0 + lane16][nxt_col]);
+                ka1 = *reinterpret_cast<const v4i32*>(&sK[16 + lane16][nxt_col]);
+            }
+            s_i32[2] = wmma_i32_s8_16x16x16_g11(ka2, qb, s_i32[2]);
+            s_i32[3] = wmma_i32_s8_16x16x16_g11(ka3, qb, s_i32[3]);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        // 3. Dequant + Online Softmax (vectorized float4 ds_load_b128 on de-interleaved sK_sc!)
+        const float* ksc_lane = &sK_sc[klane * 32];
+        v8f32 s_f32[4];
+        float local_max = -1e30f;
+        #pragma unroll
+        for (int nb = 0; nb < 4; ++nb) {
+            float4 sc_lo = *reinterpret_cast<const float4*>(ksc_lane + nb * 8);
+            float4 sc_hi = *reinterpret_cast<const float4*>(ksc_lane + nb * 8 + 4);
+            float s0 = (float)s_i32[nb][0] * sc_lo.x; local_max = fmaxf(local_max, s0); s_f32[nb][0] = s0;
+            float s1 = (float)s_i32[nb][1] * sc_lo.y; local_max = fmaxf(local_max, s1); s_f32[nb][1] = s1;
+            float s2 = (float)s_i32[nb][2] * sc_lo.z; local_max = fmaxf(local_max, s2); s_f32[nb][2] = s2;
+            float s3 = (float)s_i32[nb][3] * sc_lo.w; local_max = fmaxf(local_max, s3); s_f32[nb][3] = s3;
+            float s4 = (float)s_i32[nb][4] * sc_hi.x; local_max = fmaxf(local_max, s4); s_f32[nb][4] = s4;
+            float s5 = (float)s_i32[nb][5] * sc_hi.y; local_max = fmaxf(local_max, s5); s_f32[nb][5] = s5;
+            float s6 = (float)s_i32[nb][6] * sc_hi.z; local_max = fmaxf(local_max, s6); s_f32[nb][6] = s6;
+            float s7 = (float)s_i32[nb][7] * sc_hi.w; local_max = fmaxf(local_max, s7); s_f32[nb][7] = s7;
+        }
+
+        float row_max = fmaxf(local_max, H3_SHFL_XOR(local_max, 16)) * q_scale_log2;
+
+        bool wave_skip = false;
+        if constexpr (ENABLE_PV_SKIP) {
+            int skip_ok = (q_actual >= S) || ((m_i > -1e29f) && ((row_max - m_i) < pv_skip_log2));
+            wave_skip = (__all(skip_ok) != 0);
+        }
+
+        u32x4 p_half0, p_half1, p_half2, p_half3;
+        if (!wave_skip) {
+            float m_new = fmaxf(m_i, row_max);
+            float alpha = (m_i > -1e29f) ? exp2f(m_i - m_new) : 0.0f;
+            float neg_m = -m_new;
+
+            float local_sum = 0.0f;
+            #pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+                float p_tmp[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    float p = exp2f(fmaf(s_f32[nb][r], q_scale_log2, neg_m));
+                    p_tmp[r] = p;
+                    local_sum += p;
+                }
+                u32x4 pk = Traits::pack8_u32(p_tmp);
+                if (nb == 0) p_half0 = pk;
+                else if (nb == 1) p_half1 = pk;
+                else if (nb == 2) p_half2 = pk;
+                else p_half3 = pk;
+            }
+            float tile_sum = local_sum + H3_SHFL_XOR(local_sum, 16);
+
+            if (alpha != 1.0f) {
+                #pragma unroll
+                for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                    o_acc[dc] *= alpha;
+                }
+            }
+            l_i = l_i * alpha + tile_sum;
+            m_i = m_new;
+        }
+
+        // 4. Commit Vt[kb] registers -> sVt & Barrier 1 (all waves done with sK[kb]!)
+        __builtin_amdgcn_sched_barrier(0);
+        *reinterpret_cast<uint4*>(&sVt[tid >> 3][(tid & 7) * 8]) = v0;
+        {
+            int idx1 = tid + 256;
+            *reinterpret_cast<uint4*>(&sVt[idx1 >> 3][(idx1 & 7) * 8]) = v1;
+        }
+        if constexpr (V_U4_PER_T >= 4) {
+            int idx2 = tid + 512;
+            int idx3 = tid + 768;
+            *reinterpret_cast<uint4*>(&sVt[idx2 >> 3][(idx2 & 7) * 8]) = v2;
+            *reinterpret_cast<uint4*>(&sVt[idx3 >> 3][(idx3 & 7) * 8]) = v3;
+        }
+        __syncthreads();
+
+        // 5. Issue ALL K[kb + 1] global_load_b128 into scalar registers (branchless, overlaps with GEMM2!)
+        int nxt_kb = (kb + 1 < nblk_full) ? (kb + 1) : kb;
+        int nxt_k_start = nxt_kb << 6;
+        const uint4* src_kn = reinterpret_cast<const uint4*>(k_head_base + (size_t)nxt_k_start * D);
+        uint4 k0 = src_kn[tid];
+        uint4 k1;
+        if constexpr (K_U4_PER_T >= 2) {
+            k1 = src_kn[tid + 256];
+        }
+        float ksc_reg = (tid < BLOCK_N) ? ksc_head[nxt_k_start + tid] : 0.0f;
+        __builtin_amdgcn_sched_barrier(0);
+
+        // 6. GEMM2: O^T += Vt[kb] @ P^T (overlaps 100% of K[kb + 1] DRAM fetch!)
+        if (!wave_skip) {
+            #pragma nounroll
+            for (int nb = 0; nb < 4; ++nb) {
+                u32x4 ph = (nb == 0) ? p_half0 : (nb == 1) ? p_half1 : (nb == 2) ? p_half2 : p_half3;
+                PFragT pb = Traits::interleave_u32_to_16(ph, klane);
+                int v_col = nb * 16;
+                PFragT va0 = Traits::load16(&sVt[0 * 16 + lane16][v_col]);
+                PFragT va1 = Traits::load16(&sVt[1 * 16 + lane16][v_col]);
+                #pragma unroll
+                for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                    PFragT va_cur = (dc & 1) ? va1 : va0;
+                    if (dc + 2 < D_CHUNKS) {
+                        PFragT va_nxt = Traits::load16(&sVt[(dc + 2) * 16 + lane16][v_col]);
+                        if (dc & 1) va1 = va_nxt; else va0 = va_nxt;
+                    }
+                    o_acc[dc] = Traits::mma(va_cur, pb, o_acc[dc]);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+        }
+
+        // 7. Commit K[kb + 1] registers -> sK & Barrier 2 (separate BB from GEMM2 so SelectionDAG
+        //    never chains sVt ds_loads against sK ds_stores -> 0 spills on BOTH ENABLE_PV_SKIP=false/true!)
+        if (kb + 1 < nblk_full) {
+            __builtin_amdgcn_sched_barrier(0);
+            *reinterpret_cast<uint4*>(&sK[tid / K_U4_PER_ROW][(tid % K_U4_PER_ROW) * 16]) = k0;
+            if constexpr (K_U4_PER_T >= 2) {
+                int idx1 = tid + 256;
+                *reinterpret_cast<uint4*>(&sK[idx1 / K_U4_PER_ROW][(idx1 % K_U4_PER_ROW) * 16]) = k1;
+            }
+            if (tid < BLOCK_N) sK_sc[(tid & 1) * 32 + (tid >> 1)] = ksc_reg;
+            __syncthreads();
+        }
+    }
+    if ((S & 63) && nblk_full > 0) {
+        __syncthreads();
+    }
+#else
     for (int kb = 0; kb < nblk_full; ++kb) {
         int k_start = kb << 6;
         {
@@ -1239,45 +1746,55 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
         }
 
         float row_max = fmaxf(local_max, H3_SHFL_XOR(local_max, 16));
-        float m_new = fmaxf(m_i, row_max);
-        float alpha = (m_i > -1e29f) ? exp2f(m_i - m_new) : 0.0f;
 
-        PFragT p_frag[4];
-        float local_sum = 0.0f;
-        #pragma unroll
-        for (int nb = 0; nb < 4; ++nb) {
-            float p_tmp[8];
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                float p = exp2f(s_f32[nb][r] - m_new);
-                p_tmp[r] = p;
-                local_sum += p;
-            }
-            p_frag[nb] = Traits::pack8(p_tmp);
+        bool wave_skip = false;
+        if constexpr (ENABLE_PV_SKIP) {
+            int skip_ok = (q_actual >= S) || ((m_i > -1e29f) && ((row_max - m_i) < pv_skip_log2));
+            wave_skip = (__all(skip_ok) != 0);
         }
-        float tile_sum = local_sum + H3_SHFL_XOR(local_sum, 16);
 
-        if (alpha != 1.0f) {
+        if (!wave_skip) {
+            float m_new = fmaxf(m_i, row_max);
+            float alpha = (m_i > -1e29f) ? exp2f(m_i - m_new) : 0.0f;
+
+            PFragT p_frag[4];
+            float local_sum = 0.0f;
             #pragma unroll
-            for (int dc = 0; dc < D_CHUNKS; ++dc) {
-                o_acc[dc] *= alpha;
+            for (int nb = 0; nb < 4; ++nb) {
+                float p_tmp[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    float p = exp2f(s_f32[nb][r] - m_new);
+                    p_tmp[r] = p;
+                    local_sum += p;
+                }
+                p_frag[nb] = Traits::pack8(p_tmp);
             }
-        }
-        l_i = l_i * alpha + tile_sum;
-        m_i = m_new;
+            float tile_sum = local_sum + H3_SHFL_XOR(local_sum, 16);
 
-        #pragma unroll
-        for (int nb = 0; nb < 4; ++nb) {
-            PFragT pb = p_frag[nb];
-            int v_col = nb * 16 + kv_half_off;
+            if (alpha != 1.0f) {
+                #pragma unroll
+                for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                    o_acc[dc] *= alpha;
+                }
+            }
+            l_i = l_i * alpha + tile_sum;
+            m_i = m_new;
+
             #pragma unroll
-            for (int dc = 0; dc < D_CHUNKS; ++dc) {
-                PFragT va = Traits::load8(&sVt[dc * 16 + lane16][v_col]);
-                o_acc[dc] = Traits::mma(va, pb, o_acc[dc]);
+            for (int nb = 0; nb < 4; ++nb) {
+                PFragT pb = p_frag[nb];
+                int v_col = nb * 16 + kv_half_off;
+                #pragma unroll
+                for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                    PFragT va = Traits::load8(&sVt[dc * 16 + lane16][v_col]);
+                    o_acc[dc] = Traits::mma(va, pb, o_acc[dc]);
+                }
             }
         }
         __syncthreads();
     }
+#endif
 
     // Optional single tail block when S is not a multiple of 64
     if (S & 63) {
@@ -1311,6 +1828,75 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
         v8i32 s_i32[4];
         #pragma unroll
         for (int nb = 0; nb < 4; ++nb) s_i32[nb] = (v8i32){0, 0, 0, 0, 0, 0, 0, 0};
+#if H3_RDNA3_DEVICE
+        #pragma unroll
+        for (int ks = 0; ks < K_STEPS; ++ks) {
+            v4i32 qb = q_reg[ks];
+            int k_col = ks * 16;
+            v4i32 ka0 = *reinterpret_cast<const v4i32*>(&sK[ 0 + lane16][k_col]);
+            v4i32 ka1 = *reinterpret_cast<const v4i32*>(&sK[16 + lane16][k_col]);
+            v4i32 ka2 = *reinterpret_cast<const v4i32*>(&sK[32 + lane16][k_col]);
+            v4i32 ka3 = *reinterpret_cast<const v4i32*>(&sK[48 + lane16][k_col]);
+            s_i32[0] = wmma_i32_s8_16x16x16_g11(ka0, qb, s_i32[0]);
+            s_i32[1] = wmma_i32_s8_16x16x16_g11(ka1, qb, s_i32[1]);
+            s_i32[2] = wmma_i32_s8_16x16x16_g11(ka2, qb, s_i32[2]);
+            s_i32[3] = wmma_i32_s8_16x16x16_g11(ka3, qb, s_i32[3]);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        v8f32 s_f32[4];
+        float local_max = -1e30f;
+        #pragma unroll
+        for (int nb = 0; nb < 4; ++nb) {
+            int kv_base = nb * 16;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                int kv_loc = kv_base + r * 2 + klane;
+                float sc = ((k_start + kv_loc) < S)
+                    ? ((float)s_i32[nb][r] * (q_scale_log2 * sK_sc[kv_loc]))
+                    : -1e30f;
+                s_f32[nb][r] = sc;
+                local_max = fmaxf(local_max, sc);
+            }
+        }
+        float row_max = fmaxf(local_max, H3_SHFL_XOR(local_max, 16));
+        float m_new = fmaxf(m_i, row_max);
+        float alpha = (m_i > -1e29f) ? exp2f(m_i - m_new) : 0.0f;
+
+        u32x4 p_half[4];
+        float local_sum = 0.0f;
+        #pragma unroll
+        for (int nb = 0; nb < 4; ++nb) {
+            float p_tmp[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float p = (s_f32[nb][r] > -1e29f) ? exp2f(s_f32[nb][r] - m_new) : 0.0f;
+                p_tmp[r] = p;
+                local_sum += p;
+            }
+            p_half[nb] = Traits::pack8_u32(p_tmp);
+        }
+        float tile_sum = local_sum + H3_SHFL_XOR(local_sum, 16);
+
+        if (alpha != 1.0f) {
+            #pragma unroll
+            for (int dc = 0; dc < D_CHUNKS; ++dc) o_acc[dc] *= alpha;
+        }
+        l_i = l_i * alpha + tile_sum;
+        m_i = m_new;
+
+        #pragma unroll
+        for (int nb = 0; nb < 4; ++nb) {
+            PFragT pb = Traits::interleave_u32_to_16(p_half[nb], klane);
+            int v_col = nb * 16;
+            #pragma unroll
+            for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                PFragT va = Traits::load16(&sVt[dc * 16 + lane16][v_col]);
+                o_acc[dc] = Traits::mma(va, pb, o_acc[dc]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+#else
         #pragma unroll
         for (int ks = 0; ks < K_STEPS; ++ks) {
             v2i32 qb = q_reg[ks];
@@ -1373,6 +1959,7 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
                 o_acc[dc] = Traits::mma(va, pb, o_acc[dc]);
             }
         }
+#endif
     }
 
     if (q_actual < S) {
@@ -1381,6 +1968,31 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
             ? ((int64_t)(h / H_per_b) * o_sb + (int64_t)(h % H_per_b) * o_sh)
             : ((int64_t)h * o_sh);
         T* o_row = O + (int64_t)q_actual * o_ss + head_off;
+#if H3_RDNA3_DEVICE
+        #pragma unroll
+        for (int dc = 0; dc < D_CHUNKS; ++dc) {
+            alignas(16) T out_vec[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                out_vec[r] = sa_from_f32<T>(o_acc[dc][r] * inv_l);
+            }
+            uint4 ov = *reinterpret_cast<const uint4*>(out_vec);
+            uint32_t s0 = (klane == 0) ? ov.z : ov.x;
+            uint32_t s1 = (klane == 0) ? ov.w : ov.y;
+            uint32_t r0 = H3_SHFL_XOR(s0, 16);
+            uint32_t r1 = H3_SHFL_XOR(s1, 16);
+            uint32_t ev0 = (klane == 0) ? ov.x : r0;
+            uint32_t ev1 = (klane == 0) ? ov.y : r1;
+            uint32_t od0 = (klane == 0) ? r0   : ov.z;
+            uint32_t od1 = (klane == 0) ? r1   : ov.w;
+            uint4 st;
+            st.x = __builtin_amdgcn_perm(od0, ev0, 0x05040100u);
+            st.y = __builtin_amdgcn_perm(od0, ev0, 0x07060302u);
+            st.z = __builtin_amdgcn_perm(od1, ev1, 0x05040100u);
+            st.w = __builtin_amdgcn_perm(od1, ev1, 0x07060302u);
+            *reinterpret_cast<uint4*>(o_row + dc * 16 + klane * 8) = st;
+        }
+#else
         #pragma unroll
         for (int dc = 0; dc < D_CHUNKS; ++dc) {
             T out_vec[8];
@@ -1390,6 +2002,7 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
             }
             *reinterpret_cast<uint4*>(o_row + dc * 16 + kv_half_off) = *reinterpret_cast<const uint4*>(out_vec);
         }
+#endif
     }
 }
 
@@ -2511,6 +3124,11 @@ int h3_sage_sparse_attn_d128_bf16_v2(
     int nchunks = min(nblk, 128);
     if (nchunks < 1) nchunks = 1;
 
+    // RDNA3 (gfx11) has no FP8 WMMA: route FP8 modes cleanly to Mode 0 (INT8 QK^T + BF16 PV).
+    if (ctx->arch_major == 11) {
+        use_fp8_pv = 0;
+    }
+
     if (use_fp8_pv == 2) {
         // Mode 2: Native RDNA4 FP8 E4M3FN QK^T + FP8 E4M3FN PV (308 TFLOP/s, FP32 acc!)
         uint8_t* q_fp8 = (uint8_t*)q_i8;
@@ -2716,11 +3334,18 @@ int h3_sage_sparse_attn_d128_bf16_v2(
 
     if (!use_sparse && !do_pv_skip) {
         hipLaunchKernelGGL(
-            HIP_KERNEL_NAME(sage_wmma_attn_bf16_dense_kernel<h3_bf16, D>),
+            HIP_KERNEL_NAME(sage_wmma_attn_bf16_dense_kernel<h3_bf16, D, false>),
             dim3(nqsb, H), dim3(256), 0, ctx->compute_stream,
             q_i8, q_sc, k_i8, k_sc, v_tile,
             (h3_bf16*)O,
-            S, S_pad, H, nblk, nqsb, o_ss, o_sh, sm_scale, 0, (int64_t)0);
+            S, S_pad, H, nblk, nqsb, o_ss, o_sh, sm_scale, 0, (int64_t)0, -1000.0f);
+    } else if (!use_sparse && do_pv_skip) {
+        hipLaunchKernelGGL(
+            HIP_KERNEL_NAME(sage_wmma_attn_bf16_dense_kernel<h3_bf16, D, true>),
+            dim3(nqsb, H), dim3(256), 0, ctx->compute_stream,
+            q_i8, q_sc, k_i8, k_sc, v_tile,
+            (h3_bf16*)O,
+            S, S_pad, H, nblk, nqsb, o_ss, o_sh, sm_scale, 0, (int64_t)0, pv_skip_log2);
     } else if (do_pv_skip) {
         hipLaunchKernelGGL(
             HIP_KERNEL_NAME(sage_wmma_attn_kernel<h3_bf16, D, true>),
@@ -2821,11 +3446,11 @@ int h3_sage_attn_d64_f16(
     H3_HIP_CHECK(hipGetLastError());
 
     hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(sage_wmma_attn_bf16_dense_kernel<__half, D>),
+        HIP_KERNEL_NAME(sage_wmma_attn_bf16_dense_kernel<__half, D, false>),
         dim3(nqsb, H), dim3(256), 0, ctx->compute_stream,
         q_i8, q_sc, k_i8, k_sc, v_tile,
         (__half*)O,
-        S, S_pad, H, nblk, nqsb, o_ss, o_sh, sm_scale, 0, (int64_t)0);
+        S, S_pad, H, nblk, nqsb, o_ss, o_sh, sm_scale, 0, (int64_t)0, -1000.0f);
     H3_HIP_CHECK(hipGetLastError());
     return 0;
 }
@@ -2883,11 +3508,11 @@ int h3_sage_attn_d64_f16_batched(
     H3_HIP_CHECK(hipGetLastError());
 
     hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(sage_wmma_attn_bf16_dense_kernel<__half, D>),
+        HIP_KERNEL_NAME(sage_wmma_attn_bf16_dense_kernel<__half, D, false>),
         dim3(nqsb, bh), dim3(256), 0, ctx->compute_stream,
         q_i8, q_sc, k_i8, k_sc, v_tile,
         (__half*)O,
-        S, S_pad, bh, nblk, nqsb, o_ss, o_sh, sm_scale, H, o_sb);
+        S, S_pad, bh, nblk, nqsb, o_ss, o_sh, sm_scale, H, o_sb, -1000.0f);
     H3_HIP_CHECK(hipGetLastError());
     return 0;
 }

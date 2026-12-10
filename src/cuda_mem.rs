@@ -91,7 +91,8 @@ impl GpuContext {
             );
             chosen = Some(unsafe { info.assume_init() });
         } else if cfg!(feature = "hip") {
-            // Prefer RDNA4 (GFX 12.x) with most free VRAM; fall back to any HIP GPU with most free VRAM.
+            // Prefer RDNA4 (GFX 12.x), then RDNA3 (GFX 11.x, preferring more WGPs / free VRAM so
+            // discrete GPUs like RX 7900 XTX always win over small iGPUs reporting shared RAM).
             let mut best_free: u64 = 0;
             for id in 0..count {
                 let mut info = std::mem::MaybeUninit::<ffi::H3DeviceInfo>::uninit();
@@ -106,6 +107,7 @@ impl GpuContext {
                 }
             }
             if chosen.is_none() {
+                let mut best_key: (i32, u64) = (0, 0);
                 for id in 0..count {
                     let mut info = std::mem::MaybeUninit::<ffi::H3DeviceInfo>::uninit();
                     ffi::cuda_check(
@@ -113,8 +115,25 @@ impl GpuContext {
                         "h3_get_device_info",
                     );
                     let info = unsafe { info.assume_init() };
-                    if chosen.is_none() || info.free_vram > best_free {
-                        best_free = info.free_vram;
+                    let key = (info.sm_count, info.free_vram);
+                    if info.major == 11 && (chosen.is_none() || key > best_key) {
+                        best_key = key;
+                        chosen = Some(info);
+                    }
+                }
+            }
+            if chosen.is_none() {
+                let mut best_key: (i32, u64) = (0, 0);
+                for id in 0..count {
+                    let mut info = std::mem::MaybeUninit::<ffi::H3DeviceInfo>::uninit();
+                    ffi::cuda_check(
+                        unsafe { ffi::h3_get_device_info(id, info.as_mut_ptr()) },
+                        "h3_get_device_info",
+                    );
+                    let info = unsafe { info.assume_init() };
+                    let key = (info.sm_count, info.free_vram);
+                    if chosen.is_none() || key > best_key {
+                        best_key = key;
                         chosen = Some(info);
                     }
                 }

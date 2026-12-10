@@ -19,11 +19,19 @@
 namespace {
 
 using g_v8i32 = int32_t __attribute__((ext_vector_type(8)));
+#if H3_RDNA3_DEVICE
+using g_v4i32 = int32_t __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ g_v8i32 g_wmma_i32_s8(g_v4i32 a, g_v4i32 b, g_v8i32 c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+}
+#else
 using g_v2i32 = int32_t __attribute__((ext_vector_type(2)));
 
 __device__ __forceinline__ g_v8i32 g_wmma_i32_s8(g_v2i32 a, g_v2i32 b, g_v8i32 c) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
 }
+#endif
 
 template <typename T>
 __device__ __forceinline__ float ep_to_f32(T v);
@@ -53,7 +61,12 @@ __global__ void __launch_bounds__(256) rdna4_int8_gemm_128x128_kernel(
     constexpr int BM = 128;
     constexpr int BN = 128;
     constexpr int BK = 64;
+#if H3_RDNA3_DEVICE
+    // Zero-padding 16B-aligned XOR-swizzled LDS (pure ds_load_b128/ds_store_b128, 0 bank conflicts!)
+    constexpr int STRIDE = BK;
+#else
     constexpr int STRIDE = BK + 8; // 72B = 18 dwords -> 0 bank conflicts for 8B loads!
+#endif
 
     // 8-way M-group swizzle for 64 MB RDNA4 Infinity Cache (L3) locality
     int num_tiles_m = (M + BM - 1) / BM;
@@ -80,9 +93,15 @@ __global__ void __launch_bounds__(256) rdna4_int8_gemm_128x128_kernel(
     int lane16 = lane & 15;   // 0..15 (m within 16-row tile)
     int klane  = lane >> 4;   // 0..1  (k-half: 0..7 or 8..15; n-half in epilogue!)
 
+#if H3_RDNA3_DEVICE
+    // Double-buffered XOR-swizzled LDS (32 KB <= 128 KB/WGP -> 1 barrier/K-tile, 0 bank conflicts!)
+    __shared__ alignas(16) int8_t sA[2][BM][STRIDE];
+    __shared__ alignas(16) int8_t sB[2][BN][STRIDE];
+#else
     // Single-buffered LDS (18,432 bytes <= 64 KB -> 2-3 WGs/CU residency!)
     __shared__ alignas(16) int8_t sA[BM][STRIDE];
     __shared__ alignas(16) int8_t sB[BN][STRIDE];
+#endif
 
     g_v8i32 acc[2][4];
     #pragma unroll
@@ -103,6 +122,226 @@ __global__ void __launch_bounds__(256) rdna4_int8_gemm_128x128_kernel(
 
     int wave_m0 = wm * 32 + lane16;
     int wave_n0 = wn * 64 + lane16;
+#if H3_RDNA3_DEVICE
+    // RDNA3 (gfx11): all 32 lanes hold full 16 K-elements (v4i32); C/D row = r*2 + klane.
+    // XOR swizzle: chunk c (0..3) at row r stored at chunk (c ^ ((r >> 1) & 3)).
+    int load_c_idx = tid & 3;
+    int swz_a0 = (load_c_idx ^ ((load_r0 >> 1) & 3)) << 4;
+    int swz_a1 = (load_c_idx ^ ((load_r1 >> 1) & 3)) << 4;
+    int swz_m  = (wave_m0 >> 1) & 3;
+    int swz_n  = (wave_n0 >> 1) & 3;
+
+    auto compute_tile = [&](int buf) {
+        g_v4i32 af0_cur = *reinterpret_cast<const g_v4i32*>(&sA[buf][wave_m0 +  0][(0 ^ swz_m) << 4]);
+        g_v4i32 af1_cur = *reinterpret_cast<const g_v4i32*>(&sA[buf][wave_m0 + 16][(0 ^ swz_m) << 4]);
+        g_v4i32 bf0_cur = *reinterpret_cast<const g_v4i32*>(&sB[buf][wave_n0 +  0][(0 ^ swz_n) << 4]);
+        g_v4i32 bf1_cur = *reinterpret_cast<const g_v4i32*>(&sB[buf][wave_n0 + 16][(0 ^ swz_n) << 4]);
+        g_v4i32 bf2_cur = *reinterpret_cast<const g_v4i32*>(&sB[buf][wave_n0 + 32][(0 ^ swz_n) << 4]);
+        g_v4i32 bf3_cur = *reinterpret_cast<const g_v4i32*>(&sB[buf][wave_n0 + 48][(0 ^ swz_n) << 4]);
+
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            g_v4i32 af0_nxt, af1_nxt, bf0_nxt, bf1_nxt, bf2_nxt, bf3_nxt;
+            if (ks < 3) {
+                int kcm = ((ks + 1) ^ swz_m) << 4;
+                int kcn = ((ks + 1) ^ swz_n) << 4;
+                af0_nxt = *reinterpret_cast<const g_v4i32*>(&sA[buf][wave_m0 +  0][kcm]);
+                af1_nxt = *reinterpret_cast<const g_v4i32*>(&sA[buf][wave_m0 + 16][kcm]);
+                bf0_nxt = *reinterpret_cast<const g_v4i32*>(&sB[buf][wave_n0 +  0][kcn]);
+                bf1_nxt = *reinterpret_cast<const g_v4i32*>(&sB[buf][wave_n0 + 16][kcn]);
+                bf2_nxt = *reinterpret_cast<const g_v4i32*>(&sB[buf][wave_n0 + 32][kcn]);
+                bf3_nxt = *reinterpret_cast<const g_v4i32*>(&sB[buf][wave_n0 + 48][kcn]);
+            }
+            acc[0][0] = g_wmma_i32_s8(bf0_cur, af0_cur, acc[0][0]);
+            acc[1][0] = g_wmma_i32_s8(bf0_cur, af1_cur, acc[1][0]);
+            acc[0][1] = g_wmma_i32_s8(bf1_cur, af0_cur, acc[0][1]);
+            acc[1][1] = g_wmma_i32_s8(bf1_cur, af1_cur, acc[1][1]);
+            acc[0][2] = g_wmma_i32_s8(bf2_cur, af0_cur, acc[0][2]);
+            acc[1][2] = g_wmma_i32_s8(bf2_cur, af1_cur, acc[1][2]);
+            acc[0][3] = g_wmma_i32_s8(bf3_cur, af0_cur, acc[0][3]);
+            acc[1][3] = g_wmma_i32_s8(bf3_cur, af1_cur, acc[1][3]);
+            if (ks < 3) {
+                af0_cur = af0_nxt; af1_cur = af1_nxt;
+                bf0_cur = bf0_nxt; bf1_cur = bf1_nxt;
+                bf2_cur = bf2_nxt; bf3_cur = bf3_nxt;
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    };
+
+    if (is_interior) {
+        const int8_t* ap0 = A + (size_t)(m_base + load_r0) * K + load_c;
+        const int8_t* ap1 = A + (size_t)(m_base + load_r1) * K + load_c;
+        const int8_t* bp0 = B + (size_t)(n_base + load_r0) * K + load_c;
+        const int8_t* bp1 = B + (size_t)(n_base + load_r1) * K + load_c;
+
+        *reinterpret_cast<uint4*>(&sA[0][load_r0][swz_a0]) = *reinterpret_cast<const uint4*>(ap0);
+        *reinterpret_cast<uint4*>(&sA[0][load_r1][swz_a1]) = *reinterpret_cast<const uint4*>(ap1);
+        *reinterpret_cast<uint4*>(&sB[0][load_r0][swz_a0]) = *reinterpret_cast<const uint4*>(bp0);
+        *reinterpret_cast<uint4*>(&sB[0][load_r1][swz_a1]) = *reinterpret_cast<const uint4*>(bp1);
+        __syncthreads();
+
+        int cur = 0;
+        for (int kt = 0; kt < num_k - 1; ++kt) {
+            int nxt = cur ^ 1;
+            size_t koff = (size_t)(kt + 1) * BK;
+            uint4 a_reg0 = *reinterpret_cast<const uint4*>(ap0 + koff);
+            uint4 a_reg1 = *reinterpret_cast<const uint4*>(ap1 + koff);
+            uint4 b_reg0 = *reinterpret_cast<const uint4*>(bp0 + koff);
+            uint4 b_reg1 = *reinterpret_cast<const uint4*>(bp1 + koff);
+
+            compute_tile(cur);
+
+            *reinterpret_cast<uint4*>(&sA[nxt][load_r0][swz_a0]) = a_reg0;
+            *reinterpret_cast<uint4*>(&sA[nxt][load_r1][swz_a1]) = a_reg1;
+            *reinterpret_cast<uint4*>(&sB[nxt][load_r0][swz_a0]) = b_reg0;
+            *reinterpret_cast<uint4*>(&sB[nxt][load_r1][swz_a1]) = b_reg1;
+            __syncthreads();
+            cur = nxt;
+        }
+        compute_tile(cur);
+    } else {
+        bool a_ok0 = (m_base + load_r0) < M;
+        bool a_ok1 = (m_base + load_r1) < M;
+        bool b_ok0 = (n_base + load_r0) < N;
+        bool b_ok1 = (n_base + load_r1) < N;
+
+        const int8_t* a_ptr0 = A + (size_t)min(m_base + load_r0, M - 1) * K + load_c;
+        const int8_t* a_ptr1 = A + (size_t)min(m_base + load_r1, M - 1) * K + load_c;
+        const int8_t* b_ptr0 = B + (size_t)min(n_base + load_r0, N - 1) * K + load_c;
+        const int8_t* b_ptr1 = B + (size_t)min(n_base + load_r1, N - 1) * K + load_c;
+
+        *reinterpret_cast<uint4*>(&sA[0][load_r0][swz_a0]) = a_ok0 ? *reinterpret_cast<const uint4*>(a_ptr0) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sA[0][load_r1][swz_a1]) = a_ok1 ? *reinterpret_cast<const uint4*>(a_ptr1) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sB[0][load_r0][swz_a0]) = b_ok0 ? *reinterpret_cast<const uint4*>(b_ptr0) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sB[0][load_r1][swz_a1]) = b_ok1 ? *reinterpret_cast<const uint4*>(b_ptr1) : make_uint4(0, 0, 0, 0);
+        __syncthreads();
+
+        int cur = 0;
+        for (int kt = 0; kt < num_k; ++kt) {
+            int nxt = cur ^ 1;
+            uint4 a_reg0, a_reg1, b_reg0, b_reg1;
+            bool has_next = (kt + 1) < num_k;
+            if (has_next) {
+                size_t koff = (size_t)(kt + 1) * BK;
+                a_reg0 = a_ok0 ? *reinterpret_cast<const uint4*>(a_ptr0 + koff) : make_uint4(0, 0, 0, 0);
+                a_reg1 = a_ok1 ? *reinterpret_cast<const uint4*>(a_ptr1 + koff) : make_uint4(0, 0, 0, 0);
+                b_reg0 = b_ok0 ? *reinterpret_cast<const uint4*>(b_ptr0 + koff) : make_uint4(0, 0, 0, 0);
+                b_reg1 = b_ok1 ? *reinterpret_cast<const uint4*>(b_ptr1 + koff) : make_uint4(0, 0, 0, 0);
+            }
+
+            compute_tile(cur);
+
+            if (has_next) {
+                *reinterpret_cast<uint4*>(&sA[nxt][load_r0][swz_a0]) = a_reg0;
+                *reinterpret_cast<uint4*>(&sA[nxt][load_r1][swz_a1]) = a_reg1;
+                *reinterpret_cast<uint4*>(&sB[nxt][load_r0][swz_a0]) = b_reg0;
+                *reinterpret_cast<uint4*>(&sB[nxt][load_r1][swz_a1]) = b_reg1;
+                __syncthreads();
+                cur = nxt;
+            }
+        }
+    }
+
+    // RDNA3 Fused Epilogue: acc[mi][ni][r] holds col (n_tile + r*2 + klane).
+    // 2x shfl_xor(16) + 4x v_perm_b32 restores 128-bit coalesced load/store with zero LDS!
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        int m_idx = m_base + wm * 32 + mi * 16 + lane16;
+        if (m_idx >= M) continue;
+        float xs = x_scale[m_idx];
+        T* d_row = D + (size_t)m_idx * N;
+        const T* c_row = HAS_RES ? (C_res + (size_t)m_idx * N) : nullptr;
+
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            int n_tile = n_base + wn * 64 + ni * 16;
+            if (n_tile + 16 <= N) {
+                alignas(16) T res_v[8];
+                if constexpr (HAS_RES) {
+                    if (c_row) {
+                        uint4 raw_c = *reinterpret_cast<const uint4*>(c_row + n_tile + klane * 8);
+                        uint32_t ev0 = __builtin_amdgcn_perm(raw_c.y, raw_c.x, 0x05040100u);
+                        uint32_t ev1 = __builtin_amdgcn_perm(raw_c.w, raw_c.z, 0x05040100u);
+                        uint32_t od0 = __builtin_amdgcn_perm(raw_c.y, raw_c.x, 0x07060302u);
+                        uint32_t od1 = __builtin_amdgcn_perm(raw_c.w, raw_c.z, 0x07060302u);
+                        uint32_t s0 = (klane == 0) ? od0 : ev0;
+                        uint32_t s1 = (klane == 0) ? od1 : ev1;
+                        uint32_t r0 = H3_SHFL_XOR(s0, 16);
+                        uint32_t r1 = H3_SHFL_XOR(s1, 16);
+                        uint4 deint;
+                        deint.x = (klane == 0) ? ev0 : r0;
+                        deint.y = (klane == 0) ? ev1 : r1;
+                        deint.z = (klane == 0) ? r0  : od0;
+                        deint.w = (klane == 0) ? r1  : od1;
+                        *reinterpret_cast<uint4*>(res_v) = deint;
+                    }
+                }
+
+                alignas(16) T out_v[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int n_idx = n_tile + r * 2 + klane;
+                    float prod = (float)acc[mi][ni][r] * xs;
+                    float v;
+                    if constexpr (HAS_BIAS && !HAS_RES) {
+                        v = bias_f32 ? fmaf(prod, w_scale[n_idx], bias_f32[n_idx]) : (prod * w_scale[n_idx]);
+                    } else if constexpr (HAS_RES && !HAS_BIAS) {
+                        v = c_row ? fmaf(prod, w_scale[n_idx], ep_to_f32<T>(res_v[r])) : (prod * w_scale[n_idx]);
+                    } else {
+                        v = prod * w_scale[n_idx];
+                        if constexpr (HAS_BIAS) {
+                            if (bias_f32) v += bias_f32[n_idx];
+                        }
+                        if constexpr (HAS_RES) {
+                            if (c_row) v += ep_to_f32<T>(res_v[r]);
+                        }
+                    }
+                    out_v[r] = ep_from_f32<T>(v);
+                }
+
+                uint4 ov = *reinterpret_cast<const uint4*>(out_v);
+                uint32_t s0 = (klane == 0) ? ov.z : ov.x;
+                uint32_t s1 = (klane == 0) ? ov.w : ov.y;
+                uint32_t r0 = H3_SHFL_XOR(s0, 16);
+                uint32_t r1 = H3_SHFL_XOR(s1, 16);
+                uint32_t ev0 = (klane == 0) ? ov.x : r0;
+                uint32_t ev1 = (klane == 0) ? ov.y : r1;
+                uint32_t od0 = (klane == 0) ? r0   : ov.z;
+                uint32_t od1 = (klane == 0) ? r1   : ov.w;
+                uint4 st;
+                st.x = __builtin_amdgcn_perm(od0, ev0, 0x05040100u);
+                st.y = __builtin_amdgcn_perm(od0, ev0, 0x07060302u);
+                st.z = __builtin_amdgcn_perm(od1, ev1, 0x05040100u);
+                st.w = __builtin_amdgcn_perm(od1, ev1, 0x07060302u);
+                *reinterpret_cast<uint4*>(d_row + n_tile + klane * 8) = st;
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int n_idx = n_tile + r * 2 + klane;
+                    if (n_idx < N) {
+                        float prod = (float)acc[mi][ni][r] * xs;
+                        float v;
+                        if constexpr (HAS_BIAS && !HAS_RES) {
+                            v = bias_f32 ? fmaf(prod, w_scale[n_idx], bias_f32[n_idx]) : (prod * w_scale[n_idx]);
+                        } else if constexpr (HAS_RES && !HAS_BIAS) {
+                            v = c_row ? fmaf(prod, w_scale[n_idx], ep_to_f32<T>(c_row[n_idx])) : (prod * w_scale[n_idx]);
+                        } else {
+                            v = prod * w_scale[n_idx];
+                            if constexpr (HAS_BIAS) {
+                                if (bias_f32) v += bias_f32[n_idx];
+                            }
+                            if constexpr (HAS_RES) {
+                                if (c_row) v += ep_to_f32<T>(c_row[n_idx]);
+                            }
+                        }
+                        d_row[n_idx] = ep_from_f32<T>(v);
+                    }
+                }
+            }
+        }
+    }
+#else
     int k_half  = klane * 8;
 
     if (is_interior) {
@@ -301,6 +540,7 @@ __global__ void __launch_bounds__(256) rdna4_int8_gemm_128x128_kernel(
             }
         }
     }
+#endif
 }
 
 // ============================================================================

@@ -371,6 +371,73 @@ __global__ void flash_attn_fwd_kernel(
 // Set H3_EXACT_SCALAR=1 to fall back to the scalar reference kernel for A/B testing.
 // ============================================================================
 using fa_v8f32  = float    __attribute__((ext_vector_type(8)));
+#if H3_RDNA3_DEVICE
+using fa_v16f16  = _Float16 __attribute__((ext_vector_type(16)));
+using fa_v16bf16 = short    __attribute__((ext_vector_type(16)));
+
+template <typename T>
+struct FaWmmaTraits;
+
+template <>
+struct FaWmmaTraits<h3_bf16> {
+    using FragT = fa_v16bf16;
+    __device__ __forceinline__ static FragT pack16_interleaved(const float p[8], int klane) {
+        uint32_t my_u[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t u0 = __float_as_uint(p[2 * i]);
+            u0 += 0x7FFFu + ((u0 >> 16) & 1u);
+            uint32_t u1 = __float_as_uint(p[2 * i + 1]);
+            u1 += 0x7FFFu + ((u1 >> 16) & 1u);
+            my_u[i] = __builtin_amdgcn_perm(u1, u0, 0x07060302u);
+        }
+        union { uint32_t u[8]; FragT v; } pk;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t peer = H3_SHFL_XOR(my_u[i], 16);
+            uint32_t ev = (klane == 0) ? my_u[i] : peer;
+            uint32_t od = (klane == 0) ? peer    : my_u[i];
+            pk.u[2 * i + 0] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+            pk.u[2 * i + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+        }
+        return pk.v;
+    }
+    __device__ __forceinline__ static FragT load16(const h3_bf16* ptr) {
+        return *reinterpret_cast<const FragT*>(ptr);
+    }
+    __device__ __forceinline__ static fa_v8f32 mma(FragT a, FragT b, fa_v8f32 c) {
+        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+    }
+};
+
+template <>
+struct FaWmmaTraits<__half> {
+    using FragT = fa_v16f16;
+    __device__ __forceinline__ static FragT pack16_interleaved(const float p[8], int klane) {
+        union { _Float16 h[8]; uint32_t u[4]; } my_p;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            my_p.h[i] = (_Float16)p[i];
+        }
+        union { uint32_t u[8]; FragT v; } pk;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t peer = H3_SHFL_XOR(my_p.u[i], 16);
+            uint32_t ev = (klane == 0) ? my_p.u[i] : peer;
+            uint32_t od = (klane == 0) ? peer      : my_p.u[i];
+            pk.u[2 * i + 0] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+            pk.u[2 * i + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+        }
+        return pk.v;
+    }
+    __device__ __forceinline__ static FragT load16(const __half* ptr) {
+        return *reinterpret_cast<const FragT*>(ptr);
+    }
+    __device__ __forceinline__ static fa_v8f32 mma(FragT a, FragT b, fa_v8f32 c) {
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    }
+};
+#else
 using fa_v8f16  = _Float16 __attribute__((ext_vector_type(8)));
 using fa_v8bf16 = short    __attribute__((ext_vector_type(8)));
 
@@ -418,6 +485,7 @@ struct FaWmmaTraits<__half> {
         return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
     }
 };
+#endif
 
 template <typename T, int HEAD_DIM>
 __global__ void __launch_bounds__(256) flash_attn_wmma_fwd_kernel(
@@ -466,6 +534,22 @@ __global__ void __launch_bounds__(256) flash_attn_wmma_fwd_kernel(
         const T* q_ptr = valid_q
             ? (Q + (int64_t)b * q_stride_b + (int64_t)q_actual * q_stride_s + (int64_t)hq * q_stride_h)
             : nullptr;
+#if H3_RDNA3_DEVICE
+        #pragma unroll
+        for (int dc = 0; dc < D_CHUNKS; ++dc) {
+            int d0 = dc * 16;
+            T tmp[16];
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                if (valid_q && (d0 + r) < HEAD_DIM) {
+                    tmp[r] = q_ptr[d0 + r];
+                } else {
+                    tmp[r] = from_f32<T>(0.0f);
+                }
+            }
+            q_reg[dc] = Traits::load16(tmp);
+        }
+#else
         int d_half = klane * 8;
         #pragma unroll
         for (int dc = 0; dc < D_CHUNKS; ++dc) {
@@ -481,6 +565,7 @@ __global__ void __launch_bounds__(256) flash_attn_wmma_fwd_kernel(
             }
             q_reg[dc] = Traits::load8(tmp);
         }
+#endif
     }
 
     __shared__ alignas(16) T sK[BLOCK_N][K_STRIDE];
@@ -552,6 +637,72 @@ __global__ void __launch_bounds__(256) flash_attn_wmma_fwd_kernel(
         fa_v8f32 s_acc[2];
         s_acc[0] = (fa_v8f32){0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         s_acc[1] = (fa_v8f32){0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#if H3_RDNA3_DEVICE
+        #pragma unroll
+        for (int dc = 0; dc < D_CHUNKS; ++dc) {
+            FragT qb = q_reg[dc];
+            int k_col = dc * 16;
+            FragT ka0 = Traits::load16(&sK[ 0 + lane16][k_col]);
+            FragT ka1 = Traits::load16(&sK[16 + lane16][k_col]);
+            s_acc[0] = Traits::mma(ka0, qb, s_acc[0]);
+            s_acc[1] = Traits::mma(ka1, qb, s_acc[1]);
+        }
+
+        // 2. Scale (log2) + causal/OOB mask + Online Softmax (gfx11: kv = r*2 + klane)
+        float local_max = -1e30f;
+        #pragma unroll
+        for (int nb = 0; nb < 2; ++nb) {
+            int kv_base = k_start + nb * 16;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                int kv_abs = kv_base + r * 2 + klane;
+                bool ok = (kv_abs < Sk) && (!is_causal || kv_abs <= q_actual);
+                float sc = ok ? (s_acc[nb][r] * scale_log2) : -1e30f;
+                s_acc[nb][r] = sc;
+                local_max = fmaxf(local_max, sc);
+            }
+        }
+
+        float row_max = fmaxf(local_max, H3_SHFL_XOR(local_max, 16));
+        float m_new = fmaxf(m_i, row_max);
+        float alpha = (m_i > -1e29f) ? exp2f(m_i - m_new) : 0.0f;
+
+        FragT p_frag[2];
+        float local_sum = 0.0f;
+        #pragma unroll
+        for (int nb = 0; nb < 2; ++nb) {
+            float p_tmp[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float p = (s_acc[nb][r] > -1e29f) ? exp2f(s_acc[nb][r] - m_new) : 0.0f;
+                p_tmp[r] = p;
+                local_sum += p;
+            }
+            p_frag[nb] = Traits::pack16_interleaved(p_tmp, klane);
+        }
+        float tile_sum = local_sum + H3_SHFL_XOR(local_sum, 16);
+
+        if (alpha != 1.0f) {
+            #pragma unroll
+            for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                o_acc[dc] *= alpha;
+            }
+        }
+        l_i = l_i * alpha + tile_sum;
+        m_i = m_new;
+
+        // 3. GEMM2: O^T[D_PAD, 16] += V^T[D_PAD, 32] @ P^T[32, 16]
+        #pragma unroll
+        for (int nb = 0; nb < 2; ++nb) {
+            FragT pb = p_frag[nb];
+            int v_col = nb * 16;
+            #pragma unroll
+            for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                FragT va = Traits::load16(&sVt[dc * 16 + lane16][v_col]);
+                o_acc[dc] = Traits::mma(va, pb, o_acc[dc]);
+            }
+        }
+#else
         #pragma unroll
         for (int dc = 0; dc < D_CHUNKS; ++dc) {
             FragT qb = q_reg[dc];
@@ -617,12 +768,48 @@ __global__ void __launch_bounds__(256) flash_attn_wmma_fwd_kernel(
                 o_acc[dc] = Traits::mma(va, pb, o_acc[dc]);
             }
         }
+#endif
         __syncthreads();
     }
 
     if (valid_q) {
         float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
         T* o_ptr = O + (int64_t)b * o_stride_b + (int64_t)q_actual * o_stride_s + (int64_t)hq * o_stride_h;
+#if H3_RDNA3_DEVICE
+        #pragma unroll
+        for (int dc = 0; dc < D_CHUNKS; ++dc) {
+            if constexpr (HEAD_DIM == D_PAD) {
+                alignas(16) T out_vec[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    out_vec[r] = from_f32<T>(o_acc[dc][r] * inv_l);
+                }
+                uint4 ov = *reinterpret_cast<const uint4*>(out_vec);
+                uint32_t s0 = (klane == 0) ? ov.z : ov.x;
+                uint32_t s1 = (klane == 0) ? ov.w : ov.y;
+                uint32_t r0 = H3_SHFL_XOR(s0, 16);
+                uint32_t r1 = H3_SHFL_XOR(s1, 16);
+                uint32_t ev0 = (klane == 0) ? ov.x : r0;
+                uint32_t ev1 = (klane == 0) ? ov.y : r1;
+                uint32_t od0 = (klane == 0) ? r0   : ov.z;
+                uint32_t od1 = (klane == 0) ? r1   : ov.w;
+                uint4 st;
+                st.x = __builtin_amdgcn_perm(od0, ev0, 0x05040100u);
+                st.y = __builtin_amdgcn_perm(od0, ev0, 0x07060302u);
+                st.z = __builtin_amdgcn_perm(od1, ev1, 0x05040100u);
+                st.w = __builtin_amdgcn_perm(od1, ev1, 0x07060302u);
+                *reinterpret_cast<uint4*>(o_ptr + dc * 16 + klane * 8) = st;
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int d_idx = dc * 16 + r * 2 + klane;
+                    if (d_idx < HEAD_DIM) {
+                        o_ptr[d_idx] = from_f32<T>(o_acc[dc][r] * inv_l);
+                    }
+                }
+            }
+        }
+#else
         int d_half = klane * 8;
         #pragma unroll
         for (int dc = 0; dc < D_CHUNKS; ++dc) {
@@ -643,6 +830,7 @@ __global__ void __launch_bounds__(256) flash_attn_wmma_fwd_kernel(
                 }
             }
         }
+#endif
     }
 }
 

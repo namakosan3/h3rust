@@ -12,7 +12,7 @@ Set-Location $Root
 if ($Build) {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH
     if ($Hip) {
-        Write-Host "[1/3] Building AMD RDNA4 HIP release binary (cargo build --release --no-default-features --features hip)..."
+        Write-Host "[1/3] Building AMD RDNA3/RDNA4 HIP Fat Binary (cargo build --release --no-default-features --features hip)..."
         cargo build --release --no-default-features --features hip
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release --no-default-features --features hip failed" }
     } else {
@@ -42,7 +42,7 @@ try {
 } catch {}
 
 $DistDir = Join-Path $Root "dist"
-$StageDir = Join-Path $DistDir ($(if ($Hip) { "h3rust-rocm-rdna4" } else { "h3rust" }))
+$StageDir = Join-Path $DistDir ($(if ($Hip) { "h3rust-rocm-amd" } else { "h3rust" }))
 if (Test-Path -LiteralPath $StageDir) { Remove-Item -Recurse -Force -LiteralPath $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
@@ -57,20 +57,24 @@ Copy-Item -LiteralPath $Notice -Destination (Join-Path $StageDir "NOTICE")
 if ($Hip) {
 $Quickstart = @"
 ================================================================================
- h3rust Portable — AMD RDNA4 Edition (Windows 10/11 x64 | RX 9070 XT / RX 9070)
- Backend: ROCm 7.2.1 / HIP (gfx1201 / gfx1200 WMMA)
+ h3rust Portable — AMD RDNA3 / RDNA4 Edition (Windows 10/11 x64)
+ Supported GPUs:
+   - RDNA4: RX 9070 XT (gfx1201) / RX 9070 (gfx1200)
+   - RDNA3: RX 7900 XTX / XT / GRE (gfx1100), RX 7800 XT / 7700 XT (gfx1101),
+            RX 7600 (gfx1102)
+ Backend: ROCm 7.2.1 / HIP Fat Binary (Wave32 WMMA)
  Build commit: $GitRev
 ================================================================================
 
 [Requirements]
 - Windows 10 (1803+) or Windows 11 x64
-- AMD Radeon RX 9070 XT (gfx1201) / RX 9070 (gfx1200) (16 GiB VRAM) with recent Adrenalin driver
+- AMD Radeon RDNA3 (RX 7000 series) or RDNA4 (RX 9000 series) with recent Adrenalin driver
 - System RAM: 32 GiB+ recommended (64 GiB ideal for long cuts / resident mode)
 - Free disk space: ~45 GiB (standard INT8) / ~40 GiB (--w6a8) / ~1.5 GiB (--runtime-only)
 - NO Python, PyTorch, ROCm SDK, or Visual Studio required!
 
 [Setup Steps]
-1. Extract this "h3rust-rocm-rdna4" folder to any drive with >= 45 GiB free space
+1. Extract this "h3rust-rocm-amd" folder to any drive with >= 45 GiB free space
    (e.g. C:\work\h3rust_amd).
 2. Double-click "setup_h3rust_amd.bat" (or run it in PowerShell / cmd):
      .\setup_h3rust_amd.bat                 (Standard: ROCm 7.2.1 DLLs + Tensile + FFmpeg + Tokenizer + Ref2VA INT8 + Turbo LoRA)
@@ -84,6 +88,9 @@ $Quickstart = @"
 4. Run a test generation:
      [Speed Priority: Express3 / dense-fp8 / INT8-VAE]
      .\h3rust.exe generate --lora turbo:1.0 --express3 --dense-fp8 --video-vae-int8 --prompt "your prompt" --out output\test
+
+     [RDNA3 Fast Sparse Mode (~25-30% faster on long cuts, Step 1 Dense + Step 2+ Sparse)]
+     .\h3rust.exe generate --lora turbo:1.0 --express3 --dense-fp8 --sparse-tau 0.75 --dense-first-step --previz-band-sec 1.5 --pv-skip -12.0 --video-vae-int8 --prompt "your prompt" --out output\test
 
      [Balanced: Turbo4 / dense-fp8-hq / INT8-VAE]
      .\h3rust.exe generate --lora turbo:1.0 --preset turbo4 --dense-fp8-hq --video-vae-int8 --prompt "your prompt" --out output\test
@@ -135,7 +142,7 @@ See USAGE_GUIDE.md for full CLI options, manifest batch mode, and 16 GiB / 24 Gi
 )
 
 if (-not $OutZip) {
-    $ZipName = if ($Hip) { "h3rust-portable-win64-rocm-rdna4.zip" } else { "h3rust-portable-win64.zip" }
+    $ZipName = if ($Hip) { "h3rust-portable-win64-rocm-amd.zip" } else { "h3rust-portable-win64.zip" }
     $OutZip = Join-Path $DistDir $ZipName
 }
 if (Test-Path -LiteralPath $OutZip) { Remove-Item -Force -LiteralPath $OutZip }

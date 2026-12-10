@@ -17,11 +17,54 @@
 namespace {
 
 using c3_v8f32 = float    __attribute__((ext_vector_type(8)));
+#if H3_RDNA3_DEVICE
+using c3_v16f16 = _Float16 __attribute__((ext_vector_type(16)));
+
+__device__ __forceinline__ c3_v8f32 c3_wmma_f32_f16(c3_v16f16 a, c3_v16f16 b, c3_v8f32 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+__device__ __forceinline__ void c3_rdna3_deinterleave_f16(uint4 raw, int klane, __half out_v[8]) {
+    uint32_t ev0 = __builtin_amdgcn_perm(raw.y, raw.x, 0x05040100u);
+    uint32_t ev1 = __builtin_amdgcn_perm(raw.w, raw.z, 0x05040100u);
+    uint32_t od0 = __builtin_amdgcn_perm(raw.y, raw.x, 0x07060302u);
+    uint32_t od1 = __builtin_amdgcn_perm(raw.w, raw.z, 0x07060302u);
+    uint32_t s0 = (klane == 0) ? od0 : ev0;
+    uint32_t s1 = (klane == 0) ? od1 : ev1;
+    uint32_t r0 = H3_SHFL_XOR(s0, 16);
+    uint32_t r1 = H3_SHFL_XOR(s1, 16);
+    uint4 deint;
+    deint.x = (klane == 0) ? ev0 : r0;
+    deint.y = (klane == 0) ? ev1 : r1;
+    deint.z = (klane == 0) ? r0  : od0;
+    deint.w = (klane == 0) ? r1  : od1;
+    *reinterpret_cast<uint4*>(out_v) = deint;
+}
+
+__device__ __forceinline__ uint4 c3_rdna3_interleave_f16(const __half in_v[8], int klane) {
+    uint4 ov = *reinterpret_cast<const uint4*>(in_v);
+    uint32_t s0 = (klane == 0) ? ov.z : ov.x;
+    uint32_t s1 = (klane == 0) ? ov.w : ov.y;
+    uint32_t r0 = H3_SHFL_XOR(s0, 16);
+    uint32_t r1 = H3_SHFL_XOR(s1, 16);
+    uint32_t ev0 = (klane == 0) ? ov.x : r0;
+    uint32_t ev1 = (klane == 0) ? ov.y : r1;
+    uint32_t od0 = (klane == 0) ? r0   : ov.z;
+    uint32_t od1 = (klane == 0) ? r1   : ov.w;
+    uint4 st;
+    st.x = __builtin_amdgcn_perm(od0, ev0, 0x05040100u);
+    st.y = __builtin_amdgcn_perm(od0, ev0, 0x07060302u);
+    st.z = __builtin_amdgcn_perm(od1, ev1, 0x05040100u);
+    st.w = __builtin_amdgcn_perm(od1, ev1, 0x07060302u);
+    return st;
+}
+#else
 using c3_v8f16 = _Float16 __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ c3_v8f32 c3_wmma_f32_f16(c3_v8f16 a, c3_v8f16 b, c3_v8f32 c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 }
+#endif
 
 // Fast path when Cin % 16 == 0 (25 of 26 Video VAE Encoder layers: Cin in {128,256,512,1024})
 // CTA tile: BM=128 output voxels, BN=64 or 128 output channels, BK=16.
@@ -158,6 +201,16 @@ __global__ void __launch_bounds__(256) rdna4_conv3d_ndhwc_f16_cin16_kernel(
         }
 
         // Compute 2 x WN_TILES WMMA tiles (overlaps with next global fetch!)
+#if H3_RDNA3_DEVICE
+        c3_v16f16 af0 = *reinterpret_cast<const c3_v16f16*>(&sA[cur][wave_m0 +  0][0]);
+        c3_v16f16 af1 = *reinterpret_cast<const c3_v16f16*>(&sA[cur][wave_m0 + 16][0]);
+        #pragma unroll
+        for (int ni = 0; ni < WN_TILES; ++ni) {
+            c3_v16f16 bf = *reinterpret_cast<const c3_v16f16*>(&sB[cur][wave_n0 + ni * 16][0]);
+            acc[0][ni] = c3_wmma_f32_f16(bf, af0, acc[0][ni]);
+            acc[1][ni] = c3_wmma_f32_f16(bf, af1, acc[1][ni]);
+        }
+#else
         c3_v8f16 af0 = *reinterpret_cast<const c3_v8f16*>(&sA[cur][wave_m0 +  0][k_half]);
         c3_v8f16 af1 = *reinterpret_cast<const c3_v8f16*>(&sA[cur][wave_m0 + 16][k_half]);
         #pragma unroll
@@ -166,6 +219,7 @@ __global__ void __launch_bounds__(256) rdna4_conv3d_ndhwc_f16_cin16_kernel(
             acc[0][ni] = c3_wmma_f32_f16(bf, af0, acc[0][ni]);
             acc[1][ni] = c3_wmma_f32_f16(bf, af1, acc[1][ni]);
         }
+#endif
 
         if (has_next) {
             *reinterpret_cast<uint4*>(&sA[nxt][load_am][load_ac]) = a_reg;
@@ -178,6 +232,48 @@ __global__ void __launch_bounds__(256) rdna4_conv3d_ndhwc_f16_cin16_kernel(
     }
 
     // Fused Epilogue: + bias + residual -> 128-bit coalesced NDHWC FP16 store!
+#if H3_RDNA3_DEVICE
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        int64_t m_idx = m_base + wm * 32 + mi * 16 + lane16;
+        if (m_idx >= M) continue;
+        __half* out_row = out + (size_t)m_idx * Cout;
+        const __half* res_row = residual ? (residual + (size_t)m_idx * Cout) : nullptr;
+
+        #pragma unroll
+        for (int ni = 0; ni < WN_TILES; ++ni) {
+            int co_tile = n_base + wn * (BN / 2) + ni * 16;
+            if (co_tile + 16 <= Cout) {
+                alignas(16) __half out_v[8];
+                alignas(16) __half r_v[8];
+                if (res_row) {
+                    uint4 raw_r = *reinterpret_cast<const uint4*>(res_row + co_tile + klane * 8);
+                    c3_rdna3_deinterleave_f16(raw_r, klane, r_v);
+                }
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int co = co_tile + r * 2 + klane;
+                    float v = acc[mi][ni][r];
+                    if (bias) v += __half2float(bias[co]);
+                    if (res_row) v += __half2float(r_v[r]);
+                    out_v[r] = __float2half_rn(v);
+                }
+                *reinterpret_cast<uint4*>(out_row + co_tile + klane * 8) = c3_rdna3_interleave_f16(out_v, klane);
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int co = co_tile + r * 2 + klane;
+                    if (co < Cout) {
+                        float v = acc[mi][ni][r];
+                        if (bias) v += __half2float(bias[co]);
+                        if (res_row) v += __half2float(res_row[co]);
+                        out_row[co] = __float2half_rn(v);
+                    }
+                }
+            }
+        }
+    }
+#else
     int n_half = klane * 8;
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
@@ -217,6 +313,7 @@ __global__ void __launch_bounds__(256) rdna4_conv3d_ndhwc_f16_cin16_kernel(
             }
         }
     }
+#endif
 }
 
 // Fast path when Cin == 8 (conv_in: RGB padded to 8 channels, K = 27 * 8 = 216 -> 14 WMMA steps!)
@@ -315,6 +412,16 @@ __global__ void __launch_bounds__(256) rdna4_conv3d_ndhwc_f16_cin8_kernel(
         }
         __syncthreads();
 
+#if H3_RDNA3_DEVICE
+        c3_v16f16 af0 = *reinterpret_cast<const c3_v16f16*>(&sA[wave_m0 +  0][0]);
+        c3_v16f16 af1 = *reinterpret_cast<const c3_v16f16*>(&sA[wave_m0 + 16][0]);
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            c3_v16f16 bf = *reinterpret_cast<const c3_v16f16*>(&sB[wave_n0 + ni * 16][0]);
+            acc[0][ni] = c3_wmma_f32_f16(bf, af0, acc[0][ni]);
+            acc[1][ni] = c3_wmma_f32_f16(bf, af1, acc[1][ni]);
+        }
+#else
         c3_v8f16 af0 = *reinterpret_cast<const c3_v8f16*>(&sA[wave_m0 +  0][k_half]);
         c3_v8f16 af1 = *reinterpret_cast<const c3_v8f16*>(&sA[wave_m0 + 16][k_half]);
         #pragma unroll
@@ -323,9 +430,50 @@ __global__ void __launch_bounds__(256) rdna4_conv3d_ndhwc_f16_cin8_kernel(
             acc[0][ni] = c3_wmma_f32_f16(bf, af0, acc[0][ni]);
             acc[1][ni] = c3_wmma_f32_f16(bf, af1, acc[1][ni]);
         }
+#endif
         __syncthreads();
     }
 
+#if H3_RDNA3_DEVICE
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        int64_t m_idx = m_base + wm * 32 + mi * 16 + lane16;
+        if (m_idx >= M) continue;
+        __half* out_row = out + (size_t)m_idx * Cout;
+        const __half* res_row = residual ? (residual + (size_t)m_idx * Cout) : nullptr;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            int co_tile = n_base + wn * 64 + ni * 16;
+            if (co_tile + 16 <= Cout) {
+                alignas(16) __half out_v[8], r_v[8];
+                if (res_row) {
+                    uint4 raw_r = *reinterpret_cast<const uint4*>(res_row + co_tile + klane * 8);
+                    c3_rdna3_deinterleave_f16(raw_r, klane, r_v);
+                }
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int co = co_tile + r * 2 + klane;
+                    float v = acc[mi][ni][r];
+                    if (bias) v += __half2float(bias[co]);
+                    if (res_row) v += __half2float(r_v[r]);
+                    out_v[r] = __float2half_rn(v);
+                }
+                *reinterpret_cast<uint4*>(out_row + co_tile + klane * 8) = c3_rdna3_interleave_f16(out_v, klane);
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int co = co_tile + r * 2 + klane;
+                    if (co < Cout) {
+                        float v = acc[mi][ni][r];
+                        if (bias) v += __half2float(bias[co]);
+                        if (res_row) v += __half2float(res_row[co]);
+                        out_row[co] = __float2half_rn(v);
+                    }
+                }
+            }
+        }
+    }
+#else
     int n_half = klane * 8;
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
@@ -362,6 +510,7 @@ __global__ void __launch_bounds__(256) rdna4_conv3d_ndhwc_f16_cin8_kernel(
             }
         }
     }
+#endif
 }
 
 // Generic scalar fallback if Cin is neither 8 nor a multiple of 16

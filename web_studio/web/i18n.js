@@ -41,6 +41,9 @@
       rdna4_fast_label: "RDNA4 高速化",
       rdna4_fast_tip:
         "ONのときはAMD RDNA4 GPU向けの追加高速化オプションを有効にします（画質差はほぼ同等・既定OFF）。",
+      rdna3_fast_label: "RDNA3 高速化",
+      rdna3_fast_tip:
+        "ONのときはAMD RDNA3 GPU向けに Step 1 Dense＋Step 2以降 Sparse(tau=0.75)＋Wave32 PV-Skip(-12) を有効にし、長尺カットを約25〜30%高速化します（既定OFF）。",
       keep_model_resident_tip:
         "現在 GPU PCI {bus} に {model} を常駐中。OFFにするかGPUを切り替えると即アンロードします。",
       btn_enhancer_settings: "✨ エンハンサー設定",
@@ -379,6 +382,9 @@
       rdna4_fast_label: "RDNA4 Fast Mode",
       rdna4_fast_tip:
         "When ON on AMD RDNA4 GPUs, enables an optional speed boost with virtually unchanged quality (default OFF).",
+      rdna3_fast_label: "RDNA3 Fast Mode",
+      rdna3_fast_tip:
+        "When ON on AMD RDNA3 GPUs, enables Step 1 Dense + Step 2+ Block-Sparse (tau=0.75) + Wave32 PV-Skip (-12) for ~25-30% faster long cuts with preserved framing (default OFF).",
       keep_model_resident_tip:
         "Resident on GPU PCI {bus} ({model}). Uncheck or switch GPUs to unload immediately.",
       btn_enhancer_settings: "✨ Enhancer",
@@ -717,6 +723,9 @@
       rdna4_fast_label: "RDNA4 加速",
       rdna4_fast_tip:
         "在 AMD RDNA4 GPU 上开启后，启用额外加速选项，画质几乎无差异（默认关闭）。",
+      rdna3_fast_label: "RDNA3 加速",
+      rdna3_fast_tip:
+        "在 AMD RDNA3 GPU 上开启后，启用第1步 Dense＋第2步起 Sparse(tau=0.75)＋Wave32 PV-Skip(-12)，长镜头提速约25~30%（默认关闭）。",
       keep_model_resident_tip:
         "当前常驻于 GPU PCI {bus}（{model}）。取消勾选或切换 GPU 将立即卸载。",
       btn_enhancer_settings: "✨ 增强器设置",

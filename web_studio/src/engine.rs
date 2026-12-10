@@ -23,6 +23,15 @@ pub struct GpuInfo {
 }
 
 impl GpuInfo {
+    pub fn is_rdna3(&self) -> bool {
+        let lower = self.name.to_ascii_lowercase();
+        lower.contains("gfx1100")
+            || lower.contains("gfx1101")
+            || lower.contains("gfx1102")
+            || lower.contains("gfx1150")
+            || lower.contains("gfx1151")
+    }
+
     pub fn is_rdna4(&self) -> bool {
         let lower = self.name.to_ascii_lowercase();
         lower.contains("gfx1200") || lower.contains("gfx1201")
@@ -40,6 +49,7 @@ impl GpuInfo {
             "util_pct".into(),
             self.util_pct.map(|u| JsonValue::Number(u as f64)).unwrap_or(JsonValue::Null),
         );
+        m.insert("is_rdna3".into(), JsonValue::Bool(self.is_rdna3()));
         m.insert("is_rdna4".into(), JsonValue::Bool(self.is_rdna4()));
         JsonValue::from_obj(m)
     }
@@ -345,6 +355,15 @@ pub struct ResolvedPlan {
     pub summary: String,
     pub warning: Option<String>,
     pub manual_params: JsonValue,
+}
+
+pub fn is_rdna3_gpu_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("gfx1100")
+        || lower.contains("gfx1101")
+        || lower.contains("gfx1102")
+        || lower.contains("gfx1150")
+        || lower.contains("gfx1151")
 }
 
 pub fn is_rdna4_gpu_name(name: &str) -> bool {
@@ -1050,7 +1069,7 @@ pub fn resolve_generation_plan(
     eff_mp.insert("video_vae_int8".into(), JsonValue::Bool(eff_vae_int8));
     eff_mp.insert("fl2va_mode".into(), JsonValue::Bool(fl2va_mode));
 
-    // Optional RDNA4 fast mode (only active on AMD RDNA4 GPUs when explicitly checked/enabled)
+    // Optional RDNA4 / RDNA3 fast mode (only active on matching AMD GPUs when explicitly enabled)
     if rdna4_fast_mode
         && is_rdna4_gpu_name(&take.gpu_name)
         && !args.iter().any(|a| a == "--pv-skip" || a == "--rdna4-pv-skip")
@@ -1061,6 +1080,27 @@ pub fn resolve_generation_plan(
             summary.push_str(" / RDNA4高速化]");
         } else {
             summary.push_str(" [RDNA4高速化]");
+        }
+    } else if rdna4_fast_mode
+        && is_rdna3_gpu_name(&take.gpu_name)
+        && !args.iter().any(|a| a == "--sparse-tau" || a == "exact")
+    {
+        args.push("--sparse-tau".into());
+        args.push("0.75".into());
+        args.push("--dense-first-step".into());
+        if has_ref_videos && !args.iter().any(|a| a == "--previz-band-sec") {
+            args.push("--previz-band-sec".into());
+            args.push("1.5".into());
+        }
+        if !args.iter().any(|a| a == "--pv-skip" || a == "--rdna4-pv-skip") {
+            args.push("--pv-skip".into());
+            args.push("-12.0".into());
+        }
+        if summary.ends_with(']') {
+            summary.pop();
+            summary.push_str(" / RDNA3高速化]");
+        } else {
+            summary.push_str(" [RDNA3高速化]");
         }
     }
 

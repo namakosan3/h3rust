@@ -2,9 +2,9 @@
 setlocal EnableExtensions EnableDelayedExpansion
 
 REM ============================================================================
-REM h3rust Portable One-Click Environment Setup - AMD RDNA4 (ROCm 7.2.1 / HIP)
+REM h3rust Portable One-Click Environment Setup - AMD RDNA3 / RDNA4 (ROCm 7.2.1 / HIP)
 REM Place h3rust.exe (HIP build) and setup_h3rust_amd.bat in the same folder
-REM and run this file on Windows 10/11 x64 with an AMD RX 9070 XT / RX 9070.
+REM and run this file on Windows 10/11 x64 with an AMD RX 7900/7800/7700/7600 or RX 9070/9060.
 REM No Python, PyTorch, ROCm SDK, or Visual Studio installation required!
 REM
 REM Options:
@@ -46,7 +46,7 @@ exit /b 0
 
 :args_done
 echo ============================================================================
-echo  h3rust Portable Environment Setup - AMD RDNA4 (ROCm 7.2.1 / HIP)
+echo  h3rust Portable Environment Setup - AMD RDNA3 / RDNA4 (ROCm 7.2.1 / HIP)
 echo  Target folder: %ROOT%
 echo ============================================================================
 echo.
@@ -94,14 +94,14 @@ if "%VCRT_OK%"=="1" (
 )
 
 REM ----------------------------------------------------------------------------
-REM [2/5] AMD ROCm 7.2.1 Windows Runtime DLLs + RDNA4 (gfx1200/gfx1201) Tensile
+REM [2/5] AMD ROCm 7.2.1 Windows Runtime DLLs + RDNA3/RDNA4 (gfx110x/gfx115x/gfx120x) Tensile
 REM ----------------------------------------------------------------------------
 echo.
 echo [2/5] Checking AMD ROCm 7.2.1 Runtime DLLs and Tensile libraries...
 set "ROCM_OK=0"
-if exist "%ROOT%amdhip64_7.dll" if exist "%ROOT%rocblas.dll" if exist "%ROOT%libhipblaslt.dll" if exist "%ROOT%rocblas\library\Kernels.so-000-gfx1201.hsaco" if exist "%ROOT%hipblaslt\library\Kernels.so-000-gfx1201.hsaco" set "ROCM_OK=1"
+if exist "%ROOT%amdhip64_7.dll" if exist "%ROOT%rocblas.dll" if exist "%ROOT%libhipblaslt.dll" if exist "%ROOT%rocblas\library\Kernels.so-000-gfx1100.hsaco" if exist "%ROOT%rocblas\library\Kernels.so-000-gfx1201.hsaco" if exist "%ROOT%hipblaslt\library\Kernels.so-000-gfx1100.hsaco" if exist "%ROOT%hipblaslt\library\Kernels.so-000-gfx1201.hsaco" set "ROCM_OK=1"
 if "%ROCM_OK%"=="1" (
-    echo       [SKIP] ROCm 7.2.1 runtime DLLs and gfx120x Tensile libraries already present.
+    echo       [SKIP] ROCm 7.2.1 runtime DLLs and gfx110x/gfx120x Tensile libraries already present.
     goto step_ffmpeg
 )
 
@@ -121,15 +121,17 @@ del /q "%TMPDIR%\rocm_sdk_core.whl" 2>nul
 set "ROCM_LIBS_NEED=0"
 if not exist "%ROOT%rocblas.dll" set "ROCM_LIBS_NEED=1"
 if not exist "%ROOT%libhipblaslt.dll" set "ROCM_LIBS_NEED=1"
+if not exist "%ROOT%rocblas\library\Kernels.so-000-gfx1100.hsaco" set "ROCM_LIBS_NEED=1"
 if not exist "%ROOT%rocblas\library\Kernels.so-000-gfx1201.hsaco" set "ROCM_LIBS_NEED=1"
+if not exist "%ROOT%hipblaslt\library\Kernels.so-000-gfx1100.hsaco" set "ROCM_LIBS_NEED=1"
 if not exist "%ROOT%hipblaslt\library\Kernels.so-000-gfx1201.hsaco" set "ROCM_LIBS_NEED=1"
 if "%ROCM_LIBS_NEED%"=="0" goto step_rocm_check
 
 echo       Downloading AMD ROCm 7.2.1 BLAS libraries wheel (~467 MiB)...
 curl.exe -fL -C - --retry 8 --retry-delay 5 --progress-bar -o "%TMPDIR%\rocm_sdk_libs.whl" "%ROCM_LIBS_URL%"
 if errorlevel 1 goto fail
-echo       Extracting rocblas.dll, libhipblaslt.dll, and gfx1200/gfx1201 Tensile libraries...
-powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip = [System.IO.Compression.ZipFile]::OpenRead($env:TMPDIR + '\rocm_sdk_libs.whl'); $rbDir = Join-Path $env:ROOT 'rocblas\library'; $hbDir = Join-Path $env:ROOT 'hipblaslt\library'; New-Item -ItemType Directory -Force -Path $rbDir,$hbDir | Out-Null; $wantDll = @('rocblas.dll','libhipblaslt.dll'); try { foreach ($e in $zip.Entries) { if (-not $e.Name) { continue }; $fn = $e.FullName; $nm = $e.Name; if ($fn -like '_rocm_sdk_libraries_custom/bin/*' -and $wantDll -contains $nm -and $fn.Split('/').Count -eq 3) { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $env:ROOT $nm), $true) } elseif ($fn -like '_rocm_sdk_libraries_custom/bin/rocblas/library/*') { if ($nm -match 'gfx120' -or $nm -notmatch 'gfx') { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $rbDir $nm), $true) } } elseif ($fn -like '_rocm_sdk_libraries_custom/bin/hipblaslt/library/*') { if ($nm -match 'gfx120' -or $nm -notmatch 'gfx') { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $hbDir $nm), $true) } } } } finally { $zip.Dispose() }"
+echo       Extracting rocblas.dll, libhipblaslt.dll, and RDNA3/RDNA4 (gfx110x/gfx115x/gfx120x) Tensile libraries...
+powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip = [System.IO.Compression.ZipFile]::OpenRead($env:TMPDIR + '\rocm_sdk_libs.whl'); $rbDir = Join-Path $env:ROOT 'rocblas\library'; $hbDir = Join-Path $env:ROOT 'hipblaslt\library'; New-Item -ItemType Directory -Force -Path $rbDir,$hbDir | Out-Null; $wantDll = @('rocblas.dll','libhipblaslt.dll'); try { foreach ($e in $zip.Entries) { if (-not $e.Name) { continue }; $fn = $e.FullName; $nm = $e.Name; if ($fn -like '_rocm_sdk_libraries_custom/bin/*' -and $wantDll -contains $nm -and $fn.Split('/').Count -eq 3) { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $env:ROOT $nm), $true) } elseif ($fn -like '_rocm_sdk_libraries_custom/bin/rocblas/library/*') { if ($nm -match 'gfx110|gfx115|gfx120' -or $nm -notmatch 'gfx') { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $rbDir $nm), $true) } } elseif ($fn -like '_rocm_sdk_libraries_custom/bin/hipblaslt/library/*') { if ($nm -match 'gfx110|gfx115|gfx120' -or $nm -notmatch 'gfx') { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path $hbDir $nm), $true) } } } } finally { $zip.Dispose() }"
 if errorlevel 1 goto fail
 del /q "%TMPDIR%\rocm_sdk_libs.whl" 2>nul
 
@@ -143,11 +145,15 @@ if not exist "%ROOT%rocblas.dll" (
     echo [ERROR] Failed to extract rocblas.dll!
     goto fail
 )
+if not exist "%ROOT%rocblas\library\Kernels.so-000-gfx1100.hsaco" (
+    echo [ERROR] Failed to extract rocblas gfx1100 Tensile library!
+    goto fail
+)
 if not exist "%ROOT%rocblas\library\Kernels.so-000-gfx1201.hsaco" (
     echo [ERROR] Failed to extract rocblas gfx1201 Tensile library!
     goto fail
 )
-echo       [OK] Installed ROCm 7.2.1 runtime DLLs and RDNA4 Tensile libraries next to h3rust.exe.
+echo       [OK] Installed ROCm 7.2.1 runtime DLLs and RDNA3/RDNA4 Tensile libraries next to h3rust.exe.
 
 REM ----------------------------------------------------------------------------
 REM [3/5] FFmpeg + FFprobe (BtbN GPL Windows build: AMD AMF + NVENC enabled)
@@ -251,7 +257,7 @@ echo ===========================================================================
 if exist "%ROOT%h3rust.exe" (
     "%ROOT%h3rust.exe" info
     if errorlevel 1 (
-        echo [WARN] h3rust.exe info returned an error. Check that an AMD RDNA4 GPU and recent Adrenalin driver are installed.
+        echo [WARN] h3rust.exe info returned an error. Check that an AMD RDNA3/RDNA4 GPU and recent Adrenalin driver are installed.
         goto fail
     )
 ) else (
@@ -260,7 +266,7 @@ if exist "%ROOT%h3rust.exe" (
 
 echo.
 echo ============================================================================
-echo  Setup complete (AMD RDNA4 ROCm/HIP). Example commands:
+echo  Setup complete (AMD RDNA3 / RDNA4 ROCm/HIP). Example commands:
 echo    [Speed Priority: Express3 / dense-fp8 / INT8-VAE]
 echo      "%ROOT%h3rust.exe" generate --lora turbo:1.0 --express3 --dense-fp8 --video-vae-int8 --prompt "your prompt" --out output\test
 echo    [Balanced: Turbo4 / dense-fp8-hq / INT8-VAE]
