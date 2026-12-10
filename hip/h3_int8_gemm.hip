@@ -98,41 +98,60 @@ __global__ void __launch_bounds__(256) rdna4_int8_gemm_128x128_kernel(
     int load_r1 = load_r0 + 64;     // 64..127
     int load_c  = (tid & 3) << 4;   // 0, 16, 32, 48
 
-    bool a_ok0 = (m_base + load_r0) < M;
-    bool a_ok1 = (m_base + load_r1) < M;
-    bool b_ok0 = (n_base + load_r0) < N;
-    bool b_ok1 = (n_base + load_r1) < N;
-
-    const int8_t* a_ptr0 = A + (size_t)min(m_base + load_r0, M - 1) * K + load_c;
-    const int8_t* a_ptr1 = A + (size_t)min(m_base + load_r1, M - 1) * K + load_c;
-    const int8_t* b_ptr0 = B + (size_t)min(n_base + load_r0, N - 1) * K + load_c;
-    const int8_t* b_ptr1 = B + (size_t)min(n_base + load_r1, N - 1) * K + load_c;
-
     int num_k = K / BK;
-
-    // Prologue: load K-block 0 into LDS
-    *reinterpret_cast<uint4*>(&sA[load_r0][load_c]) = a_ok0 ? *reinterpret_cast<const uint4*>(a_ptr0) : make_uint4(0, 0, 0, 0);
-    *reinterpret_cast<uint4*>(&sA[load_r1][load_c]) = a_ok1 ? *reinterpret_cast<const uint4*>(a_ptr1) : make_uint4(0, 0, 0, 0);
-    *reinterpret_cast<uint4*>(&sB[load_r0][load_c]) = b_ok0 ? *reinterpret_cast<const uint4*>(b_ptr0) : make_uint4(0, 0, 0, 0);
-    *reinterpret_cast<uint4*>(&sB[load_r1][load_c]) = b_ok1 ? *reinterpret_cast<const uint4*>(b_ptr1) : make_uint4(0, 0, 0, 0);
-    __syncthreads();
+    bool is_interior = (m_base + BM <= M) && (n_base + BN <= N);
 
     int wave_m0 = wm * 32 + lane16;
     int wave_n0 = wn * 64 + lane16;
     int k_half  = klane * 8;
 
-    for (int kt = 0; kt < num_k; ++kt) {
-        uint4 a_reg0, a_reg1, b_reg0, b_reg1;
-        bool has_next = (kt + 1) < num_k;
-        if (has_next) {
-            size_t koff = (size_t)(kt + 1) * BK;
-            a_reg0 = a_ok0 ? *reinterpret_cast<const uint4*>(a_ptr0 + koff) : make_uint4(0, 0, 0, 0);
-            a_reg1 = a_ok1 ? *reinterpret_cast<const uint4*>(a_ptr1 + koff) : make_uint4(0, 0, 0, 0);
-            b_reg0 = b_ok0 ? *reinterpret_cast<const uint4*>(b_ptr0 + koff) : make_uint4(0, 0, 0, 0);
-            b_reg1 = b_ok1 ? *reinterpret_cast<const uint4*>(b_ptr1 + koff) : make_uint4(0, 0, 0, 0);
-        }
+    if (is_interior) {
+        const int8_t* ap0 = A + (size_t)(m_base + load_r0) * K + load_c;
+        const int8_t* ap1 = A + (size_t)(m_base + load_r1) * K + load_c;
+        const int8_t* bp0 = B + (size_t)(n_base + load_r0) * K + load_c;
+        const int8_t* bp1 = B + (size_t)(n_base + load_r1) * K + load_c;
 
-        // 4 WMMA k-steps of 16 (BK = 64): overlaps completely with next global tile loads!
+        *reinterpret_cast<uint4*>(&sA[load_r0][load_c]) = *reinterpret_cast<const uint4*>(ap0);
+        *reinterpret_cast<uint4*>(&sA[load_r1][load_c]) = *reinterpret_cast<const uint4*>(ap1);
+        *reinterpret_cast<uint4*>(&sB[load_r0][load_c]) = *reinterpret_cast<const uint4*>(bp0);
+        *reinterpret_cast<uint4*>(&sB[load_r1][load_c]) = *reinterpret_cast<const uint4*>(bp1);
+        __syncthreads();
+
+        for (int kt = 0; kt < num_k - 1; ++kt) {
+            size_t koff = (size_t)(kt + 1) * BK;
+            uint4 a_reg0 = *reinterpret_cast<const uint4*>(ap0 + koff);
+            uint4 a_reg1 = *reinterpret_cast<const uint4*>(ap1 + koff);
+            uint4 b_reg0 = *reinterpret_cast<const uint4*>(bp0 + koff);
+            uint4 b_reg1 = *reinterpret_cast<const uint4*>(bp1 + koff);
+
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                int kc = ks * 16 + k_half;
+                g_v2i32 af0 = *reinterpret_cast<const g_v2i32*>(&sA[wave_m0 +  0][kc]);
+                g_v2i32 af1 = *reinterpret_cast<const g_v2i32*>(&sA[wave_m0 + 16][kc]);
+                g_v2i32 bf0 = *reinterpret_cast<const g_v2i32*>(&sB[wave_n0 +  0][kc]);
+                g_v2i32 bf1 = *reinterpret_cast<const g_v2i32*>(&sB[wave_n0 + 16][kc]);
+                g_v2i32 bf2 = *reinterpret_cast<const g_v2i32*>(&sB[wave_n0 + 32][kc]);
+                g_v2i32 bf3 = *reinterpret_cast<const g_v2i32*>(&sB[wave_n0 + 48][kc]);
+
+                acc[0][0] = g_wmma_i32_s8(bf0, af0, acc[0][0]);
+                acc[0][1] = g_wmma_i32_s8(bf1, af0, acc[0][1]);
+                acc[0][2] = g_wmma_i32_s8(bf2, af0, acc[0][2]);
+                acc[0][3] = g_wmma_i32_s8(bf3, af0, acc[0][3]);
+
+                acc[1][0] = g_wmma_i32_s8(bf0, af1, acc[1][0]);
+                acc[1][1] = g_wmma_i32_s8(bf1, af1, acc[1][1]);
+                acc[1][2] = g_wmma_i32_s8(bf2, af1, acc[1][2]);
+                acc[1][3] = g_wmma_i32_s8(bf3, af1, acc[1][3]);
+            }
+
+            __syncthreads();
+            *reinterpret_cast<uint4*>(&sA[load_r0][load_c]) = a_reg0;
+            *reinterpret_cast<uint4*>(&sA[load_r1][load_c]) = a_reg1;
+            *reinterpret_cast<uint4*>(&sB[load_r0][load_c]) = b_reg0;
+            *reinterpret_cast<uint4*>(&sB[load_r1][load_c]) = b_reg1;
+            __syncthreads();
+        }
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             int kc = ks * 16 + k_half;
@@ -153,14 +172,63 @@ __global__ void __launch_bounds__(256) rdna4_int8_gemm_128x128_kernel(
             acc[1][2] = g_wmma_i32_s8(bf2, af1, acc[1][2]);
             acc[1][3] = g_wmma_i32_s8(bf3, af1, acc[1][3]);
         }
+    } else {
+        bool a_ok0 = (m_base + load_r0) < M;
+        bool a_ok1 = (m_base + load_r1) < M;
+        bool b_ok0 = (n_base + load_r0) < N;
+        bool b_ok1 = (n_base + load_r1) < N;
 
-        if (has_next) {
-            __syncthreads();
-            *reinterpret_cast<uint4*>(&sA[load_r0][load_c]) = a_reg0;
-            *reinterpret_cast<uint4*>(&sA[load_r1][load_c]) = a_reg1;
-            *reinterpret_cast<uint4*>(&sB[load_r0][load_c]) = b_reg0;
-            *reinterpret_cast<uint4*>(&sB[load_r1][load_c]) = b_reg1;
-            __syncthreads();
+        const int8_t* a_ptr0 = A + (size_t)min(m_base + load_r0, M - 1) * K + load_c;
+        const int8_t* a_ptr1 = A + (size_t)min(m_base + load_r1, M - 1) * K + load_c;
+        const int8_t* b_ptr0 = B + (size_t)min(n_base + load_r0, N - 1) * K + load_c;
+        const int8_t* b_ptr1 = B + (size_t)min(n_base + load_r1, N - 1) * K + load_c;
+
+        *reinterpret_cast<uint4*>(&sA[load_r0][load_c]) = a_ok0 ? *reinterpret_cast<const uint4*>(a_ptr0) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sA[load_r1][load_c]) = a_ok1 ? *reinterpret_cast<const uint4*>(a_ptr1) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sB[load_r0][load_c]) = b_ok0 ? *reinterpret_cast<const uint4*>(b_ptr0) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sB[load_r1][load_c]) = b_ok1 ? *reinterpret_cast<const uint4*>(b_ptr1) : make_uint4(0, 0, 0, 0);
+        __syncthreads();
+
+        for (int kt = 0; kt < num_k; ++kt) {
+            uint4 a_reg0, a_reg1, b_reg0, b_reg1;
+            bool has_next = (kt + 1) < num_k;
+            if (has_next) {
+                size_t koff = (size_t)(kt + 1) * BK;
+                a_reg0 = a_ok0 ? *reinterpret_cast<const uint4*>(a_ptr0 + koff) : make_uint4(0, 0, 0, 0);
+                a_reg1 = a_ok1 ? *reinterpret_cast<const uint4*>(a_ptr1 + koff) : make_uint4(0, 0, 0, 0);
+                b_reg0 = b_ok0 ? *reinterpret_cast<const uint4*>(b_ptr0 + koff) : make_uint4(0, 0, 0, 0);
+                b_reg1 = b_ok1 ? *reinterpret_cast<const uint4*>(b_ptr1 + koff) : make_uint4(0, 0, 0, 0);
+            }
+
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                int kc = ks * 16 + k_half;
+                g_v2i32 af0 = *reinterpret_cast<const g_v2i32*>(&sA[wave_m0 +  0][kc]);
+                g_v2i32 af1 = *reinterpret_cast<const g_v2i32*>(&sA[wave_m0 + 16][kc]);
+                g_v2i32 bf0 = *reinterpret_cast<const g_v2i32*>(&sB[wave_n0 +  0][kc]);
+                g_v2i32 bf1 = *reinterpret_cast<const g_v2i32*>(&sB[wave_n0 + 16][kc]);
+                g_v2i32 bf2 = *reinterpret_cast<const g_v2i32*>(&sB[wave_n0 + 32][kc]);
+                g_v2i32 bf3 = *reinterpret_cast<const g_v2i32*>(&sB[wave_n0 + 48][kc]);
+
+                acc[0][0] = g_wmma_i32_s8(bf0, af0, acc[0][0]);
+                acc[0][1] = g_wmma_i32_s8(bf1, af0, acc[0][1]);
+                acc[0][2] = g_wmma_i32_s8(bf2, af0, acc[0][2]);
+                acc[0][3] = g_wmma_i32_s8(bf3, af0, acc[0][3]);
+
+                acc[1][0] = g_wmma_i32_s8(bf0, af1, acc[1][0]);
+                acc[1][1] = g_wmma_i32_s8(bf1, af1, acc[1][1]);
+                acc[1][2] = g_wmma_i32_s8(bf2, af1, acc[1][2]);
+                acc[1][3] = g_wmma_i32_s8(bf3, af1, acc[1][3]);
+            }
+
+            if (has_next) {
+                __syncthreads();
+                *reinterpret_cast<uint4*>(&sA[load_r0][load_c]) = a_reg0;
+                *reinterpret_cast<uint4*>(&sA[load_r1][load_c]) = a_reg1;
+                *reinterpret_cast<uint4*>(&sB[load_r0][load_c]) = b_reg0;
+                *reinterpret_cast<uint4*>(&sB[load_r1][load_c]) = b_reg1;
+                __syncthreads();
+            }
         }
     }
 

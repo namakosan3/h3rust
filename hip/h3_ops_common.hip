@@ -381,14 +381,16 @@ template <>
 struct FaWmmaTraits<h3_bf16> {
     using FragT = fa_v8bf16;
     __device__ __forceinline__ static FragT pack8(const float p[8]) {
-        FragT out;
+        union { uint32_t u[4]; FragT v; } pk;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            h3_bf16 b = f32_to_bf16(p[i]);
-            union { h3_bf16 bf; short s; } u{b};
-            out[i] = u.s;
+        for (int i = 0; i < 4; ++i) {
+            uint32_t u0 = __float_as_uint(p[2 * i]);
+            u0 += 0x7FFFu + ((u0 >> 16) & 1u);
+            uint32_t u1 = __float_as_uint(p[2 * i + 1]);
+            u1 += 0x7FFFu + ((u1 >> 16) & 1u);
+            pk.u[i] = __builtin_amdgcn_perm(u1, u0, 0x07060302u);
         }
-        return out;
+        return pk.v;
     }
     __device__ __forceinline__ static FragT load8(const h3_bf16* ptr) {
         return *reinterpret_cast<const FragT*>(ptr);

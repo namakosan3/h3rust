@@ -332,6 +332,8 @@ fn build_hip(manifest_dir: &Path, out_dir: &Path) {
                 .arg(&obj)
                 .arg(format!("--rocm-path={}", rocm_path.display()))
                 .arg("-O3")
+                .arg("-ffast-math")
+                .arg("-fgpu-flush-denormals-to-zero")
                 .arg("-std=c++20")
                 .arg("-mno-wavefrontsize64")
                 .arg("-D__HIP_PLATFORM_AMD__")

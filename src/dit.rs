@@ -689,6 +689,12 @@ impl MiniMaxH3Dit {
                     0
                 } else if total_gib >= 20.0 {
                     22
+                } else if cfg!(all(feature = "hip", windows)) {
+                    // On Windows WDDM + AMD HIP 16 GiB GPUs, keeping 8 resident layers (~2.9 GiB)
+                    // pushes long-cut working buffers + offload stage_bufs past WDDM's dedicated
+                    // VRAM residency cap (~12.5 GiB), causing silent PCIe paging (5-9x GEMM slowdown).
+                    // Full async pinned-RAM offload (~28 GB/s, 22 ms/layer) hides 100% behind compute.
+                    50
                 } else if free_gib < 12.0 {
                     46
                 } else {
@@ -2708,7 +2714,11 @@ impl MiniMaxH3Dit {
             + if has_offload { 2 * max_off_bytes } else { 0 };
         let free_vram = ctx.free_vram() as usize;
         let full_qkv_work = (s * 3 * DIT_INNER * 2).max(chunk_cap * 2 * DIT_FFN * 2);
-        let safety_margin_single: usize = 1800 * 1024 * 1024; // 1.76 GiB WDDM/cuBLAS headroom
+        let safety_margin_single: usize = if cfg!(all(feature = "hip", windows)) {
+            3400 * 1024 * 1024 // ~3.3 GiB Windows WDDM dedicated-VRAM headroom for AMD HIP
+        } else {
+            1800 * 1024 * 1024 // 1.76 GiB WDDM/cuBLAS headroom
+        };
 
         let (split_qkv_heads, head_chunk) = if force_split {
             (true, 4usize)
@@ -2730,7 +2740,11 @@ impl MiniMaxH3Dit {
             } else {
                 // Low-VRAM head-sliced QKV fallback: choose largest head chunk that fits safely
                 let mut hc_split = 4usize;
-                let safety_margin_split: usize = 1200 * 1024 * 1024;
+                let safety_margin_split: usize = if cfg!(all(feature = "hip", windows)) {
+                    2200 * 1024 * 1024
+                } else {
+                    1200 * 1024 * 1024
+                };
                 let cands: &[usize] = if s > 120000 { &[8, 4] } else { &[14, 8, 4] };
                 for &hc in cands {
                     let qkv_b = (s * 3 * hc * DIT_HEAD_DIM * 2).max(chunk_cap * 2 * DIT_FFN * 2);
@@ -2742,6 +2756,14 @@ impl MiniMaxH3Dit {
                 }
                 (true, hc_split)
             }
+        };
+
+        // Allocate hottest weight staging buffers FIRST so Windows WDDM always pins them in dedicated VRAM!
+        // When offloaded_layers is empty (RTX 5090), allocates 0 bytes and incurs zero overhead.
+        let stage_bufs = if has_offload {
+            [GpuBuf::alloc(max_off_bytes), GpuBuf::alloc(max_off_bytes)]
+        } else {
+            [GpuBuf::alloc(0), GpuBuf::alloc(0)]
         };
 
         let act_i8 = GpuBuf::alloc(chunk_cap * max_k);
@@ -2851,13 +2873,6 @@ impl MiniMaxH3Dit {
         let stride_qkv_s = (3 * DIT_INNER) as i64;
         let stride_qkv_h = DIT_HEAD_DIM as i64;
 
-        // Optional 2-slot double-buffered GPU staging for offloaded tail blocks (24 GiB RTX 4090!)
-        // When offloaded_layers is empty (RTX 5090), allocates 0 bytes and incurs zero overhead!
-        let stage_bufs = if has_offload {
-            [GpuBuf::alloc(max_off_bytes), GpuBuf::alloc(max_off_bytes)]
-        } else {
-            [GpuBuf::alloc(0), GpuBuf::alloc(0)]
-        };
         let h2d_done = [CudaEvent::new(), CudaEvent::new()];
         let compute_done = [CudaEvent::new(), CudaEvent::new()];
         let mut slot_busy = [false, false];
