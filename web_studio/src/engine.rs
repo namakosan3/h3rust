@@ -15,17 +15,24 @@ use std::time::{Duration, Instant};
 pub struct GpuInfo {
     pub device_id: i32,
     pub name: String,
-    pub pci_bus: String, // e.g. "04"
+    pub pci_bus: String, // e.g. "04" (local) or "node@04" (virtual/remote)
     pub sm: String,
     pub free_gib: f64,
     pub total_gib: f64,
     pub util_pct: Option<u32>,
+    pub remote_node_id: Option<String>,
+    pub remote_node_name: Option<String>,
+    pub remote_pci_bus: Option<String>,
 }
 
 impl GpuInfo {
     pub fn is_rdna4(&self) -> bool {
         let lower = self.name.to_ascii_lowercase();
         lower.contains("gfx1200") || lower.contains("gfx1201")
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote_node_id.is_some()
     }
 
     pub fn to_json(&self) -> JsonValue {
@@ -41,11 +48,33 @@ impl GpuInfo {
             self.util_pct.map(|u| JsonValue::Number(u as f64)).unwrap_or(JsonValue::Null),
         );
         m.insert("is_rdna4".into(), JsonValue::Bool(self.is_rdna4()));
+        m.insert("is_remote".into(), JsonValue::Bool(self.is_remote()));
+        m.insert(
+            "remote_node_id".into(),
+            self.remote_node_id
+                .clone()
+                .map(JsonValue::Str)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "remote_node_name".into(),
+            self.remote_node_name
+                .clone()
+                .map(JsonValue::Str)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "remote_pci_bus".into(),
+            self.remote_pci_bus
+                .clone()
+                .map(JsonValue::Str)
+                .unwrap_or(JsonValue::Null),
+        );
         JsonValue::from_obj(m)
     }
 }
 
-pub fn detect_gpus(cfg: &AppConfig) -> Vec<GpuInfo> {
+pub fn detect_local_gpus(cfg: &AppConfig) -> Vec<GpuInfo> {
     // Query live utilization & VRAM via nvidia-smi keyed by uppercase 2-char PCI bus
     let mut smi_map: HashMap<String, (f64, f64, u32)> = HashMap::new();
     if let Ok(out) = Command::new("nvidia-smi")
@@ -122,6 +151,9 @@ pub fn detect_gpus(cfg: &AppConfig) -> Vec<GpuInfo> {
                         free_gib,
                         total_gib,
                         util_pct,
+                        remote_node_id: None,
+                        remote_node_name: None,
+                        remote_pci_bus: None,
                     });
                 }
             }
@@ -152,10 +184,25 @@ pub fn detect_gpus(cfg: &AppConfig) -> Vec<GpuInfo> {
                             free_gib: parts[3].parse::<f64>().unwrap_or(0.0) / 1024.0,
                             total_gib: parts[4].parse::<f64>().unwrap_or(0.0) / 1024.0,
                             util_pct: parts[5].parse().ok(),
+                            remote_node_id: None,
+                            remote_node_name: None,
+                            remote_pci_bus: None,
                         });
                     }
                 }
             }
+        }
+    }
+    gpus
+}
+
+/// Returns local GPUs plus virtual GPUs from all enabled reachable remote Studio nodes.
+pub fn detect_gpus(cfg: &AppConfig) -> Vec<GpuInfo> {
+    let mut gpus = detect_local_gpus(cfg);
+    let probes = crate::remote::probe_all_remote_nodes(cfg, false, 1500);
+    for p in probes {
+        if p.online {
+            gpus.extend(p.gpus);
         }
     }
     gpus
@@ -1346,9 +1393,14 @@ struct QueuedTask {
     model_label: String,
     keep_model: bool,
     pending_enhance: Option<PendingEnhance>,
+    remote: Option<crate::remote::RemoteDispatchSpec>,
+    is_inbound_remote: bool,
 }
 
 pub fn normalize_gpu_key(bus: &str) -> String {
+    if let Some((node, rbus)) = crate::remote::parse_remote_gpu_key(bus) {
+        return format!("{}@{}", node, rbus);
+    }
     let b = bus.trim().to_ascii_uppercase();
     if b.is_empty() {
         "auto".to_string()
@@ -1434,13 +1486,15 @@ impl JobManager {
                 };
             }
 
-            // Mark corresponding take as running in persisted ProjectData
-            if let Ok(st) = task.store.lock() {
-                if let Ok(mut proj) = st.load_project(&task.project_id) {
-                    if let Some(t) = proj.takes.iter_mut().find(|x| x.id == task.take_id) {
-                        if t.status == "queued" {
-                            t.status = "running".to_string();
-                            let _ = st.save_project(&proj);
+            // Mark corresponding take as running in persisted ProjectData (skip for inbound remote jobs)
+            if !task.is_inbound_remote {
+                if let Ok(st) = task.store.lock() {
+                    if let Ok(mut proj) = st.load_project(&task.project_id) {
+                        if let Some(t) = proj.takes.iter_mut().find(|x| x.id == task.take_id) {
+                            if t.status == "queued" {
+                                t.status = "running".to_string();
+                                let _ = st.save_project(&proj);
+                            }
                         }
                     }
                 }
@@ -1453,6 +1507,8 @@ impl JobManager {
     fn execute_task(self: &Arc<Self>, lane: &GpuLane, task: &QueuedTask) {
         let t0 = Instant::now();
         let mut args = task.args.clone();
+
+        let mut enhanced_remote_neg: Option<String> = None;
 
         // Run LLM prompt enhancement asynchronously inside the background queue dispatcher
         // so POST /generate returns immediately and never blocks switching/queueing other cuts!
@@ -1516,76 +1572,108 @@ impl JobManager {
                         return;
                     }
 
-                    let inv = ModelInventory::scan(&task.cfg);
-                    let plan_res = {
+                    let updated_take_neg = updated_take.enhanced_negative_prompt.clone();
+                    if task.remote.is_some() {
+                        enhanced_remote_neg = updated_take_neg;
                         let st = task.store.lock().unwrap();
-                        match st.load_project(&task.project_id) {
-                            Ok(mut proj) => {
-                                let res = resolve_generation_plan(
-                                    &task.cfg,
-                                    &inv,
-                                    &proj,
-                                    &st,
-                                    &updated_take,
-                                    &pe.prompt_file,
-                                    &task.out_prefix,
-                                    &task.cancel_file,
-                                    args.iter().any(|a| a == "--rdna4-pv-skip"),
-                                );
-                                if let Ok(ref plan) = res {
-                                    if let Some(t) = proj.takes.iter_mut().find(|x| x.id == task.take_id) {
-                                        t.enhanced_prompt = updated_take.enhanced_prompt.clone();
-                                        t.enhanced_negative_prompt = updated_take.enhanced_negative_prompt.clone();
-                                        t.resolved_args = plan.args.clone();
-                                    }
-                                    if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == updated_take.cut_id) {
-                                        if let Some(JsonValue::Object(ref mut sm)) = cut.settings {
-                                            if let Some(ref ep) = updated_take.enhanced_prompt {
-                                                sm.insert("enhanced_prompt".into(), JsonValue::Str(ep.clone()));
-                                            }
-                                            if let Some(ref en) = updated_take.enhanced_negative_prompt {
-                                                sm.insert(
-                                                    "enhanced_negative_prompt".into(),
-                                                    JsonValue::Str(en.clone()),
-                                                );
-                                            }
-                                            sm.remove("enhanced_source_key");
-                                        }
-                                    }
-                                    let _ = st.save_project(&proj);
-                                }
-                                res
+                        if let Ok(mut proj) = st.load_project(&task.project_id) {
+                            if let Some(t) = proj.takes.iter_mut().find(|x| x.id == task.take_id) {
+                                t.enhanced_prompt = updated_take.enhanced_prompt.clone();
+                                t.enhanced_negative_prompt = updated_take.enhanced_negative_prompt.clone();
                             }
-                            Err(e) => Err(e),
+                            if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == updated_take.cut_id) {
+                                if let Some(JsonValue::Object(ref mut sm)) = cut.settings {
+                                    if let Some(ref ep) = updated_take.enhanced_prompt {
+                                        sm.insert("enhanced_prompt".into(), JsonValue::Str(ep.clone()));
+                                    }
+                                    if let Some(ref en) = updated_take.enhanced_negative_prompt {
+                                        sm.insert(
+                                            "enhanced_negative_prompt".into(),
+                                            JsonValue::Str(en.clone()),
+                                        );
+                                    }
+                                    sm.remove("enhanced_source_key");
+                                }
+                            }
+                            let _ = st.save_project(&proj);
                         }
-                    };
-                    match plan_res {
-                        Ok(plan) => {
-                            args = plan.args;
-                            self.push_log(
-                                &task.job_id,
-                                format!(
-                                    "[Enhancer] プロンプト強化完了 ({}) -> {} {}",
-                                    er.model_used,
-                                    task.cfg.h3rust_exe.display(),
-                                    args.join(" ")
-                                ),
-                                t0.elapsed().as_secs_f64(),
-                            );
-                        }
-                        Err(e) => {
-                            self.finish_job(
-                                &task.store,
-                                &task.job_id,
-                                &task.project_id,
-                                &task.take_id,
-                                "failed",
-                                Some(format!("プラン再解決失敗: {}", e)),
-                                t0.elapsed().as_secs_f64(),
-                                &task.cfg,
-                                &task.out_prefix,
-                            );
-                            return;
+                        self.push_log(
+                            &task.job_id,
+                            format!("[Enhancer] プロンプト強化完了 ({})", er.model_used),
+                            t0.elapsed().as_secs_f64(),
+                        );
+                    } else {
+                        let inv = ModelInventory::scan(&task.cfg);
+                        let plan_res = {
+                            let st = task.store.lock().unwrap();
+                            match st.load_project(&task.project_id) {
+                                Ok(mut proj) => {
+                                    let res = resolve_generation_plan(
+                                        &task.cfg,
+                                        &inv,
+                                        &proj,
+                                        &st,
+                                        &updated_take,
+                                        &pe.prompt_file,
+                                        &task.out_prefix,
+                                        &task.cancel_file,
+                                        args.iter().any(|a| a == "--rdna4-pv-skip"),
+                                    );
+                                    if let Ok(ref plan) = res {
+                                        if let Some(t) = proj.takes.iter_mut().find(|x| x.id == task.take_id) {
+                                            t.enhanced_prompt = updated_take.enhanced_prompt.clone();
+                                            t.enhanced_negative_prompt = updated_take.enhanced_negative_prompt.clone();
+                                            t.resolved_args = plan.args.clone();
+                                        }
+                                        if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == updated_take.cut_id) {
+                                            if let Some(JsonValue::Object(ref mut sm)) = cut.settings {
+                                                if let Some(ref ep) = updated_take.enhanced_prompt {
+                                                    sm.insert("enhanced_prompt".into(), JsonValue::Str(ep.clone()));
+                                                }
+                                                if let Some(ref en) = updated_take.enhanced_negative_prompt {
+                                                    sm.insert(
+                                                        "enhanced_negative_prompt".into(),
+                                                        JsonValue::Str(en.clone()),
+                                                    );
+                                                }
+                                                sm.remove("enhanced_source_key");
+                                            }
+                                        }
+                                        let _ = st.save_project(&proj);
+                                    }
+                                    res
+                                }
+                                Err(e) => Err(e),
+                            }
+                        };
+                        match plan_res {
+                            Ok(plan) => {
+                                args = plan.args;
+                                self.push_log(
+                                    &task.job_id,
+                                    format!(
+                                        "[Enhancer] プロンプト強化完了 ({}) -> {} {}",
+                                        er.model_used,
+                                        task.cfg.h3rust_exe.display(),
+                                        args.join(" ")
+                                    ),
+                                    t0.elapsed().as_secs_f64(),
+                                );
+                            }
+                            Err(e) => {
+                                self.finish_job(
+                                    &task.store,
+                                    &task.job_id,
+                                    &task.project_id,
+                                    &task.take_id,
+                                    "failed",
+                                    Some(format!("プラン再解決失敗: {}", e)),
+                                    t0.elapsed().as_secs_f64(),
+                                    &task.cfg,
+                                    &task.out_prefix,
+                                );
+                                return;
+                            }
                         }
                     }
                 }
@@ -1605,6 +1693,11 @@ impl JobManager {
                     return;
                 }
             }
+        }
+
+        if let Some(ref rspec) = task.remote {
+            self.execute_remote_task(lane, task, rspec, enhanced_remote_neg.as_deref(), t0);
+            return;
         }
 
         if task.keep_model {
@@ -1741,6 +1834,384 @@ impl JobManager {
         }
     }
 
+    fn execute_remote_task(
+        &self,
+        lane: &GpuLane,
+        task: &QueuedTask,
+        rspec: &crate::remote::RemoteDispatchSpec,
+        enhanced_neg: Option<&str>,
+        t0: Instant,
+    ) {
+        let base_url = rspec.node.url.trim_end_matches('/');
+        let tok = &rspec.node.token;
+        let fail_out = |msg: String| {
+            let _ = fs::remove_file(&task.cancel_file);
+            self.finish_job(
+                &task.store,
+                &task.job_id,
+                &task.project_id,
+                &task.take_id,
+                "failed",
+                Some(msg),
+                t0.elapsed().as_secs_f64(),
+                &task.cfg,
+                &task.out_prefix,
+            );
+        };
+
+        let set_phase = |phase: String, pct: u32| {
+            let mut guard = self.jobs.lock().unwrap();
+            if let Some(job) = guard.get_mut(&task.job_id) {
+                job.phase = phase;
+                job.progress_pct = job.progress_pct.max(pct);
+                job.elapsed_sec = t0.elapsed().as_secs_f64();
+            }
+        };
+
+        // 1. Check & upload only missing SHA-256 assets to remote cache
+        if !rspec.assets_meta.is_empty() {
+            set_phase(
+                format!("仮想キュー ({}) へ素材を確認中...", rspec.node.name),
+                4,
+            );
+            let mut arr = Vec::with_capacity(rspec.assets_meta.len());
+            for a in &rspec.assets_meta {
+                let mut am = JsonValue::obj();
+                am.insert("id".into(), JsonValue::Str(a.id.clone()));
+                am.insert("ext".into(), JsonValue::Str(a.ext.clone()));
+                arr.push(JsonValue::from_obj(am));
+            }
+            let mut req_m = JsonValue::obj();
+            req_m.insert("assets".into(), JsonValue::Array(arr));
+            let check_url = format!("{}/api/remote/assets/check", base_url);
+            let missing: std::collections::HashSet<String> = match crate::remote::http_request_json(
+                "POST",
+                &check_url,
+                tok,
+                Some(&JsonValue::from_obj(req_m)),
+                Duration::from_secs(5),
+                Duration::from_secs(15),
+            ) {
+                Ok((200, val)) => val
+                    .get("missing")
+                    .and_then(JsonValue::as_array)
+                    .map(|a| a.iter().filter_map(JsonValue::as_str).map(ToString::to_string).collect())
+                    .unwrap_or_default(),
+                Ok((code, val)) => {
+                    fail_out(format!(
+                        "仮想キュー素材確認失敗 (HTTP {}): {}",
+                        code,
+                        val.get_str("error").unwrap_or("unknown")
+                    ));
+                    return;
+                }
+                Err(e) => {
+                    fail_out(format!("仮想キュー ({}) 接続エラー: {}", rspec.node.name, e));
+                    return;
+                }
+            };
+
+            let to_upload: Vec<&crate::remote::RemoteAssetRef> = rspec
+                .assets_meta
+                .iter()
+                .filter(|a| missing.contains(&a.id))
+                .collect();
+            for (idx, a) in to_upload.iter().enumerate() {
+                if task.cancel_file.is_file() {
+                    let _ = fs::remove_file(&task.cancel_file);
+                    self.finish_job(
+                        &task.store,
+                        &task.job_id,
+                        &task.project_id,
+                        &task.take_id,
+                        "cancelled",
+                        Some("ユーザーによりキャンセルされました".to_string()),
+                        t0.elapsed().as_secs_f64(),
+                        &task.cfg,
+                        &task.out_prefix,
+                    );
+                    return;
+                }
+                set_phase(
+                    format!("仮想キュー ({}) へ素材転送中 ({}/{})...", rspec.node.name, idx + 1, to_upload.len()),
+                    5,
+                );
+                let up_url = format!(
+                    "{}/api/remote/assets/{}?ext={}",
+                    base_url,
+                    a.id,
+                    crate::http::percent_encode_rfc5987(&a.ext)
+                );
+                match crate::remote::http_upload_file(
+                    &up_url,
+                    tok,
+                    &a.local_path,
+                    Duration::from_secs(5),
+                    Duration::from_secs(300),
+                ) {
+                    Ok((200 | 201, _)) => {
+                        self.push_log(
+                            &task.job_id,
+                            format!("[Remote:{}] Uploaded asset {}.{}", rspec.node.id, &a.id[..a.id.len().min(12)], a.ext),
+                            t0.elapsed().as_secs_f64(),
+                        );
+                    }
+                    Ok((code, val)) => {
+                        fail_out(format!(
+                            "素材転送失敗 (HTTP {}): {}",
+                            code,
+                            val.get_str("error").unwrap_or("unknown")
+                        ));
+                        return;
+                    }
+                    Err(e) => {
+                        fail_out(format!("素材転送エラー: {}", e));
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 2. Submit logical generation job to Remote Studio
+        let combined_prompt = fs::read_to_string(&rspec.prompt_file)
+            .unwrap_or_else(|_| rspec.take_snapshot.prompt.clone());
+        let neg_prompt = enhanced_neg
+            .or(rspec.take_snapshot.enhanced_negative_prompt.as_deref())
+            .unwrap_or(&rspec.take_snapshot.negative_prompt);
+        let spec_json = rspec.build_spec_json(&combined_prompt, neg_prompt, task.keep_model);
+
+        set_phase(format!("仮想キュー ({}) へジョブ送信中...", rspec.node.name), 6);
+        let submit_url = format!("{}/api/remote/jobs", base_url);
+        let remote_job_id = match crate::remote::http_request_json(
+            "POST",
+            &submit_url,
+            tok,
+            Some(&spec_json),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        ) {
+            Ok((200 | 202, val)) => {
+                if let Some(sum) = val.get_str("summary") {
+                    let mut guard = self.jobs.lock().unwrap();
+                    if let Some(job) = guard.get_mut(&task.job_id) {
+                        job.summary = format!("[{}] {}", rspec.node.name, sum);
+                    }
+                }
+                match val.get_str("job_id") {
+                    Some(id) if !id.is_empty() => id.to_string(),
+                    _ => {
+                        fail_out("仮想キューから job_id が返りませんでした".to_string());
+                        return;
+                    }
+                }
+            }
+            Ok((code, val)) => {
+                fail_out(format!(
+                    "仮想キュー投入失敗 (HTTP {}): {}",
+                    code,
+                    val.get_str("error").unwrap_or("unknown")
+                ));
+                return;
+            }
+            Err(e) => {
+                fail_out(format!("仮想キュー投入エラー: {}", e));
+                return;
+            }
+        };
+
+        self.push_log(
+            &task.job_id,
+            format!(
+                "[Remote:{}] Dispatched remote job {} (PCI {})",
+                rspec.node.id, remote_job_id, rspec.remote_pci_bus
+            ),
+            t0.elapsed().as_secs_f64(),
+        );
+
+        // 3. Poll progress & logs until remote job reaches terminal state
+        let mut log_offset: usize = 0;
+        let mut cancel_forwarded = false;
+        let mut consecutive_errs: usize = 0;
+        let mut final_status: String;
+        let mut final_err: Option<String>;
+        let mut remote_outputs: Vec<String> = Vec::new();
+
+        loop {
+            if !cancel_forwarded && task.cancel_file.is_file() {
+                cancel_forwarded = true;
+                let cancel_url = format!("{}/api/remote/jobs/{}/cancel", base_url, remote_job_id);
+                let _ = crate::remote::http_request_json(
+                    "POST",
+                    &cancel_url,
+                    tok,
+                    None,
+                    Duration::from_secs(3),
+                    Duration::from_secs(10),
+                );
+                self.push_log(
+                    &task.job_id,
+                    format!("[Remote:{}] キャンセル要求を送信しました...", rspec.node.id),
+                    t0.elapsed().as_secs_f64(),
+                );
+            }
+
+            let poll_url = format!(
+                "{}/api/remote/jobs/{}?log_offset={}",
+                base_url, remote_job_id, log_offset
+            );
+            match crate::remote::http_request_json(
+                "GET",
+                &poll_url,
+                tok,
+                None,
+                Duration::from_secs(3),
+                Duration::from_secs(15),
+            ) {
+                Ok((200, val)) => {
+                    consecutive_errs = 0;
+                    if let Some(logs) = val.get("logs").and_then(JsonValue::as_array) {
+                        for l in logs {
+                            if let Some(s) = l.as_str() {
+                                self.push_log(&task.job_id, s.to_string(), t0.elapsed().as_secs_f64());
+                            }
+                        }
+                    }
+                    if let Some(tot) = val.get_u64("total_logs") {
+                        log_offset = tot as usize;
+                    }
+                    let r_status = val.get_str("status").unwrap_or("running");
+                    let r_phase = val.get_str("phase").unwrap_or("");
+                    let r_pct = val.get_u64("progress_pct").unwrap_or(0) as u32;
+                    {
+                        let mut guard = self.jobs.lock().unwrap();
+                        if let Some(job) = guard.get_mut(&task.job_id) {
+                            job.elapsed_sec = t0.elapsed().as_secs_f64();
+                            if !r_phase.is_empty() && r_status != "done" {
+                                job.phase = format!("[{}] {}", rspec.node.name, r_phase);
+                            }
+                            if r_pct > 0 && r_status != "done" {
+                                job.progress_pct = job.progress_pct.max(r_pct.min(95));
+                            }
+                        }
+                    }
+                    if matches!(r_status, "done" | "failed" | "cancelled") {
+                        final_status = r_status.to_string();
+                        final_err = val.get_str("error").map(ToString::to_string);
+                        if let Some(outs) = val.get("outputs").and_then(JsonValue::as_array) {
+                            remote_outputs = outs
+                                .iter()
+                                .filter_map(JsonValue::as_str)
+                                .map(ToString::to_string)
+                                .collect();
+                        }
+                        break;
+                    }
+                }
+                Ok((code, val)) => {
+                    consecutive_errs += 1;
+                    if consecutive_errs >= 6 {
+                        final_status = "failed".to_string();
+                        final_err = Some(format!(
+                            "仮想キュー進捗取得失敗 (HTTP {}): {}",
+                            code,
+                            val.get_str("error").unwrap_or("unknown")
+                        ));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    consecutive_errs += 1;
+                    if consecutive_errs >= 6 {
+                        final_status = "failed".to_string();
+                        final_err = Some(format!("仮想キュー ({}) との通信が途絶えました: {}", rspec.node.name, e));
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+
+        // 4. Pull generated outputs back into Main Studio's project outputs directory
+        if final_status == "done" {
+            set_phase(format!("仮想キュー ({}) から生成結果を回収中...", rspec.node.name), 96);
+            let odir = task.out_prefix.parent().unwrap_or_else(|| Path::new("."));
+            let _ = fs::create_dir_all(odir);
+            let mut pull_err: Option<String> = None;
+            for kind in &remote_outputs {
+                let local_name = match kind.as_str() {
+                    "preview" => format!("{}_preview_8bit420.mp4", task.take_id),
+                    "master" => format!("{}_master_10bit444.mp4", task.take_id),
+                    "wav" => format!("{}.wav", task.take_id),
+                    _ => continue,
+                };
+                let dst = odir.join(&local_name);
+                let dl_url = format!("{}/api/remote/jobs/{}/outputs/{}", base_url, remote_job_id, kind);
+                match crate::remote::http_download_file(
+                    &dl_url,
+                    tok,
+                    &dst,
+                    Duration::from_secs(5),
+                    Duration::from_secs(300),
+                ) {
+                    Ok(200) => {
+                        self.push_log(
+                            &task.job_id,
+                            format!("[Remote:{}] Downloaded {}", rspec.node.id, local_name),
+                            t0.elapsed().as_secs_f64(),
+                        );
+                    }
+                    Ok(code) => {
+                        pull_err = Some(format!("生成結果 ({}) の回収失敗 (HTTP {})", kind, code));
+                        break;
+                    }
+                    Err(e) => {
+                        pull_err = Some(format!("生成結果 ({}) の回収エラー: {}", kind, e));
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = pull_err {
+                final_status = "failed".to_string();
+                final_err = Some(e);
+            }
+        }
+
+        // 5. Cleanup remote job scratch & update local worker_meta cache
+        let del_url = format!("{}/api/remote/jobs/{}", base_url, remote_job_id);
+        let _ = crate::remote::http_request_json(
+            "DELETE",
+            &del_url,
+            tok,
+            None,
+            Duration::from_secs(3),
+            Duration::from_secs(10),
+        );
+
+        {
+            let mut wm = lane.worker_meta.lock().unwrap();
+            if task.keep_model && final_status == "done" {
+                wm.alive = true;
+                wm.gpu_pci_bus = Some(lane.gpu_key.clone());
+                wm.loaded_model = Some(task.model_label.clone());
+            } else if !task.keep_model {
+                *wm = WorkerStatus::default();
+            }
+        }
+
+        let _ = fs::remove_file(&task.cancel_file);
+        self.finish_job(
+            &task.store,
+            &task.job_id,
+            &task.project_id,
+            &task.take_id,
+            &final_status,
+            final_err,
+            t0.elapsed().as_secs_f64(),
+            &task.cfg,
+            &task.out_prefix,
+        );
+    }
+
     pub fn workers_status_json(&self) -> JsonValue {
         let mut out = Vec::new();
         for lane in self.all_lanes() {
@@ -1787,7 +2258,17 @@ impl JobManager {
         q_nonempty || self.has_running_job_on_gpu(&key).is_some()
     }
 
-    pub fn unload_worker(&self, gpu_pci_bus: Option<&str>) -> Result<(bool, Vec<String>), String> {
+    pub fn has_active_jobs_for_node(&self, node_id: &str) -> bool {
+        let prefix = format!("{}@", node_id.trim().to_ascii_lowercase());
+        for lane in self.all_lanes() {
+            if lane.gpu_key.starts_with(&prefix) && self.has_active_jobs_on_gpu(&lane.gpu_key) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn unload_worker(&self, cfg: &AppConfig, gpu_pci_bus: Option<&str>) -> Result<(bool, Vec<String>), String> {
         if let Some(bus) = gpu_pci_bus.filter(|s| !s.trim().is_empty()) {
             let key = normalize_gpu_key(bus);
             if self.has_active_jobs_on_gpu(&key) {
@@ -1795,6 +2276,15 @@ impl JobManager {
                     "GPU PCI {} に実行中またはキュー待機中のジョブがあるためモデルを解放できません（先にキューを取り消してください）",
                     key
                 ));
+            }
+            if let Some((node_id, rbus)) = crate::remote::parse_remote_gpu_key(&key) {
+                let node = crate::remote::find_remote_node(cfg, &node_id)
+                    .ok_or_else(|| format!("仮想キュー '{}' が見つかりません", node_id))?;
+                let res = crate::remote::remote_unload_worker(&node, Some(&rbus))?;
+                if let Some(lane) = self.find_lane(&key) {
+                    *lane.worker_meta.lock().unwrap() = WorkerStatus::default();
+                }
+                return Ok(res);
             }
             let Some(lane) = self.find_lane(&key) else {
                 return Ok((false, Vec::new()));
@@ -1813,7 +2303,7 @@ impl JobManager {
             return Ok((false, Vec::new()));
         }
 
-        // Unload all idle workers across GPUs (skipping any GPU with running or queued jobs)
+        // Unload all idle workers across local + remote GPUs (skipping any GPU with running or queued jobs)
         let lanes = self.all_lanes();
         let mut unloaded_gpus = Vec::new();
         let mut busy_gpus = Vec::new();
@@ -1824,6 +2314,15 @@ impl JobManager {
             }
             if self.has_active_jobs_on_gpu(&lane.gpu_key) {
                 busy_gpus.push(lane.gpu_key.clone());
+                continue;
+            }
+            if let Some((node_id, rbus)) = crate::remote::parse_remote_gpu_key(&lane.gpu_key) {
+                if let Some(node) = crate::remote::find_remote_node(cfg, &node_id) {
+                    if let Ok((true, gpus)) = crate::remote::remote_unload_worker(&node, Some(&rbus)) {
+                        unloaded_gpus.extend(gpus);
+                    }
+                }
+                *lane.worker_meta.lock().unwrap() = WorkerStatus::default();
                 continue;
             }
             let old = lane.worker.lock().unwrap().take();
@@ -2098,8 +2597,10 @@ impl JobManager {
         cancel_file: PathBuf,
         keep_model: bool,
         pending_enhance: Option<PendingEnhance>,
+        remote: Option<crate::remote::RemoteDispatchSpec>,
     ) -> Result<(String, bool, usize), String> {
-        if !cfg.h3rust_exe.is_file() {
+        let is_remote = remote.is_some();
+        if !is_remote && !cfg.h3rust_exe.is_file() {
             return Err(format!(
                 "h3rust.exe が見つかりません: {}（.env の H3RUST_EXE を確認してください）",
                 cfg.h3rust_exe.display()
@@ -2125,18 +2626,16 @@ impl JobManager {
                     prompt_preview: meta.prompt_preview.clone(),
                     summary: meta.summary.clone(),
                     specs: meta.specs.clone(),
-                    gpu_pci_bus: if meta.gpu_pci_bus.trim().is_empty() {
-                        "auto".to_string()
-                    } else {
-                        meta.gpu_pci_bus.trim().to_ascii_uppercase()
-                    },
+                    gpu_pci_bus: gpu_key.clone(),
                     model_label: meta.model_label.clone(),
                     created_at: now_unix_secs(),
                     status: "queued".to_string(),
                     phase: if was_busy {
-                        format!("GPU PCI {} キュー待機中...", gpu_key)
+                        format!("GPU {} キュー待機中...", gpu_key)
                     } else if has_enhance {
                         "✨ プロンプト強化中...".to_string()
+                    } else if is_remote {
+                        "仮想キューへ送信準備中...".to_string()
                     } else if keep_model {
                         "常駐ワーカーへジョブ送信中...".to_string()
                     } else {
@@ -2146,6 +2645,8 @@ impl JobManager {
                     elapsed_sec: 0.0,
                     logs: if has_enhance {
                         vec!["[Enhancer] プロンプト強化をキュー先頭で実行予定...".to_string()]
+                    } else if let Some(ref r) = remote {
+                        vec![format!("[Remote:{}] 仮想キュー ({}) PCI {} へ投入", r.node.id, r.node.name, r.remote_pci_bus)]
                     } else {
                         vec![format!("> {} {}", cfg.h3rust_exe.display(), args.join(" "))]
                     },
@@ -2155,6 +2656,7 @@ impl JobManager {
             );
         }
 
+        let is_inbound_remote = project_id == "__remote__";
         let queue_pos = {
             let mut q = lane.queue.lock().unwrap();
             q.push_back(QueuedTask {
@@ -2170,6 +2672,8 @@ impl JobManager {
                 model_label: meta.model_label,
                 keep_model,
                 pending_enhance,
+                remote,
+                is_inbound_remote,
             });
             let pos = q.len();
             lane.queue_cv.notify_one();
@@ -2177,6 +2681,57 @@ impl JobManager {
         };
 
         Ok((job_id, was_busy, queue_pos))
+    }
+
+    pub fn get_job_take_id(&self, job_id: &str) -> Option<String> {
+        let guard = self.jobs.lock().unwrap();
+        guard.get(job_id).map(|j| j.take_id.clone())
+    }
+
+    pub fn get_remote_job_status_json(
+        &self,
+        job_id: &str,
+        log_offset: usize,
+        job_dir: &Path,
+    ) -> Option<JsonValue> {
+        let guard = self.jobs.lock().unwrap();
+        let j = guard.get(job_id)?;
+        let mut m = JsonValue::obj();
+        m.insert("job_id".into(), JsonValue::Str(j.job_id.clone()));
+        m.insert("status".into(), JsonValue::Str(j.status.clone()));
+        m.insert("phase".into(), JsonValue::Str(j.phase.clone()));
+        m.insert("progress_pct".into(), JsonValue::Number(j.progress_pct as f64));
+        m.insert("elapsed_sec".into(), JsonValue::Number((j.elapsed_sec * 10.0).round() / 10.0));
+        m.insert(
+            "error".into(),
+            j.error.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        let total = j.logs.len();
+        let slice = if log_offset < total {
+            &j.logs[log_offset..]
+        } else {
+            &[]
+        };
+        m.insert(
+            "logs".into(),
+            JsonValue::Array(slice.iter().cloned().map(JsonValue::Str).collect()),
+        );
+        m.insert("total_logs".into(), JsonValue::Number(total as f64));
+
+        let mut outs = Vec::new();
+        if j.status == "done" {
+            if job_dir.join(format!("{}_preview_8bit420.mp4", j.take_id)).is_file() {
+                outs.push(JsonValue::Str("preview".to_string()));
+            }
+            if job_dir.join(format!("{}_master_10bit444.mp4", j.take_id)).is_file() {
+                outs.push(JsonValue::Str("master".to_string()));
+            }
+            if job_dir.join(format!("{}.wav", j.take_id)).is_file() {
+                outs.push(JsonValue::Str("wav".to_string()));
+            }
+        }
+        m.insert("outputs".into(), JsonValue::Array(outs));
+        Some(JsonValue::from_obj(m))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2426,8 +2981,9 @@ impl JobManager {
         let has_master = odir.join(&master_name).is_file();
         let has_wav = odir.join(&wav_name).is_file();
 
+        let is_inbound_remote = project_id == "__remote__";
         let mut has_thumb = false;
-        if status == "done" {
+        if !is_inbound_remote && status == "done" {
             let thumb_src = if has_preview {
                 Some(odir.join(&preview_name))
             } else if has_master {
@@ -2443,37 +2999,39 @@ impl JobManager {
             }
         }
 
-        // Update persisted ProjectData
-        if let Ok(st) = store.lock() {
-            if let Ok(mut proj) = st.load_project(project_id) {
-                let mut target_cut_id = String::new();
-                for t in &mut proj.takes {
-                    if t.id == take_id {
-                        t.status = status.to_string();
-                        t.elapsed_sec = (elapsed * 10.0).round() / 10.0;
-                        t.error = error.clone();
-                        if has_preview {
-                            t.video_preview = Some(preview_name.clone());
+        // Update persisted ProjectData (skip for inbound remote scratch jobs)
+        if !is_inbound_remote {
+            if let Ok(st) = store.lock() {
+                if let Ok(mut proj) = st.load_project(project_id) {
+                    let mut target_cut_id = String::new();
+                    for t in &mut proj.takes {
+                        if t.id == take_id {
+                            t.status = status.to_string();
+                            t.elapsed_sec = (elapsed * 10.0).round() / 10.0;
+                            t.error = error.clone();
+                            if has_preview {
+                                t.video_preview = Some(preview_name.clone());
+                            }
+                            if has_master {
+                                t.video_master = Some(master_name.clone());
+                            }
+                            if has_wav {
+                                t.audio_wav = Some(wav_name.clone());
+                            }
+                            if has_thumb {
+                                t.thumb = Some(thumb_name.clone());
+                            }
+                            target_cut_id = t.cut_id.clone();
+                            break;
                         }
-                        if has_master {
-                            t.video_master = Some(master_name.clone());
-                        }
-                        if has_wav {
-                            t.audio_wav = Some(wav_name.clone());
-                        }
-                        if has_thumb {
-                            t.thumb = Some(thumb_name.clone());
-                        }
-                        target_cut_id = t.cut_id.clone();
-                        break;
                     }
-                }
-                if status == "done" && !target_cut_id.is_empty() {
-                    if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == target_cut_id) {
-                        cut.active_take_id = Some(take_id.to_string());
+                    if status == "done" && !target_cut_id.is_empty() {
+                        if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == target_cut_id) {
+                            cut.active_take_id = Some(take_id.to_string());
+                        }
                     }
+                    let _ = st.save_project(&proj);
                 }
-                let _ = st.save_project(&proj);
             }
         }
 

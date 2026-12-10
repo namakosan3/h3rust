@@ -346,8 +346,13 @@ function populateSystemUI() {
 }
 
 function normalizeGpuKey(bus) {
-  const s = String(bus || "").trim().toUpperCase();
-  return s || "auto";
+  const raw = String(bus || "").trim();
+  if (!raw) return "auto";
+  const at = raw.indexOf("@");
+  if (at > 0) {
+    return `${raw.slice(0, at).trim().toLowerCase()}@${raw.slice(at + 1).trim().toUpperCase()}`;
+  }
+  return raw.toUpperCase();
 }
 
 function formatGpuBusLabel(bus) {
@@ -357,6 +362,11 @@ function formatGpuBusLabel(bus) {
     state.system && Array.isArray(state.system.gpus)
       ? state.system.gpus.find((g) => normalizeGpuKey(g.pci_bus) === key)
       : null;
+  if (found && found.is_remote) {
+    const nlabel = found.remote_node_name || found.remote_node_id || "Remote";
+    const rbus = found.remote_pci_bus || key;
+    return `[${nlabel}] ${shortGpuName(found.name || "GPU")} (PCI ${rbus})`;
+  }
   if (found && found.name) {
     return `${shortGpuName(found.name)} (PCI ${key})`;
   }
@@ -645,14 +655,24 @@ function renderGpuSelect(gpus) {
   for (const g of gpus) {
     const opt = document.createElement("option");
     opt.value = g.pci_bus;
-    opt.textContent = t("gpu_opt_fmt", {
-      bus: g.pci_bus,
-      name: g.name,
-      free: g.free_gib,
-      total: g.total_gib,
-    });
+    if (g.is_remote) {
+      opt.textContent = t("gpu_remote_opt_fmt", {
+        node: g.remote_node_name || g.remote_node_id || "Remote",
+        bus: g.remote_pci_bus || g.pci_bus,
+        name: g.name,
+        free: g.free_gib,
+        total: g.total_gib,
+      });
+    } else {
+      opt.textContent = t("gpu_opt_fmt", {
+        bus: g.pci_bus,
+        name: g.name,
+        free: g.free_gib,
+        total: g.total_gib,
+      });
+    }
     sel.appendChild(opt);
-    if (!defaultBus && (g.util_pct === 0 || g.util_pct === null) && g.free_gib >= 14.0) {
+    if (!defaultBus && !g.is_remote && (g.util_pct === 0 || g.util_pct === null) && g.free_gib >= 14.0) {
       defaultBus = g.pci_bus;
     }
   }
@@ -4040,6 +4060,152 @@ function bindEvents() {
   const closeEnh = () => $("enhancerModal").classList.add("hidden");
   $("btnEnhancerSettings").addEventListener("click", openEnhModal);
   $("enhancerStatus").addEventListener("click", openEnhModal);
+
+  const renderVqList = (nodes) => {
+    const el = $("vqList");
+    if (!el) return;
+    el.innerHTML = "";
+    if (!nodes || !nodes.length) {
+      const p = document.createElement("div");
+      p.className = "hint";
+      p.textContent = t("vq_empty");
+      el.appendChild(p);
+      return;
+    }
+    for (const n of nodes) {
+      const row = document.createElement("div");
+      row.style.cssText =
+        "border:1px solid var(--border);border-radius:8px;padding:8px 10px;display:flex;justify-content:space-between;align-items:center;gap:8px;background:rgba(255,255,255,0.02);";
+      const left = document.createElement("div");
+      left.style.cssText = "min-width:0;flex:1;";
+      const badgeColor = n.online ? "#22c55e" : "#ef4444";
+      const badgeTxt = n.online ? t("vq_online") : t("vq_offline");
+      const gpuSummary = Array.isArray(n.gpus) && n.gpus.length
+        ? n.gpus.map((g) => `${g.pci_bus} (${shortGpuName(g.name || "GPU")})`).join(", ")
+        : n.error || "-";
+      left.innerHTML = `
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong>${escapeHtml(n.name || n.id)}</strong>
+          <span class="badge badge-muted">${escapeHtml(n.id)}</span>
+          <span style="font-size:11px;font-weight:600;color:${badgeColor};">● ${escapeHtml(badgeTxt)}</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all;">${escapeHtml(n.url)}${n.gpu_pci_bus ? ` (PCI ${escapeHtml(n.gpu_pci_bus)})` : ""}</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:2px;">${escapeHtml(gpuSummary)}</div>
+      `;
+      const right = document.createElement("div");
+      right.style.cssText = "display:flex;gap:6px;flex-shrink:0;";
+      const btnProbe = document.createElement("button");
+      btnProbe.type = "button";
+      btnProbe.className = "btn btn-xs";
+      btnProbe.textContent = t("vq_probe_btn");
+      btnProbe.addEventListener("click", async () => {
+        $("vqStatusMsg").textContent = `${n.name || n.id} へ接続確認中...`;
+        try {
+          const p = await api(`/api/remote-nodes/${encodeURIComponent(n.id)}/probe`, { method: "POST" });
+          $("vqStatusMsg").textContent = p.online
+            ? `${n.name || n.id}: OK (${(p.gpus || []).length} GPU)`
+            : `${n.name || n.id}: ${p.error || "offline"}`;
+          await refreshVqModalAndGpus();
+        } catch (err) {
+          $("vqStatusMsg").textContent = String(err.message || err);
+        }
+      });
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "btn btn-xs btn-danger";
+      btnDel.textContent = t("vq_del_btn");
+      btnDel.addEventListener("click", async () => {
+        try {
+          const res = await api(`/api/remote-nodes/${encodeURIComponent(n.id)}`, { method: "DELETE" });
+          if (res.gpus && state.system) {
+            state.system.gpus = res.gpus;
+            renderGpuSelect(res.gpus);
+          }
+          $("vqStatusMsg").textContent = `仮想キュー '${n.id}' を削除しました。`;
+          await refreshVqModalAndGpus();
+        } catch (err) {
+          $("vqStatusMsg").textContent = String(err.message || err);
+        }
+      });
+      right.appendChild(btnProbe);
+      right.appendChild(btnDel);
+      row.appendChild(left);
+      row.appendChild(right);
+      el.appendChild(row);
+    }
+  };
+
+  const refreshVqModalAndGpus = async () => {
+    try {
+      const data = await api("/api/remote-nodes?check=1");
+      renderVqList(data.nodes || []);
+      const g = await api("/api/gpus");
+      if (state.system) state.system.gpus = g.gpus || [];
+      renderGpuSelect(g.gpus || []);
+    } catch (err) {
+      $("vqStatusMsg").textContent = String(err.message || err);
+    }
+  };
+
+  const openVqModal = async () => {
+    $("vqStatusMsg").textContent = "";
+    $("virtualQueueModal").classList.remove("hidden");
+    await refreshVqModalAndGpus();
+  };
+  const closeVqModal = () => $("virtualQueueModal").classList.add("hidden");
+  if ($("btnVirtualQueues")) $("btnVirtualQueues").addEventListener("click", openVqModal);
+  if ($("btnCloseVqModal")) $("btnCloseVqModal").addEventListener("click", closeVqModal);
+  if ($("virtualQueueModal")) {
+    $("virtualQueueModal").addEventListener("click", (e) => {
+      if (e.target === $("virtualQueueModal")) closeVqModal();
+    });
+  }
+  if ($("btnVqRefresh")) $("btnVqRefresh").addEventListener("click", refreshVqModalAndGpus);
+  if ($("btnVqSave")) {
+    $("btnVqSave").addEventListener("click", async () => {
+      const id = ($("vqIdInput").value || "").trim();
+      const name = ($("vqNameInput").value || "").trim();
+      const url = ($("vqUrlInput").value || "").trim();
+      const gpu_pci_bus = ($("vqBusInput").value || "").trim();
+      const token = ($("vqTokenInput").value || "").trim();
+      if (!id || !url) {
+        $("vqStatusMsg").textContent = "ID と URL を入力してください。";
+        return;
+      }
+      $("vqStatusMsg").textContent = "登録・接続テスト中...";
+      try {
+        const res = await api("/api/remote-nodes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id,
+            name: name || id,
+            url,
+            gpu_pci_bus: gpu_pci_bus || null,
+            token: token || undefined,
+            enabled: true,
+            test_connection: true,
+          }),
+        });
+        if (res.gpus && state.system) {
+          state.system.gpus = res.gpus;
+          renderGpuSelect(res.gpus);
+        }
+        const n = res.node || {};
+        $("vqStatusMsg").textContent = n.online
+          ? `登録完了: ${n.name || n.id} (${(n.gpus || []).length} GPU 検出)`
+          : `登録完了（現在オフライン: ${n.error || "接続不可"}）`;
+        $("vqIdInput").value = "";
+        $("vqNameInput").value = "";
+        $("vqUrlInput").value = "";
+        $("vqBusInput").value = "";
+        $("vqTokenInput").value = "";
+        await refreshVqModalAndGpus();
+      } catch (err) {
+        $("vqStatusMsg").textContent = String(err.message || err);
+      }
+    });
+  }
   $("btnCloseEnhModal").addEventListener("click", closeEnh);
   $("enhancerModal").addEventListener("click", (e) => {
     if (e.target === $("enhancerModal")) closeEnh();

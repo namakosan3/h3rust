@@ -23,6 +23,9 @@ pub struct AppConfig {
     pub enhancer_model: String,
     pub enhancer_api_key: String,
     pub enhancer_vision: bool,
+    pub remote_allow: bool,
+    pub remote_token: String,
+    pub remote_nodes_env: String,
 }
 
 fn parse_dotenv(path: &Path) -> HashMap<String, String> {
@@ -186,6 +189,11 @@ impl AppConfig {
         let enhancer_vision = get_val(&["ENHANCER_VISION"])
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false);
+        let remote_allow = get_val(&["H3RUST_REMOTE_ALLOW"])
+            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
+        let remote_token = get_val(&["H3RUST_REMOTE_TOKEN"]).unwrap_or_default();
+        let remote_nodes_env = get_val(&["H3RUST_REMOTE_NODES"]).unwrap_or_default();
 
         Self {
             host,
@@ -204,6 +212,9 @@ impl AppConfig {
             enhancer_model,
             enhancer_api_key,
             enhancer_vision,
+            remote_allow,
+            remote_token,
+            remote_nodes_env,
         }
     }
 }

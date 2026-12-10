@@ -20,8 +20,9 @@
 
 ## 2. 基本操作手順
 
-1. **GPU・モデル維持・エンハンサーの確認**
-   - `list_gpus` で利用可能な GPU 一覧（`pci_bus`, 空き VRAM, ロード状態）を確認します。
+1. **GPU・仮想キュー・モデル維持・エンハンサーの確認**
+   - 他の PC 上の h3rust Studio を使う場合は、`register_virtual_queue` で仮想キューを登録し、`list_virtual_queues` で接続状態を確認します。
+   - `list_gpus` で利用可能な GPU 一覧（ローカル GPU および仮想キュー GPU の `pci_bus`, 空き VRAM, ロード状態）を確認します。
    - `configure_runtime` で使用する `gpu_pci_bus`、`keep_model`、必要に応じて `rdna4_fast_mode`（AMD RDNA4 GPU 向け）を設定します。
    - プロンプト強化を使う場合は `get_enhancer_status` で接続状態（`connected`）を確認します。
 2. **プロジェクトとカットの準備**
@@ -43,12 +44,15 @@
 
 ## 3. ツール一覧
 
-### 3-1. GPU・モデル維持・エンハンサー
+### 3-1. GPU・仮想キュー・モデル維持・エンハンサー
 
 | ツール名 | 用途 | 主なパラメーター |
 |---|---|---|
-| `list_gpus` | 利用可能な GPU 一覧、選択中 GPU、`keep_model`、`rdna4_fast_mode`、モデルロード状態を取得 | なし |
+| `list_gpus` | 利用可能なローカル／仮想キュー GPU 一覧、選択中 GPU、`keep_model`、`rdna4_fast_mode`、モデルロード状態を取得 | なし |
 | `configure_runtime` | 使用 GPU 選択、`keep_model` / `rdna4_fast_mode` 設定、モデルの即時解放を実行 | `gpu_pci_bus`, `keep_model`, `rdna4_fast_mode`, `unload_now`, `unload_all` |
+| `list_virtual_queues` | 登録済み仮想キュー（別 PC の h3rust Studio）一覧と接続状態・利用可能 GPU を取得 | `check_connection` (既定 `true`) |
+| `register_virtual_queue` | 別 PC の h3rust Studio を仮想キューとして登録／更新 | `id` (必須), `url` (必須), `name`, `gpu_pci_bus`, `token`, `enabled`, `test_connection` (既定 `true`) |
+| `remove_virtual_queue` | 仮想キューの登録を削除（実行中・待機中ジョブがある場合は不可） | `id` (必須) |
 | `get_enhancer_status` | プロンプトエンハンサーの設定内容と接続可否（`connected`）を確認 | `check_connection` (既定 `true`) |
 | `enhance_prompt` | プロンプト（およびネガティブ）を事前強化 | `project_id`, `cut_id`, `prompt`, `negative_prompt`, `system_prompt`, `enhance_style`, `apply_to_cut` |
 
@@ -56,6 +60,7 @@
 - `keep_model: true` の場合、別 GPU へ切り替えても他 GPU のモデルは解放されず、`keep_model: false` または `unload_now: true` の明示指定時に解放されます。
 - 対象 GPU に実行中またはキュー待機中のジョブが残っている間は、その GPU の `keep_model` 解除およびモデル解放はできません（先に `cancel_generation` でキューを取り消してください）。
 - `rdna4_fast_mode: true` を指定すると、AMD RDNA4 GPU 利用時に追加の高速化オプションを有効にします（既定 `false`、非対象 GPU では無視されます）。
+- 仮想キューを登録すると、その GPU は `id@PCI` 形式（例: `pc-5070ti@01`）の `gpu_pci_bus` として `list_gpus` に表示され、ローカル GPU と同様に `configure_runtime` や `generate_video` で指定できます（素材と生成結果は呼び出し元 Studio 側で一元管理されます）。
 
 ### 3-2. プロジェクト・カット管理
 

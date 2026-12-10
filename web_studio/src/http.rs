@@ -106,11 +106,10 @@ pub fn read_request_with_spool_dir(
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
 
-    // Stream large project restore uploads directly to a temporary file (O(1) RAM, up to 64 GiB)
-    let spool_to_file = method == "POST"
-        && path.starts_with("/api/projects/")
-        && path.ends_with("/restore")
-        && spool_dir.is_some();
+    // Stream large project restore and remote asset uploads directly to a temporary file (O(1) RAM)
+    let spool_to_file = spool_dir.is_some()
+        && ((method == "POST" && path.starts_with("/api/projects/") && path.ends_with("/restore"))
+            || (method == "PUT" && path.starts_with("/api/remote/assets/")));
 
     if spool_to_file {
         let dir = spool_dir.unwrap().join("_tmp_uploads");

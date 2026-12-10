@@ -5,6 +5,7 @@ mod http;
 mod json;
 mod mcp;
 mod media;
+mod remote;
 mod sha256;
 mod store;
 mod zip_io;
@@ -45,6 +46,7 @@ fn main() {
     if recovered > 0 {
         println!("[Startup] Recovered {} interrupted running/queued take(s) -> cancelled", recovered);
     }
+    remote::cleanup_stale_remote_jobs(&cfg);
     let state = Arc::new(AppState {
         cfg: Arc::clone(&cfg),
         store: Arc::new(Mutex::new(store)),
@@ -188,7 +190,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 .as_ref()
                 .and_then(|b| b.get_str("gpu_pci_bus"))
                 .filter(|s| !s.trim().is_empty());
-            match state.jobs.unload_worker(target_gpu) {
+            match state.jobs.unload_worker(&state.cfg, target_gpu) {
                 Ok((unloaded, unloaded_gpus)) => {
                     let gpus = detect_gpus(&state.cfg);
                     let was_gpu = unloaded_gpus.first().cloned();
@@ -273,6 +275,22 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
             Err(e) => send_error(&mut stream, 404, &e),
         },
+        // Virtual Queue / Remote Node management API (Main Studio)
+        ("GET", ["api", "remote-nodes"]) => handle_list_remote_nodes(&mut stream, &req, &state),
+        ("POST", ["api", "remote-nodes"]) => handle_upsert_remote_node(&mut stream, &req, &state),
+        ("DELETE", ["api", "remote-nodes", nid]) => handle_delete_remote_node(&mut stream, nid, &state),
+        ("POST", ["api", "remote-nodes", nid, "probe"]) => handle_probe_remote_node(&mut stream, nid, &state),
+        // Inbound Remote Execution API (Remote Studio worker endpoints)
+        ("GET", ["api", "remote", "info"]) => handle_remote_info(&mut stream, &req, &state),
+        ("POST", ["api", "remote", "preview-plan"]) => handle_remote_preview_plan(&mut stream, &req, &state),
+        ("POST", ["api", "remote", "assets", "check"]) => handle_remote_assets_check(&mut stream, &req, &state),
+        ("PUT", ["api", "remote", "assets", sha]) => handle_remote_asset_upload(&mut stream, sha, &req, &state),
+        ("POST", ["api", "remote", "jobs"]) => handle_remote_submit_job(&mut stream, &req, &state),
+        ("GET", ["api", "remote", "jobs", rjid]) => handle_remote_get_job(&mut stream, rjid, &req, &state),
+        ("POST", ["api", "remote", "jobs", rjid, "cancel"]) => handle_remote_cancel_job(&mut stream, rjid, &req, &state),
+        ("GET", ["api", "remote", "jobs", rjid, "outputs", kind]) => handle_remote_get_output(&mut stream, rjid, kind, &req, &state),
+        ("DELETE", ["api", "remote", "jobs", rjid]) => handle_remote_delete_job(&mut stream, rjid, &req, &state),
+        ("POST", ["api", "remote", "worker", "unload"]) => handle_remote_unload_worker(&mut stream, &req, &state),
         _ => send_error(&mut stream, 404, "unknown api endpoint"),
     }
 }
@@ -315,6 +333,15 @@ fn handle_system(stream: &mut TcpStream, state: &AppState) {
             .unwrap_or(JsonValue::Null),
     );
     m.insert("gpus".into(), JsonValue::Array(gpus.iter().map(|g| g.to_json()).collect()));
+    m.insert(
+        "remote_nodes".into(),
+        JsonValue::Array(
+            remote::load_remote_nodes(&state.cfg)
+                .iter()
+                .map(remote::RemoteNodeConfig::to_public_json)
+                .collect(),
+        ),
+    );
     m.insert("models".into(), inv.to_json());
     m.insert("system_prompts".into(), system_prompt_presets_json());
     m.insert("enhancer".into(), EnhancerConfig::load(&state.cfg).to_public_json());
@@ -779,6 +806,37 @@ fn handle_preview_plan(stream: &mut TcpStream, pid: &str, req: &HttpRequest, sta
     };
     let take = build_take_from_body(&body, &dummy_cut);
     let rdna4_fast_mode = body.get_bool("rdna4_fast_mode").unwrap_or(false);
+
+    if let Some((node_id, remote_bus)) = remote::parse_remote_gpu_key(&take.gpu_pci_bus) {
+        let Some(node) = remote::find_remote_node(&state.cfg, &node_id) else {
+            send_error(stream, 404, &format!("仮想キュー '{}' が見つかりません", node_id));
+            return;
+        };
+        let assets_meta = remote::collect_take_asset_refs(&proj, &st, &take.assets);
+        let rspec = remote::RemoteDispatchSpec {
+            node: node.clone(),
+            remote_pci_bus: remote_bus,
+            gpu_name: take.gpu_name.clone(),
+            rdna4_fast_mode,
+            take_snapshot: take.clone(),
+            prompt_file: PathBuf::from("prompt.txt"),
+            assets_meta,
+        };
+        let payload = rspec.build_spec_json(&take.prompt, &take.negative_prompt, false);
+        match remote::remote_preview_plan(&node, &payload) {
+            Ok(mut val) => {
+                if let JsonValue::Object(ref mut obj) = val {
+                    if let Some(s) = obj.get("summary").and_then(JsonValue::as_str).map(ToString::to_string) {
+                        obj.insert("summary".into(), JsonValue::Str(format!("[{}] {}", node.name, s)));
+                    }
+                }
+                send_json(stream, 200, &val);
+            }
+            Err(e) => send_error(stream, 502, &format!("仮想キュー ({}) プラン取得失敗: {}", node.name, e)),
+        }
+        return;
+    }
+
     let plan = match resolve_generation_plan(
         &state.cfg,
         &inv,
@@ -827,7 +885,7 @@ pub(crate) fn submit_generation_job(
     let will_queue = state.jobs.has_active_jobs_on_gpu(gpu_req);
 
     let inv = ModelInventory::scan(&state.cfg);
-    let (take, plan, out_prefix, cancel_file, pending_enhance) = {
+    let (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec) = {
         let st = state.store.lock().unwrap();
         let mut proj = st.load_project(pid).map_err(|e| (404, e))?;
 
@@ -996,18 +1054,67 @@ pub(crate) fn submit_generation_job(
         let cancel_file = odir.join(format!("{}.cancel", take.id));
 
         let rdna4_fast_mode = body.get_bool("rdna4_fast_mode").unwrap_or(false);
-        let plan = resolve_generation_plan(
-            &state.cfg,
-            &inv,
-            &proj,
-            &st,
-            &take,
-            &prompt_file,
-            &out_prefix,
-            &cancel_file,
-            rdna4_fast_mode,
-        )
-        .map_err(|e| (400, e))?;
+        let (plan, remote_spec) = if let Some((node_id, remote_bus)) = remote::parse_remote_gpu_key(&take.gpu_pci_bus) {
+            let node = remote::find_remote_node(&state.cfg, &node_id)
+                .ok_or_else(|| (404u16, format!("仮想キュー '{}' が見つかりません", node_id)))?;
+            if !node.enabled {
+                return Err((400, format!("仮想キュー '{}' は無効化されています", node.name)));
+            }
+            let assets_meta = remote::collect_take_asset_refs(&proj, &st, &take.assets);
+            let rspec = remote::RemoteDispatchSpec {
+                node: node.clone(),
+                remote_pci_bus: remote_bus,
+                gpu_name: take.gpu_name.clone(),
+                rdna4_fast_mode,
+                take_snapshot: take.clone(),
+                prompt_file: prompt_file.clone(),
+                assets_meta,
+            };
+            let neg_for_preview = take
+                .enhanced_negative_prompt
+                .as_deref()
+                .unwrap_or(&take.negative_prompt);
+            let preview_payload = rspec.build_spec_json(&combined_prompt, neg_for_preview, false);
+            let rval = remote::remote_preview_plan(&node, &preview_payload)
+                .map_err(|e| (502u16, format!("仮想キュー ({}) に接続できません: {}", node.name, e)))?;
+            let model = rval.get_str("model").unwrap_or("ref2va").to_string();
+            let lora = rval.get_str("lora").unwrap_or("").to_string();
+            let fl2va_mode = rval.get_bool("fl2va_mode").unwrap_or(false);
+            let summary = format!(
+                "[{}] {}",
+                node.name,
+                rval.get_str("summary").unwrap_or("リモート生成")
+            );
+            let warning = rval.get_str("warning").map(ToString::to_string);
+            let manual_params = rval
+                .get("manual_params")
+                .cloned()
+                .unwrap_or_else(|| JsonValue::from_obj(JsonValue::obj()));
+            let rplan = engine::ResolvedPlan {
+                args: Vec::new(),
+                model,
+                lora,
+                fl2va_mode,
+                summary,
+                warning,
+                manual_params,
+            };
+            (rplan, Some(rspec))
+        } else {
+            let p = resolve_generation_plan(
+                &state.cfg,
+                &inv,
+                &proj,
+                &st,
+                &take,
+                &prompt_file,
+                &out_prefix,
+                &cancel_file,
+                rdna4_fast_mode,
+            )
+            .map_err(|e| (400, e))?;
+            (p, None)
+        };
 
         take.status = if will_queue {
             "queued".to_string()
@@ -1026,7 +1133,7 @@ pub(crate) fn submit_generation_job(
             prompt_file,
             take_snapshot: take.clone(),
         });
-        (take, plan, out_prefix, cancel_file, pending_enhance)
+        (take, plan, out_prefix, cancel_file, pending_enhance, remote_spec)
     };
 
     let keep_model = body.get_bool("keep_model").unwrap_or(false);
@@ -1072,6 +1179,7 @@ pub(crate) fn submit_generation_job(
         cancel_file,
         keep_model,
         pending_enhance,
+        remote_spec,
     ) {
         Ok((job_id, queued, queue_position)) => Ok((
             job_id,
@@ -2059,4 +2167,476 @@ fn handle_restore_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, 
     m.insert("extracted_files".into(), JsonValue::Number(extracted_files as f64));
     m.insert("extracted_bytes".into(), JsonValue::Number(extracted_bytes as f64));
     send_json(stream, 200, &JsonValue::from_obj(m));
+}
+
+// ============================================================================
+// Virtual Queue / Remote Node Management Handlers (Main Studio)
+// ============================================================================
+
+fn handle_list_remote_nodes(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) {
+    let check = req
+        .query
+        .get("check")
+        .map(|v| !matches!(v.as_str(), "0" | "false"))
+        .unwrap_or(true);
+    let mut m = JsonValue::obj();
+    if check {
+        let probes = remote::probe_all_remote_nodes(&state.cfg, true, 1500);
+        m.insert(
+            "nodes".into(),
+            JsonValue::Array(probes.iter().map(remote::NodeProbeResult::to_json).collect()),
+        );
+    } else {
+        let nodes = remote::load_remote_nodes(&state.cfg);
+        m.insert(
+            "nodes".into(),
+            JsonValue::Array(nodes.iter().map(remote::RemoteNodeConfig::to_public_json).collect()),
+        );
+    }
+    send_json(stream, 200, &JsonValue::from_obj(m));
+}
+
+fn handle_upsert_remote_node(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) {
+    let body = match parse_body_json(req) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let Some(id) = body.get_str("id").filter(|s| !s.trim().is_empty()) else {
+        send_error(stream, 400, "id is required");
+        return;
+    };
+    let Some(url) = body.get_str("url").filter(|s| !s.trim().is_empty()) else {
+        send_error(stream, 400, "url is required");
+        return;
+    };
+    let name = body.get_str("name");
+    let token = body.get_str("token");
+    let gpu_pci_bus = body.get("gpu_pci_bus").and_then(|v| match v {
+        JsonValue::Null => Some(""),
+        JsonValue::Str(s) => Some(s.as_str()),
+        _ => None,
+    });
+    let enabled = body.get_bool("enabled");
+    let test_conn = body.get_bool("test_connection").unwrap_or(true);
+
+    let saved = match remote::upsert_remote_node(&state.cfg, id, name, url, token, gpu_pci_bus, enabled) {
+        Ok(n) => n,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+
+    let probe = if test_conn && saved.enabled {
+        Some(remote::probe_remote_node(&saved, 2500))
+    } else {
+        None
+    };
+    let gpus = detect_gpus(&state.cfg);
+
+    let mut m = JsonValue::obj();
+    m.insert("ok".into(), JsonValue::Bool(true));
+    m.insert(
+        "node".into(),
+        probe
+            .as_ref()
+            .map(remote::NodeProbeResult::to_json)
+            .unwrap_or_else(|| saved.to_public_json()),
+    );
+    m.insert("gpus".into(), JsonValue::Array(gpus.iter().map(|g| g.to_json()).collect()));
+    send_json(stream, 200, &JsonValue::from_obj(m));
+}
+
+fn handle_delete_remote_node(stream: &mut TcpStream, nid: &str, state: &AppState) {
+    if state.jobs.has_active_jobs_for_node(nid) {
+        send_error(
+            stream,
+            409,
+            "この仮想キューに実行中または待機中のジョブがあるため削除できません（先にキャンセルしてください）",
+        );
+        return;
+    }
+    match remote::delete_remote_node(&state.cfg, nid) {
+        Ok(true) => {
+            let gpus = detect_gpus(&state.cfg);
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("gpus".into(), JsonValue::Array(gpus.iter().map(|g| g.to_json()).collect()));
+            send_json(stream, 200, &JsonValue::from_obj(m));
+        }
+        Ok(false) => send_error(stream, 404, "virtual queue not found"),
+        Err(e) => send_error(stream, 400, &e),
+    }
+}
+
+fn handle_probe_remote_node(stream: &mut TcpStream, nid: &str, state: &AppState) {
+    let Some(node) = remote::find_remote_node(&state.cfg, nid) else {
+        send_error(stream, 404, "virtual queue not found");
+        return;
+    };
+    let probe = remote::probe_remote_node(&node, 2500);
+    send_json(stream, 200, &probe.to_json());
+}
+
+// ============================================================================
+// Inbound Remote Execution Handlers (Remote Studio worker endpoints)
+// ============================================================================
+
+fn handle_remote_info(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) {
+    if let Err((code, msg)) = remote::check_remote_auth(req, &state.cfg) {
+        send_error(stream, code, &msg);
+        return;
+    }
+    let val = remote::build_remote_info_json(&state.cfg, &state.jobs);
+    send_json(stream, 200, &val);
+}
+
+fn handle_remote_preview_plan(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) {
+    if let Err((code, msg)) = remote::check_remote_auth(req, &state.cfg) {
+        send_error(stream, code, &msg);
+        return;
+    }
+    let body = match parse_body_json(req) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let (proj, synth_store, take, _) = match remote::build_remote_synthetic_plan_inputs(&state.cfg, &body, "rpreview") {
+        Ok(x) => x,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let inv = ModelInventory::scan(&state.cfg);
+    let rdna4_fast_mode = body.get_bool("rdna4_fast_mode").unwrap_or(false);
+    let plan = match resolve_generation_plan(
+        &state.cfg,
+        &inv,
+        &proj,
+        &synth_store,
+        &take,
+        Path::new("prompt.txt"),
+        Path::new("output"),
+        Path::new("cancel.flag"),
+        rdna4_fast_mode,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let mut m = JsonValue::obj();
+    m.insert("model".into(), JsonValue::Str(plan.model));
+    m.insert("lora".into(), JsonValue::Str(plan.lora));
+    m.insert("fl2va_mode".into(), JsonValue::Bool(plan.fl2va_mode));
+    m.insert("aligned_frames".into(), JsonValue::Number(take.aligned_frames as f64));
+    m.insert(
+        "aligned_sec".into(),
+        JsonValue::Number(((take.aligned_frames as f64 / take.fps.max(1) as f64) * 100.0).round() / 100.0),
+    );
+    m.insert("summary".into(), JsonValue::Str(plan.summary));
+    m.insert("manual_params".into(), plan.manual_params);
+    m.insert(
+        "warning".into(),
+        plan.warning.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+    );
+    m.insert(
+        "args".into(),
+        JsonValue::Array(plan.args.into_iter().map(JsonValue::Str).collect()),
+    );
+    send_json(stream, 200, &JsonValue::from_obj(m));
+}
+
+fn handle_remote_assets_check(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) {
+    if let Err((code, msg)) = remote::check_remote_auth(req, &state.cfg) {
+        send_error(stream, code, &msg);
+        return;
+    }
+    let body = match parse_body_json(req) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let mut missing = Vec::new();
+    if let Some(arr) = body.get("assets").and_then(JsonValue::as_array) {
+        for item in arr {
+            let Some(id) = item.get_str("id") else { continue };
+            let ext = item.get_str("ext").unwrap_or("bin");
+            if let Ok(path) = remote::remote_cached_asset_path(&state.cfg, id, ext) {
+                if !path.is_file() {
+                    missing.push(JsonValue::Str(id.to_string()));
+                }
+            }
+        }
+    }
+    let mut m = JsonValue::obj();
+    m.insert("missing".into(), JsonValue::Array(missing));
+    send_json(stream, 200, &JsonValue::from_obj(m));
+}
+
+fn handle_remote_asset_upload(stream: &mut TcpStream, sha: &str, req: &HttpRequest, state: &AppState) {
+    if let Err((code, msg)) = remote::check_remote_auth(req, &state.cfg) {
+        send_error(stream, code, &msg);
+        return;
+    }
+    let ext = req.query.get("ext").map(String::as_str).unwrap_or("bin");
+    let dst = match remote::remote_cached_asset_path(&state.cfg, sha, ext) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Some(ref tmp_file) = req.body_file {
+        if dst.exists() {
+            let _ = fs::remove_file(&dst);
+        }
+        if fs::rename(tmp_file, &dst).is_err() {
+            if let Err(e) = fs::copy(tmp_file, &dst) {
+                send_error(stream, 500, &format!("store remote asset failed: {}", e));
+                return;
+            }
+        }
+    } else if let Err(e) = fs::write(&dst, &req.body) {
+        send_error(stream, 500, &format!("write remote asset failed: {}", e));
+        return;
+    }
+    let size = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+    let mut m = JsonValue::obj();
+    m.insert("ok".into(), JsonValue::Bool(true));
+    m.insert("size".into(), JsonValue::Number(size as f64));
+    send_json(stream, 200, &JsonValue::from_obj(m));
+}
+
+fn handle_remote_submit_job(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) {
+    if let Err((code, msg)) = remote::check_remote_auth(req, &state.cfg) {
+        send_error(stream, code, &msg);
+        return;
+    }
+    let body = match parse_body_json(req) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let take_id = make_unique_id("rtake");
+    let (proj, synth_store, take, combined_prompt) =
+        match remote::build_remote_synthetic_plan_inputs(&state.cfg, &body, &take_id) {
+            Ok(x) => x,
+            Err(e) => {
+                send_error(stream, 400, &e);
+                return;
+            }
+        };
+
+    // Ensure all referenced remote assets exist in cache
+    for (aid, am) in &proj.assets {
+        if let Ok((p, _)) = synth_store.asset_file_path(&proj, aid) {
+            if !p.is_file() {
+                send_error(stream, 400, &format!("Missing cached remote asset: {}.{}", am.id, am.ext));
+                return;
+            }
+        }
+    }
+
+    let job_dir = remote::remote_jobs_dir(&state.cfg).join(&take_id);
+    if let Err(e) = fs::create_dir_all(&job_dir) {
+        send_error(stream, 500, &format!("mkdir remote job dir: {}", e));
+        return;
+    }
+    let prompt_file = job_dir.join("prompt.txt");
+    if let Err(e) = fs::write(&prompt_file, combined_prompt.as_bytes()) {
+        send_error(stream, 500, &format!("write remote prompt: {}", e));
+        return;
+    }
+    let out_prefix = job_dir.join(&take_id);
+    let cancel_file = job_dir.join("cancel.flag");
+
+    let inv = ModelInventory::scan(&state.cfg);
+    let rdna4_fast_mode = body.get_bool("rdna4_fast_mode").unwrap_or(false);
+    let plan = match resolve_generation_plan(
+        &state.cfg,
+        &inv,
+        &proj,
+        &synth_store,
+        &take,
+        &prompt_file,
+        &out_prefix,
+        &cancel_file,
+        rdna4_fast_mode,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&job_dir);
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+
+    let keep_model = body.get_bool("keep_model").unwrap_or(false);
+    let meta = JobMeta {
+        cut_id: "remote".to_string(),
+        cut_number: 0,
+        cut_name: "Remote Request".to_string(),
+        prompt_preview: combined_prompt.chars().take(80).collect(),
+        summary: plan.summary.clone(),
+        specs: format!(
+            "{}×{} · {}f@{}fps · PCI {}",
+            take.width, take.height, take.aligned_frames, take.fps, take.gpu_pci_bus
+        ),
+        gpu_pci_bus: take.gpu_pci_bus.clone(),
+        model_label: plan.model.clone(),
+    };
+
+    match state.jobs.enqueue_generation(
+        Arc::clone(&state.cfg),
+        Arc::clone(&state.store),
+        "__remote__".to_string(),
+        take_id,
+        meta,
+        plan.args,
+        out_prefix,
+        cancel_file,
+        keep_model,
+        None,
+        None,
+    ) {
+        Ok((job_id, queued, queue_position)) => {
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("job_id".into(), JsonValue::Str(job_id));
+            m.insert("queued".into(), JsonValue::Bool(queued));
+            m.insert("queue_position".into(), JsonValue::Number(queue_position as f64));
+            m.insert("summary".into(), JsonValue::Str(plan.summary));
+            m.insert("model".into(), JsonValue::Str(plan.model));
+            m.insert("lora".into(), JsonValue::Str(plan.lora));
+            send_json(stream, 200, &JsonValue::from_obj(m));
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&job_dir);
+            send_error(stream, 500, &e);
+        }
+    }
+}
+
+fn handle_remote_get_job(stream: &mut TcpStream, rjid: &str, req: &HttpRequest, state: &AppState) {
+    if let Err((code, msg)) = remote::check_remote_auth(req, &state.cfg) {
+        send_error(stream, code, &msg);
+        return;
+    }
+    let Some(take_id) = state.jobs.get_job_take_id(rjid) else {
+        send_error(stream, 404, "remote job not found");
+        return;
+    };
+    let log_offset = req
+        .query
+        .get("log_offset")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let job_dir = remote::remote_jobs_dir(&state.cfg).join(&take_id);
+    if let Some(val) = state.jobs.get_remote_job_status_json(rjid, log_offset, &job_dir) {
+        send_json(stream, 200, &val);
+    } else {
+        send_error(stream, 404, "remote job not found");
+    }
+}
+
+fn handle_remote_cancel_job(stream: &mut TcpStream, rjid: &str, req: &HttpRequest, state: &AppState) {
+    if let Err((code, msg)) = remote::check_remote_auth(req, &state.cfg) {
+        send_error(stream, code, &msg);
+        return;
+    }
+    match state.jobs.cancel_job(rjid, &state.store) {
+        Ok(immediate) => {
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("immediate".into(), JsonValue::Bool(immediate));
+            send_json(stream, 200, &JsonValue::from_obj(m));
+        }
+        Err(e) => send_error(stream, 404, &e),
+    }
+}
+
+fn handle_remote_get_output(
+    stream: &mut TcpStream,
+    rjid: &str,
+    kind: &str,
+    req: &HttpRequest,
+    state: &AppState,
+) {
+    if let Err((code, msg)) = remote::check_remote_auth(req, &state.cfg) {
+        send_error(stream, code, &msg);
+        return;
+    }
+    let Some(take_id) = state.jobs.get_job_take_id(rjid) else {
+        send_error(stream, 404, "remote job not found");
+        return;
+    };
+    let fname = match kind {
+        "preview" => format!("{}_preview_8bit420.mp4", take_id),
+        "master" => format!("{}_master_10bit444.mp4", take_id),
+        "wav" => format!("{}.wav", take_id),
+        _ => {
+            send_error(stream, 400, "invalid output kind");
+            return;
+        }
+    };
+    let path = remote::remote_jobs_dir(&state.cfg).join(&take_id).join(&fname);
+    if !path.is_file() {
+        send_error(stream, 404, "output file not found");
+        return;
+    }
+    send_file(stream, &path, req.headers.get("range").map(String::as_str), None);
+}
+
+fn handle_remote_delete_job(stream: &mut TcpStream, rjid: &str, req: &HttpRequest, state: &AppState) {
+    if let Err((code, msg)) = remote::check_remote_auth(req, &state.cfg) {
+        send_error(stream, code, &msg);
+        return;
+    }
+    if let Some(take_id) = state.jobs.get_job_take_id(rjid) {
+        let job_dir = remote::remote_jobs_dir(&state.cfg).join(&take_id);
+        let _ = fs::remove_dir_all(&job_dir);
+    }
+    let mut m = JsonValue::obj();
+    m.insert("ok".into(), JsonValue::Bool(true));
+    send_json(stream, 200, &JsonValue::from_obj(m));
+}
+
+fn handle_remote_unload_worker(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) {
+    if let Err((code, msg)) = remote::check_remote_auth(req, &state.cfg) {
+        send_error(stream, code, &msg);
+        return;
+    }
+    let body = parse_body_json(req).ok();
+    let target_gpu = body
+        .as_ref()
+        .and_then(|b| b.get_str("gpu_pci_bus"))
+        .filter(|s| !s.trim().is_empty());
+    match state.jobs.unload_worker(&state.cfg, target_gpu) {
+        Ok((unloaded, unloaded_gpus)) => {
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("unloaded".into(), JsonValue::Bool(unloaded));
+            m.insert(
+                "unloaded_gpus".into(),
+                JsonValue::Array(unloaded_gpus.into_iter().map(JsonValue::Str).collect()),
+            );
+            send_json(stream, 200, &JsonValue::from_obj(m));
+        }
+        Err(e) => send_error(stream, 409, &e),
+    }
 }

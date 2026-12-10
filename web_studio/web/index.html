@@ -65,6 +65,7 @@
         <span data-i18n="rdna4_fast_label">RDNA4 高速化</span>
       </label>
       <button id="btnEnhancerSettings" class="btn btn-sm btn-accent" data-i18n="btn_enhancer_settings">✨ エンハンサー設定</button>
+      <button id="btnVirtualQueues" class="btn btn-sm" data-i18n="btn_virtual_queues">🌐 仮想キュー</button>
       <div class="settings-menu-wrap">
         <button type="button" id="btnSettingsGear" class="btn btn-sm btn-gear" data-i18n-title="settings_tip" title="設定（言語切替）" aria-haspopup="true" aria-expanded="false">⚙</button>
         <div id="settingsPopover" class="settings-popover hidden" role="menu">
@@ -799,6 +800,51 @@
       <div class="app-dialog-foot">
         <button type="button" id="btnCancelRestoreModal" class="btn btn-sm" data-i18n="dlg_cancel">キャンセル</button>
         <button type="button" id="btnExecuteRestore" class="btn btn-sm btn-danger" disabled data-i18n="rs_exec_btn">選択中プロジェクトを置き換えてリストア</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Virtual Queue (Remote Studio) Modal -->
+  <div id="virtualQueueModal" class="modal-backdrop modal-layer-mid hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-app-dialog" style="max-width:680px;width:94vw;">
+      <div class="modal-head">
+        <span class="modal-title" data-i18n="vq_title">🌐 仮想キュー（リモート h3rust Studio）</span>
+        <button type="button" id="btnCloseVqModal" class="btn btn-xs">✕</button>
+      </div>
+      <div class="app-dialog-body">
+        <p class="hint" style="margin-top:0" data-i18n="vq_hint">
+          別 PC で起動している h3rust Studio を登録すると、その GPU が利用 GPU 一覧に仮想キューとして追加されます。素材と生成結果はこの Studio 側で一元管理されます。
+        </p>
+        <div id="vqList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;"></div>
+        <div class="row-2">
+          <div class="field">
+            <label for="vqIdInput" data-i18n="vq_id_label">仮想キュー ID（半角英小文字・数字・-_）</label>
+            <input id="vqIdInput" type="text" placeholder="pc-5070ti" />
+          </div>
+          <div class="field">
+            <label for="vqNameInput" data-i18n="vq_name_label">表示名（任意）</label>
+            <input id="vqNameInput" type="text" placeholder="RTX 5070 Ti PC" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="vqUrlInput" data-i18n="vq_url_label">接続先 Studio URL</label>
+          <input id="vqUrlInput" type="text" placeholder="http://192.168.1.50:7860" />
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <label for="vqBusInput" data-i18n="vq_bus_label">対象 GPU PCI バス（空欄で全 GPU）</label>
+            <input id="vqBusInput" type="text" placeholder="01" />
+          </div>
+          <div class="field">
+            <label for="vqTokenInput" data-i18n="vq_token_label">認証トークン（任意）</label>
+            <input id="vqTokenInput" type="password" placeholder="H3RUST_REMOTE_TOKEN" />
+          </div>
+        </div>
+        <div id="vqStatusMsg" class="status-msg"></div>
+      </div>
+      <div class="app-dialog-foot">
+        <button type="button" id="btnVqRefresh" class="btn btn-sm" data-i18n="vq_refresh_btn">↻ 再確認</button>
+        <button type="button" id="btnVqSave" class="btn btn-sm btn-primary" data-i18n="vq_add_btn">登録・接続テスト</button>
       </div>
     </div>
   </div>

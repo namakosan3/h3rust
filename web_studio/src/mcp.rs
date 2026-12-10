@@ -32,6 +32,7 @@ const MCP_INSTRUCTIONS: &str = "\
 h3rust Studio MCP Server — Video & audio generation workflow.\n\
 Standard workflow:\n\
 1. Runtime: call list_gpus and configure_runtime to choose gpu_pci_bus, keep_model, and optional rdna4_fast_mode (AMD RDNA4 GPUs). \
+To add or manage remote Studio virtual queues, call list_virtual_queues, register_virtual_queue, or remove_virtual_queue. \
 To verify prompt enhancement availability, call get_enhancer_status.\n\
 2. Project & Cut: call list_projects / create_project / select_project, then list_cuts / create_cut / select_cut / update_cut / delete_cut.\n\
 3. Settings & Materials: call list_presets if needed, then configure_cut (resolution, duration, prompts, auto_enhance, auto/manual parameters) \
@@ -427,6 +428,9 @@ fn dispatch_tool(state: &AppState, sid: Option<&str>, name: &str, args: &JsonVal
     match name {
         "list_gpus" => tool_list_gpus(state, sid),
         "configure_runtime" => tool_configure_runtime(state, sid, args),
+        "list_virtual_queues" => tool_list_virtual_queues(state, args),
+        "register_virtual_queue" => tool_register_virtual_queue(state, args),
+        "remove_virtual_queue" => tool_remove_virtual_queue(state, args),
         "get_enhancer_status" => tool_get_enhancer_status(state, args),
         "enhance_prompt" => tool_enhance_prompt(state, sid, args),
         "list_projects" => tool_list_projects(state, sid),
@@ -757,18 +761,18 @@ fn resolve_active_gpu(state: &AppState, sess: &McpSession, explicit: Option<&str
     let chosen = explicit
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_uppercase())
+        .map(normalize_gpu_key)
         .or_else(|| sess.selected_gpu_pci_bus.clone())
         .or_else(|| {
             gpus.iter()
                 .find(|g| g.free_gib >= 14.0 && (g.util_pct == Some(0) || g.util_pct.is_none()))
                 .or_else(|| gpus.first())
-                .map(|g| g.pci_bus.to_ascii_uppercase())
+                .map(|g| normalize_gpu_key(&g.pci_bus))
         })
         .unwrap_or_default();
     let name = gpus
         .iter()
-        .find(|g| g.pci_bus.eq_ignore_ascii_case(&chosen))
+        .find(|g| normalize_gpu_key(&g.pci_bus) == chosen)
         .map(|g| g.name.clone())
         .unwrap_or_default();
     (chosen, name)
@@ -880,6 +884,13 @@ fn tool_list_gpus(state: &AppState, sid: Option<&str>) -> JsonValue {
         gm.insert("total_gib".into(), JsonValue::Number(g.total_gib));
         gm.insert("selected".into(), JsonValue::Bool(key == normalize_gpu_key(&sel_bus)));
         gm.insert("is_rdna4".into(), JsonValue::Bool(g.is_rdna4()));
+        gm.insert("is_remote".into(), JsonValue::Bool(g.is_remote()));
+        if let Some(ref nid) = g.remote_node_id {
+            gm.insert("virtual_queue_id".into(), JsonValue::Str(nid.clone()));
+        }
+        if let Some(ref nname) = g.remote_node_name {
+            gm.insert("virtual_queue_name".into(), JsonValue::Str(nname.clone()));
+        }
         gm.insert("keep_model".into(), JsonValue::Bool(sess.keep_model_for(&key)));
         gm.insert(
             "rdna4_fast_mode".into(),
@@ -925,11 +936,11 @@ fn tool_configure_runtime(state: &AppState, sid: Option<&str>, args: &JsonValue)
         .get_str("gpu_pci_bus")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_uppercase());
+        .map(normalize_gpu_key);
 
     if let Some(ref bus) = requested_bus {
         let gpus = detect_gpus(&state.cfg);
-        if !gpus.is_empty() && !gpus.iter().any(|g| g.pci_bus.eq_ignore_ascii_case(bus)) {
+        if !gpus.is_empty() && !gpus.iter().any(|g| normalize_gpu_key(&g.pci_bus) == *bus) {
             return tool_err(format!("Unknown gpu_pci_bus: {}", bus));
         }
         state.mcp.update_session(sid, |s| {
@@ -950,11 +961,11 @@ fn tool_configure_runtime(state: &AppState, sid: Option<&str>, args: &JsonValue)
         if !keep {
             if state.jobs.has_active_jobs_on_gpu(&target_key) {
                 return tool_err(format!(
-                    "Cannot disable keep_model on GPU PCI {} while jobs are running or queued. Cancel that GPU's queue first.",
+                    "Cannot disable keep_model on GPU {} while jobs are running or queued. Cancel that GPU's queue first.",
                     target_key
                 ));
             }
-            match state.jobs.unload_worker(Some(&target_key)) {
+            match state.jobs.unload_worker(&state.cfg, Some(&target_key)) {
                 Ok((_, gpus)) => unloaded_gpus.extend(gpus),
                 Err(e) => return tool_err(e),
             }
@@ -975,12 +986,12 @@ fn tool_configure_runtime(state: &AppState, sid: Option<&str>, args: &JsonValue)
     }
 
     if unload_all {
-        match state.jobs.unload_worker(None) {
+        match state.jobs.unload_worker(&state.cfg, None) {
             Ok((_, gpus)) => unloaded_gpus.extend(gpus),
             Err(e) => return tool_err(e),
         }
     } else if unload_now {
-        match state.jobs.unload_worker(Some(&target_key)) {
+        match state.jobs.unload_worker(&state.cfg, Some(&target_key)) {
             Ok((_, gpus)) => unloaded_gpus.extend(gpus),
             Err(e) => return tool_err(e),
         }
@@ -1012,6 +1023,93 @@ fn tool_configure_runtime(state: &AppState, sid: Option<&str>, args: &JsonValue)
     m.insert("worker".into(), state.jobs.worker_status_for_gpu_json(&target_key));
     m.insert("workers".into(), state.jobs.workers_status_json());
     tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_list_virtual_queues(state: &AppState, args: &JsonValue) -> JsonValue {
+    let check_conn = args.get_bool("check_connection").unwrap_or(true);
+    let mut m = JsonValue::obj();
+    if check_conn {
+        let probes = crate::remote::probe_all_remote_nodes(&state.cfg, true, 1500);
+        m.insert(
+            "virtual_queues".into(),
+            JsonValue::Array(probes.iter().map(crate::remote::NodeProbeResult::to_json).collect()),
+        );
+    } else {
+        let nodes = crate::remote::load_remote_nodes(&state.cfg);
+        m.insert(
+            "virtual_queues".into(),
+            JsonValue::Array(
+                nodes
+                    .iter()
+                    .map(crate::remote::RemoteNodeConfig::to_public_json)
+                    .collect(),
+            ),
+        );
+    }
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_register_virtual_queue(state: &AppState, args: &JsonValue) -> JsonValue {
+    let Some(id) = args.get_str("id").filter(|s| !s.trim().is_empty()) else {
+        return tool_err("id is required");
+    };
+    let Some(url) = args.get_str("url").filter(|s| !s.trim().is_empty()) else {
+        return tool_err("url is required");
+    };
+    let name = args.get_str("name");
+    let token = args.get_str("token");
+    let gpu_pci_bus = args.get("gpu_pci_bus").and_then(|v| match v {
+        JsonValue::Null => Some(""),
+        JsonValue::Str(s) => Some(s.as_str()),
+        _ => None,
+    });
+    let enabled = args.get_bool("enabled");
+    let test_conn = args.get_bool("test_connection").unwrap_or(true);
+
+    let saved = match crate::remote::upsert_remote_node(
+        &state.cfg,
+        id,
+        name,
+        url,
+        token,
+        gpu_pci_bus,
+        enabled,
+    ) {
+        Ok(n) => n,
+        Err(e) => return tool_err(e),
+    };
+
+    let mut m = JsonValue::obj();
+    m.insert("ok".into(), JsonValue::Bool(true));
+    if test_conn && saved.enabled {
+        let probe = crate::remote::probe_remote_node(&saved, 2500);
+        m.insert("virtual_queue".into(), probe.to_json());
+    } else {
+        m.insert("virtual_queue".into(), saved.to_public_json());
+    }
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn tool_remove_virtual_queue(state: &AppState, args: &JsonValue) -> JsonValue {
+    let Some(id) = args.get_str("id").filter(|s| !s.trim().is_empty()) else {
+        return tool_err("id is required");
+    };
+    if state.jobs.has_active_jobs_for_node(id) {
+        return tool_err(format!(
+            "Cannot remove virtual queue '{}' while jobs are running or queued on it. Cancel those jobs first.",
+            id
+        ));
+    }
+    match crate::remote::delete_remote_node(&state.cfg, id) {
+        Ok(true) => {
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("removed_id".into(), JsonValue::Str(id.trim().to_ascii_lowercase()));
+            tool_result(JsonValue::from_obj(m), false)
+        }
+        Ok(false) => tool_err(format!("Virtual queue not found: {}", id)),
+        Err(e) => tool_err(e),
+    }
 }
 
 fn tool_get_enhancer_status(state: &AppState, args: &JsonValue) -> JsonValue {
@@ -3301,21 +3399,51 @@ pub fn tools_manifest() -> JsonValue {
     JsonValue::Array(vec![
         tool_def(
             "list_gpus",
-            "List available GPUs with free VRAM, active GPU selection, runtime flags (keep_model, rdna4_fast_mode), and loaded model status.",
+            "List available local and virtual-queue GPUs with free VRAM, active GPU selection, runtime flags (keep_model, rdna4_fast_mode), and loaded model status.",
             vec![],
             &[],
         ),
         tool_def(
             "configure_runtime",
-            "Select the active GPU, configure runtime options (keep_model, rdna4_fast_mode), or explicitly unload loaded model memory. Switching GPUs does not unload other GPUs; unloading a GPU fails while that GPU has running or queued jobs.",
+            "Select the active GPU (local or virtual queue), configure runtime options (keep_model, rdna4_fast_mode), or explicitly unload loaded model memory. Switching GPUs does not unload other GPUs; unloading a GPU fails while that GPU has running or queued jobs.",
             vec![
-                ("gpu_pci_bus", prop("string", "Target GPU PCI bus ID (e.g. '07', '04', 'AF').")),
+                ("gpu_pci_bus", prop("string", "Target GPU ID (e.g. '07', '04', or virtual queue GPU ID 'pc-5070ti@01').")),
                 ("keep_model", prop("boolean", "Keep model loaded after generation (true) or release memory after each run and immediately unload now (false).")),
                 ("rdna4_fast_mode", prop("boolean", "Enable optional speed boost on AMD RDNA4 GPUs (default false; ignored on other GPUs).")),
                 ("unload_now", prop("boolean", "Immediately unload the target GPU's loaded model.")),
                 ("unload_all", prop("boolean", "Unload all idle GPUs that have no active or queued jobs.")),
             ],
             &[],
+        ),
+        tool_def(
+            "list_virtual_queues",
+            "List registered virtual queues (remote h3rust Studio instances), their connection status, and available GPU IDs.",
+            vec![
+                ("check_connection", prop("boolean", "Actively test connectivity and refresh remote GPU status (default true).")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "register_virtual_queue",
+            "Register or update a remote h3rust Studio instance as a virtual queue. Its GPU(s) appear in list_gpus and can be targeted in configure_runtime and generate_video.",
+            vec![
+                ("id", prop("string", "Unique identifier for this virtual queue (lowercase letters, digits, '-' or '_'; e.g. 'pc-5070ti').")),
+                ("url", prop("string", "Base URL of the remote h3rust Studio (e.g. 'http://192.168.1.50:7860').")),
+                ("name", prop("string", "Optional display label for this virtual queue.")),
+                ("gpu_pci_bus", prop("string", "Optional remote GPU PCI bus ID to expose only that GPU (omit to expose all GPUs on the remote PC).")),
+                ("token", prop("string", "Optional authentication token if configured on the remote Studio.")),
+                ("enabled", prop("boolean", "Enable or disable this virtual queue (default true).")),
+                ("test_connection", prop("boolean", "Check connectivity and discover remote GPUs immediately (default true).")),
+            ],
+            &["id", "url"],
+        ),
+        tool_def(
+            "remove_virtual_queue",
+            "Unregister a virtual queue by ID. Fails while jobs are running or queued on it.",
+            vec![
+                ("id", prop("string", "Virtual queue ID to remove.")),
+            ],
+            &["id"],
         ),
         tool_def(
             "get_enhancer_status",
