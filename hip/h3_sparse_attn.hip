@@ -1417,7 +1417,7 @@ template <typename T, int D, bool ENABLE_PV_SKIP = false>
 #if H3_RDNA3_DEVICE
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 8))) sage_wmma_attn_bf16_dense_kernel(
 #else
-__global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) sage_wmma_attn_bf16_dense_kernel(
 #endif
     const int8_t* __restrict__ q_i8,
     const float* __restrict__ q_sc,
@@ -2013,7 +2013,11 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_bf16_dense_kernel(
 //   - LDS = 18.2 KB -> up to 3 WGs/CU residency!
 // ============================================================================
 template <typename T, int D, bool ENABLE_PV_SKIP>
+#if H3_RDNA3_DEVICE
 __global__ void __launch_bounds__(256) sage_wmma_attn_fp8v_kernel(
+#else
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) sage_wmma_attn_fp8v_kernel(
+#endif
     const int8_t* __restrict__ q_i8,
     const float* __restrict__ q_sc,
     const int8_t* __restrict__ k_i8,
@@ -2252,7 +2256,11 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_fp8v_kernel(
 // Stage 3B-Dense: Dedicated Dense INT8 QK^T + FP8 E4M3FN PV (+ optional Wave32 PV-Skip)
 // ============================================================================
 template <typename T, int D, bool ENABLE_PV_SKIP = false>
+#if H3_RDNA3_DEVICE
 __global__ void __launch_bounds__(256) sage_wmma_attn_fp8v_dense_kernel(
+#else
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) sage_wmma_attn_fp8v_dense_kernel(
+#endif
     const int8_t* __restrict__ q_i8,
     const float* __restrict__ q_sc,
     const int8_t* __restrict__ k_i8,
@@ -2544,7 +2552,11 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_fp8v_dense_kernel(
 //   - Per-channel Smooth-V + zero FP16 overflow risk + 18.2 KB LDS!
 // ============================================================================
 template <typename T, int D, bool ENABLE_PV_SKIP>
+#if H3_RDNA3_DEVICE
 __global__ void __launch_bounds__(256) sage_wmma_attn_fp8qk_fp8v_kernel(
+#else
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) sage_wmma_attn_fp8qk_fp8v_kernel(
+#endif
     const uint8_t* __restrict__ q_fp8,        // [H, S_pad, D]
     const float* __restrict__ q_tok_sc,       // [H, S_pad]
     const uint8_t* __restrict__ k_fp8,        // [H, S_pad, D]

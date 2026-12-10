@@ -48,7 +48,11 @@ template <> __device__ __forceinline__ __half  ep_from_f32<__half>(float v)  { r
 // - LDS = 18,432 B (0 bank conflicts, 2-3 WGs/CU residency)
 // - Register prefetching overlaps next global tile load with 4 WMMA K-steps.
 template <typename T, bool HAS_BIAS, bool HAS_RES>
+#if H3_RDNA3_DEVICE
 __global__ void __launch_bounds__(256) rdna4_int8_gemm_128x128_kernel(
+#else
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 12))) rdna4_int8_gemm_128x128_kernel(
+#endif
     const int8_t* __restrict__ A,        // [M, K] row-major
     const int8_t* __restrict__ B,        // [N, K] row-major
     const float* __restrict__ x_scale,   // [M]

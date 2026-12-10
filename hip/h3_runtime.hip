@@ -84,14 +84,16 @@ int h3_ctx_create(int device_id, H3Context** out_ctx) {
     ctx->device_id = device_id;
     ctx->arch_major = prop.major;
     ctx->arch_minor = prop.minor;
-    ctx->cublas_workspace_bytes = 64ULL * 1024ULL * 1024ULL; // 64 MiB shared workspace
+    ctx->cublas_workspace_bytes = 32ULL * 1024ULL * 1024ULL; // 32 MiB scratch + 32 MiB dedicated rocBLAS workspace
 
     H3_HIP_CHECK(hipStreamCreateWithFlags(&ctx->compute_stream, hipStreamNonBlocking));
     H3_HIP_CHECK(hipStreamCreateWithFlags(&ctx->transfer_stream, hipStreamNonBlocking));
     H3_ROCBLAS_CHECK(rocblas_create_handle(&ctx->blas));
     H3_ROCBLAS_CHECK(rocblas_set_stream(ctx->blas, ctx->compute_stream));
     H3_ROCBLAS_CHECK(rocblas_set_pointer_mode(ctx->blas, rocblas_pointer_mode_host));
-    H3_HIP_CHECK(hipMalloc(&ctx->cublas_workspace, ctx->cublas_workspace_bytes));
+    H3_HIP_CHECK(hipMalloc(&ctx->cublas_workspace, 64ULL * 1024ULL * 1024ULL));
+    void* rocblas_ws = reinterpret_cast<char*>(ctx->cublas_workspace) + ctx->cublas_workspace_bytes;
+    H3_ROCBLAS_CHECK(rocblas_set_workspace(ctx->blas, rocblas_ws, 32ULL * 1024ULL * 1024ULL));
 
     *out_ctx = ctx;
     return 0;
