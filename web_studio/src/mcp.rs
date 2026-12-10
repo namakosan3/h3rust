@@ -31,7 +31,7 @@ const MAX_INLINE_BASE64_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB safety cap
 const MCP_INSTRUCTIONS: &str = "\
 h3rust Studio MCP Server — Video & audio generation workflow.\n\
 Standard workflow:\n\
-1. Runtime: call list_gpus and configure_runtime to choose gpu_pci_bus and keep_model. \
+1. Runtime: call list_gpus and configure_runtime to choose gpu_pci_bus, keep_model, and optional rdna4_fast_mode (AMD RDNA4 GPUs). \
 To verify prompt enhancement availability, call get_enhancer_status.\n\
 2. Project & Cut: call list_projects / create_project / select_project, then list_cuts / create_cut / select_cut / update_cut / delete_cut.\n\
 3. Settings & Materials: call list_presets if needed, then configure_cut (resolution, duration, prompts, auto_enhance, auto/manual parameters) \
@@ -51,6 +51,8 @@ pub struct McpSession {
     pub selected_gpu_pci_bus: Option<String>,
     pub keep_model_by_gpu: HashMap<String, bool>,
     pub default_keep_model: bool,
+    pub rdna4_fast_mode_by_gpu: HashMap<String, bool>,
+    pub default_rdna4_fast_mode: bool,
     pub selected_project_id: Option<String>,
     pub selected_cut_id: Option<String>,
 }
@@ -61,6 +63,8 @@ impl McpSession {
             selected_gpu_pci_bus: None,
             keep_model_by_gpu: HashMap::new(),
             default_keep_model: false,
+            rdna4_fast_mode_by_gpu: HashMap::new(),
+            default_rdna4_fast_mode: false,
             selected_project_id: None,
             selected_cut_id: None,
         }
@@ -71,6 +75,13 @@ impl McpSession {
             .get(gpu_key)
             .copied()
             .unwrap_or(self.default_keep_model)
+    }
+
+    fn rdna4_fast_mode_for(&self, gpu_key: &str) -> bool {
+        self.rdna4_fast_mode_by_gpu
+            .get(gpu_key)
+            .copied()
+            .unwrap_or(self.default_rdna4_fast_mode)
     }
 }
 
@@ -720,6 +731,7 @@ fn preview_plan_for_settings(
         Path::new("prompt.txt"),
         Path::new("output"),
         Path::new("cancel.flag"),
+        settings.get_bool("rdna4_fast_mode").unwrap_or(false),
     )
     .ok()?;
     let mut m = JsonValue::obj();
@@ -867,7 +879,12 @@ fn tool_list_gpus(state: &AppState, sid: Option<&str>) -> JsonValue {
         gm.insert("free_gib".into(), JsonValue::Number(g.free_gib));
         gm.insert("total_gib".into(), JsonValue::Number(g.total_gib));
         gm.insert("selected".into(), JsonValue::Bool(key == normalize_gpu_key(&sel_bus)));
+        gm.insert("is_rdna4".into(), JsonValue::Bool(g.is_rdna4()));
         gm.insert("keep_model".into(), JsonValue::Bool(sess.keep_model_for(&key)));
+        gm.insert(
+            "rdna4_fast_mode".into(),
+            JsonValue::Bool(g.is_rdna4() && sess.rdna4_fast_mode_for(&key)),
+        );
         gm.insert(
             "has_active_jobs".into(),
             JsonValue::Bool(state.jobs.has_active_jobs_on_gpu(&key)),
@@ -889,6 +906,15 @@ fn tool_list_gpus(state: &AppState, sid: Option<&str>) -> JsonValue {
     m.insert(
         "keep_model".into(),
         JsonValue::Bool(sess.keep_model_for(&normalize_gpu_key(&sel_bus))),
+    );
+    let sel_is_rdna4 = gpus
+        .iter()
+        .find(|g| normalize_gpu_key(&g.pci_bus) == normalize_gpu_key(&sel_bus))
+        .map(|g| g.is_rdna4())
+        .unwrap_or(false);
+    m.insert(
+        "rdna4_fast_mode".into(),
+        JsonValue::Bool(sel_is_rdna4 && sess.rdna4_fast_mode_for(&normalize_gpu_key(&sel_bus))),
     );
     m.insert("workers".into(), state.jobs.workers_status_json());
     tool_result(JsonValue::from_obj(m), false)
@@ -912,8 +938,9 @@ fn tool_configure_runtime(state: &AppState, sid: Option<&str>, args: &JsonValue)
     }
 
     let sess = state.mcp.get_session_clone(sid);
-    let (target_bus, _) = resolve_active_gpu(state, &sess, requested_bus.as_deref());
+    let (target_bus, target_name) = resolve_active_gpu(state, &sess, requested_bus.as_deref());
     let target_key = normalize_gpu_key(&target_bus);
+    let target_is_rdna4 = crate::engine::is_rdna4_gpu_name(&target_name);
 
     let mut unloaded_gpus: Vec<String> = Vec::new();
     let unload_all = args.get_bool("unload_all").unwrap_or(false);
@@ -936,6 +963,15 @@ fn tool_configure_runtime(state: &AppState, sid: Option<&str>, args: &JsonValue)
             s.keep_model_by_gpu.insert(target_key.clone(), keep);
             s.default_keep_model = keep;
         });
+    }
+
+    if let Some(fast) = args.get_bool("rdna4_fast_mode") {
+        if target_is_rdna4 {
+            state.mcp.update_session(sid, |s| {
+                s.rdna4_fast_mode_by_gpu.insert(target_key.clone(), fast);
+                s.default_rdna4_fast_mode = fast;
+            });
+        }
     }
 
     if unload_all {
@@ -964,6 +1000,10 @@ fn tool_configure_runtime(state: &AppState, sid: Option<&str>, args: &JsonValue)
     m.insert(
         "keep_model".into(),
         JsonValue::Bool(updated.keep_model_for(&target_key)),
+    );
+    m.insert(
+        "rdna4_fast_mode".into(),
+        JsonValue::Bool(target_is_rdna4 && updated.rdna4_fast_mode_for(&target_key)),
     );
     m.insert(
         "unloaded_gpus".into(),
@@ -2494,6 +2534,10 @@ fn tool_generate_video_inner(
     let keep_model = args
         .get_bool("keep_model")
         .unwrap_or_else(|| sess.keep_model_for(&gpu_key));
+    let rdna4_fast_mode = crate::engine::is_rdna4_gpu_name(&gpu_name)
+        && args
+            .get_bool("rdna4_fast_mode")
+            .unwrap_or_else(|| sess.rdna4_fast_mode_for(&gpu_key));
     let mode = args.get_str("mode").unwrap_or("queue");
 
     // Build generation request payload from the cut's persisted settings + inline overrides
@@ -2521,6 +2565,7 @@ fn tool_generate_video_inner(
         sm.insert("gpu_pci_bus".into(), JsonValue::Str(gpu_bus.clone()));
         sm.insert("gpu_name".into(), JsonValue::Str(gpu_name));
         sm.insert("keep_model".into(), JsonValue::Bool(keep_model));
+        sm.insert("rdna4_fast_mode".into(), JsonValue::Bool(rdna4_fast_mode));
 
         // Inline overrides if provided
         if let Some(p) = args.get_str("prompt") {
@@ -2564,6 +2609,7 @@ fn tool_generate_video_inner(
         m.insert("take_id".into(), JsonValue::Str(take_id));
         m.insert("gpu_pci_bus".into(), JsonValue::Str(gpu_key));
         m.insert("keep_model".into(), JsonValue::Bool(keep_model));
+        m.insert("rdna4_fast_mode".into(), JsonValue::Bool(rdna4_fast_mode));
         m.insert("queued".into(), JsonValue::Bool(queued));
         m.insert("queue_position".into(), JsonValue::Number(queue_position as f64));
         m.insert("summary".into(), JsonValue::Str(plan_summary));
@@ -2638,6 +2684,7 @@ fn tool_generate_video_inner(
                 m.insert("job_id".into(), JsonValue::Str(job_id));
                 m.insert("take_id".into(), JsonValue::Str(take_id));
                 m.insert("gpu_pci_bus".into(), JsonValue::Str(gpu_key));
+                m.insert("rdna4_fast_mode".into(), JsonValue::Bool(rdna4_fast_mode));
                 m.insert("status".into(), JsonValue::Str(status.clone()));
                 m.insert("elapsed_sec".into(), JsonValue::Number((elapsed * 10.0).round() / 10.0));
                 m.insert("error".into(), err.map(JsonValue::Str).unwrap_or(JsonValue::Null));
@@ -3254,16 +3301,17 @@ pub fn tools_manifest() -> JsonValue {
     JsonValue::Array(vec![
         tool_def(
             "list_gpus",
-            "List available GPUs with free VRAM, active GPU selection, keep_model flags, and loaded model status.",
+            "List available GPUs with free VRAM, active GPU selection, runtime flags (keep_model, rdna4_fast_mode), and loaded model status.",
             vec![],
             &[],
         ),
         tool_def(
             "configure_runtime",
-            "Select the active GPU, enable/disable keep_model, or explicitly unload loaded model memory. Switching GPUs does not unload other GPUs; unloading a GPU fails while that GPU has running or queued jobs.",
+            "Select the active GPU, configure runtime options (keep_model, rdna4_fast_mode), or explicitly unload loaded model memory. Switching GPUs does not unload other GPUs; unloading a GPU fails while that GPU has running or queued jobs.",
             vec![
                 ("gpu_pci_bus", prop("string", "Target GPU PCI bus ID (e.g. '07', '04', 'AF').")),
                 ("keep_model", prop("boolean", "Keep model loaded after generation (true) or release memory after each run and immediately unload now (false).")),
+                ("rdna4_fast_mode", prop("boolean", "Enable optional speed boost on AMD RDNA4 GPUs (default false; ignored on other GPUs).")),
                 ("unload_now", prop("boolean", "Immediately unload the target GPU's loaded model.")),
                 ("unload_all", prop("boolean", "Unload all idle GPUs that have no active or queued jobs.")),
             ],
@@ -3480,6 +3528,7 @@ pub fn tools_manifest() -> JsonValue {
                 ("mode", prop_enum(&["queue", "sync"], "Execution mode: 'queue' (return immediately) or 'sync' (wait until done). Default 'queue'.")),
                 ("gpu_pci_bus", prop("string", "Override GPU PCI bus ID for this job.")),
                 ("keep_model", prop("boolean", "Override keep_model for this job.")),
+                ("rdna4_fast_mode", prop("boolean", "Override rdna4_fast_mode for this job (AMD RDNA4 GPUs only).")),
                 ("auto_enhance", prop("boolean", "Override auto_enhance for this job.")),
                 ("enhance_style", prop_enum(&["h3_enhance", "h3_structured", "translate_faithful"], "Override prompt enhancement style.")),
                 ("seed", prop("integer", "Override seed for this job.")),

@@ -22,7 +22,7 @@
 
 1. **GPU・モデル維持・エンハンサーの確認**
    - `list_gpus` で利用可能な GPU 一覧（`pci_bus`, 空き VRAM, ロード状態）を確認します。
-   - `configure_runtime` で使用する `gpu_pci_bus` と `keep_model` を設定します。
+   - `configure_runtime` で使用する `gpu_pci_bus`、`keep_model`、必要に応じて `rdna4_fast_mode`（AMD RDNA4 GPU 向け）を設定します。
    - プロンプト強化を使う場合は `get_enhancer_status` で接続状態（`connected`）を確認します。
 2. **プロジェクトとカットの準備**
    - `list_projects` / `create_project` / `select_project` で対象プロジェクトを選択します。
@@ -47,14 +47,15 @@
 
 | ツール名 | 用途 | 主なパラメーター |
 |---|---|---|
-| `list_gpus` | 利用可能な GPU 一覧、選択中 GPU、`keep_model`、モデルロード状態を取得 | なし |
-| `configure_runtime` | 使用 GPU 選択、`keep_model` 設定・解除、モデルの即時解放を実行 | `gpu_pci_bus`, `keep_model`, `unload_now`, `unload_all` |
+| `list_gpus` | 利用可能な GPU 一覧、選択中 GPU、`keep_model`、`rdna4_fast_mode`、モデルロード状態を取得 | なし |
+| `configure_runtime` | 使用 GPU 選択、`keep_model` / `rdna4_fast_mode` 設定、モデルの即時解放を実行 | `gpu_pci_bus`, `keep_model`, `rdna4_fast_mode`, `unload_now`, `unload_all` |
 | `get_enhancer_status` | プロンプトエンハンサーの設定内容と接続可否（`connected`）を確認 | `check_connection` (既定 `true`) |
 | `enhance_prompt` | プロンプト（およびネガティブ）を事前強化 | `project_id`, `cut_id`, `prompt`, `negative_prompt`, `system_prompt`, `enhance_style`, `apply_to_cut` |
 
 - `keep_model: false` の場合、動画生成の完了ごとに GPU メモリが解放されます。
 - `keep_model: true` の場合、別 GPU へ切り替えても他 GPU のモデルは解放されず、`keep_model: false` または `unload_now: true` の明示指定時に解放されます。
 - 対象 GPU に実行中またはキュー待機中のジョブが残っている間は、その GPU の `keep_model` 解除およびモデル解放はできません（先に `cancel_generation` でキューを取り消してください）。
+- `rdna4_fast_mode: true` を指定すると、AMD RDNA4 GPU 利用時に追加の高速化オプションを有効にします（既定 `false`、非対象 GPU では無視されます）。
 
 ### 3-2. プロジェクト・カット管理
 
@@ -89,7 +90,7 @@
 
 | ツール名 | 用途 | 主なパラメーター |
 |---|---|---|
-| `generate_video` | 動画生成を実行（同期待機または GPU 別キュー投入） | `project_id`, `cut_id` / `cut_number`, `mode` (`queue`\|`sync`, 既定 `queue`), `gpu_pci_bus`, `keep_model`, `auto_enhance`, `enhance_style`, `seed`, `cfg`, `priority`, `prompt`, `negative_prompt`, `timeout_sec` |
+| `generate_video` | 動画生成を実行（同期待機または GPU 別キュー投入） | `project_id`, `cut_id` / `cut_number`, `mode` (`queue`\|`sync`, 既定 `queue`), `gpu_pci_bus`, `keep_model`, `rdna4_fast_mode`, `auto_enhance`, `enhance_style`, `seed`, `cfg`, `priority`, `prompt`, `negative_prompt`, `timeout_sec` |
 | `get_queue` | GPU ごとの実行中・待機中・完了報告一覧、または指定 `job_id` の詳細ログを取得 | `gpu_pci_bus`, `job_id` |
 | `cancel_generation` | 指定ジョブのキャンセル、または待機中キューの一括キャンセル | `job_id`, `clear_waiting`, `gpu_pci_bus` |
 

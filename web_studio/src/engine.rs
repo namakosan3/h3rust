@@ -23,6 +23,11 @@ pub struct GpuInfo {
 }
 
 impl GpuInfo {
+    pub fn is_rdna4(&self) -> bool {
+        let lower = self.name.to_ascii_lowercase();
+        lower.contains("gfx1200") || lower.contains("gfx1201")
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = JsonValue::obj();
         m.insert("device_id".into(), JsonValue::Number(self.device_id as f64));
@@ -35,6 +40,7 @@ impl GpuInfo {
             "util_pct".into(),
             self.util_pct.map(|u| JsonValue::Number(u as f64)).unwrap_or(JsonValue::Null),
         );
+        m.insert("is_rdna4".into(), JsonValue::Bool(self.is_rdna4()));
         JsonValue::from_obj(m)
     }
 }
@@ -341,6 +347,11 @@ pub struct ResolvedPlan {
     pub manual_params: JsonValue,
 }
 
+pub fn is_rdna4_gpu_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("gfx1200") || lower.contains("gfx1201")
+}
+
 /// Resolve CLI arguments for `h3rust.exe generate` from a TakeRecord + ModelInventory.
 pub fn resolve_generation_plan(
     cfg: &AppConfig,
@@ -351,6 +362,7 @@ pub fn resolve_generation_plan(
     prompt_file_path: &Path,
     out_prefix: &Path,
     cancel_file: &Path,
+    rdna4_fast_mode: bool,
 ) -> Result<ResolvedPlan, String> {
     let has_ref_videos = !take.assets.ref_videos.is_empty();
     let has_ref_images = !take.assets.ref_images.is_empty();
@@ -649,7 +661,7 @@ pub fn resolve_generation_plan(
     }
 
     // 3. Schedule, attention, previz-scale, VAE INT8
-    let summary: String;
+    let mut summary: String;
     let eff_preset: String;
     let eff_steps: u64;
     let mut eff_sampler = String::from("euler");
@@ -1037,6 +1049,20 @@ pub fn resolve_generation_plan(
     eff_mp.insert("sigmas".into(), JsonValue::Str(eff_sigmas));
     eff_mp.insert("video_vae_int8".into(), JsonValue::Bool(eff_vae_int8));
     eff_mp.insert("fl2va_mode".into(), JsonValue::Bool(fl2va_mode));
+
+    // Optional RDNA4 fast mode (only active on AMD RDNA4 GPUs when explicitly checked/enabled)
+    if rdna4_fast_mode
+        && is_rdna4_gpu_name(&take.gpu_name)
+        && !args.iter().any(|a| a == "--pv-skip" || a == "--rdna4-pv-skip")
+    {
+        args.push("--rdna4-pv-skip".into());
+        if summary.ends_with(']') {
+            summary.pop();
+            summary.push_str(" / RDNA4高速化]");
+        } else {
+            summary.push_str(" [RDNA4高速化]");
+        }
+    }
 
     let _ = fs::create_dir_all(&cfg.cond_cache_dir);
     args.push("--cond-cache-dir".into());
@@ -1504,6 +1530,7 @@ impl JobManager {
                                     &pe.prompt_file,
                                     &task.out_prefix,
                                     &task.cancel_file,
+                                    args.iter().any(|a| a == "--rdna4-pv-skip"),
                                 );
                                 if let Ok(ref plan) = res {
                                     if let Some(t) = proj.takes.iter_mut().find(|x| x.id == task.take_id) {

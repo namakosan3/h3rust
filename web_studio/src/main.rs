@@ -778,6 +778,7 @@ fn handle_preview_plan(stream: &mut TcpStream, pid: &str, req: &HttpRequest, sta
         created_at: 0,
     };
     let take = build_take_from_body(&body, &dummy_cut);
+    let rdna4_fast_mode = body.get_bool("rdna4_fast_mode").unwrap_or(false);
     let plan = match resolve_generation_plan(
         &state.cfg,
         &inv,
@@ -787,6 +788,7 @@ fn handle_preview_plan(stream: &mut TcpStream, pid: &str, req: &HttpRequest, sta
         Path::new("prompt.txt"),
         Path::new("output"),
         Path::new("cancel.flag"),
+        rdna4_fast_mode,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -993,6 +995,7 @@ pub(crate) fn submit_generation_job(
         let out_prefix = odir.join(&take.id);
         let cancel_file = odir.join(format!("{}.cancel", take.id));
 
+        let rdna4_fast_mode = body.get_bool("rdna4_fast_mode").unwrap_or(false);
         let plan = resolve_generation_plan(
             &state.cfg,
             &inv,
@@ -1002,6 +1005,7 @@ pub(crate) fn submit_generation_job(
             &prompt_file,
             &out_prefix,
             &cancel_file,
+            rdna4_fast_mode,
         )
         .map_err(|e| (400, e))?;
 

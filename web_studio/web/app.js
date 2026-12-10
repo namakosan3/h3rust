@@ -38,6 +38,7 @@ const state = {
   worker: { alive: false, gpu_pci_bus: null, loaded_model: null },
   workers: [],
   keepModelByGpu: {},
+  rdna4FastByGpu: {},
   enhDraftPrompts: {},
   enhancedSourceKey: null,
   currentPlayer: null,
@@ -332,6 +333,7 @@ function populateSystemUI() {
   }
   $("keepModelCheck").checked = !!state.keepModelByGpu[curBus];
   updateWorkerResidencyUI(sys.worker || { alive: false, gpu_pci_bus: null, loaded_model: null }, sys.workers);
+  syncRdna4FastForSelectedGpu();
 
   if (sys.queue) {
     applyQueueSnapshot(sys.queue, { skipCompletionEvents: true });
@@ -395,6 +397,33 @@ function syncKeepModelForSelectedGpu() {
   }
   chk.checked = !!state.keepModelByGpu[key];
   updateWorkerResidencyUI(state.worker, state.workers);
+  syncRdna4FastForSelectedGpu();
+}
+
+function getSelectedGpuInfo() {
+  const sel = $("gpuSelect");
+  const bus = sel ? sel.value : "";
+  if (!bus || !state.system || !Array.isArray(state.system.gpus)) return null;
+  return state.system.gpus.find((g) => g.pci_bus === bus) || null;
+}
+
+function syncRdna4FastForSelectedGpu() {
+  const wrap = $("rdna4FastWrap");
+  const chk = $("rdna4FastCheck");
+  if (!wrap || !chk) return;
+  const g = getSelectedGpuInfo();
+  const isRdna4 = !!(g && g.is_rdna4);
+  wrap.classList.toggle("hidden", !isRdna4);
+  if (!isRdna4) {
+    chk.checked = false;
+    return;
+  }
+  const key = normalizeGpuKey(g.pci_bus);
+  if (state.rdna4FastByGpu[key] === undefined) {
+    const saved = localStorage.getItem(`h3rust_rdna4_fast_${key}`);
+    state.rdna4FastByGpu[key] = saved === "1";
+  }
+  chk.checked = !!state.rdna4FastByGpu[key];
 }
 
 function updateWorkerResidencyUI(worker, workersList = null) {
@@ -632,6 +661,7 @@ function renderGpuSelect(gpus) {
   } else if (defaultBus) {
     sel.value = defaultBus;
   }
+  syncRdna4FastForSelectedGpu();
 }
 
 async function loadProjects(selectId = null, opts = {}) {
@@ -2399,6 +2429,7 @@ function collectRequestPayload() {
     priority: priorityEl ? priorityEl.value : "speed",
     audio_mode: $("audioModeSelect").value || "auto",
     keep_model: $("keepModelCheck").checked,
+    rdna4_fast_mode: !!($("rdna4FastCheck") && $("rdna4FastWrap") && !$("rdna4FastWrap").classList.contains("hidden") && $("rdna4FastCheck").checked),
     assets: getActiveAssetsForGeneration(),
     cut_assets: state.assets,
     disabled_materials: normalizeDisabledMaterials(state.disabledMaterials, state.assets),
@@ -3649,7 +3680,20 @@ function bindEvents() {
     // Each GPU has its own independent queue & resident worker; switching GPU does NOT unload other GPUs.
     syncKeepModelForSelectedGpu();
     renderQueueUI();
+    schedulePlanPreview();
   });
+
+  if ($("rdna4FastCheck")) {
+    $("rdna4FastCheck").addEventListener("change", () => {
+      const g = getSelectedGpuInfo();
+      if (!g || !g.is_rdna4) return;
+      const key = normalizeGpuKey(g.pci_bus);
+      const enabled = $("rdna4FastCheck").checked;
+      state.rdna4FastByGpu[key] = enabled;
+      localStorage.setItem(`h3rust_rdna4_fast_${key}`, enabled ? "1" : "0");
+      schedulePlanPreview();
+    });
+  }
 
   $("keepModelCheck").addEventListener("change", async () => {
     const chk = $("keepModelCheck");

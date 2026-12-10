@@ -38,6 +38,9 @@
       keep_model_label: "モデルを維持する",
       keep_model_tip:
         "ONのときは生成後もDiTモデル（＋LoRA）をGPUに維持し、次回以降の再読み込みを省きます。OFFにするかGPUを切り替えると即座にアンロードします。",
+      rdna4_fast_label: "RDNA4 高速化",
+      rdna4_fast_tip:
+        "ONのときはAMD RDNA4 GPU向けの追加高速化オプションを有効にします（画質差はほぼ同等・既定OFF）。",
       keep_model_resident_tip:
         "現在 GPU PCI {bus} に {model} を常駐中。OFFにするかGPUを切り替えると即アンロードします。",
       btn_enhancer_settings: "✨ エンハンサー設定",
@@ -373,6 +376,9 @@
       keep_model_label: "Keep Model Loaded",
       keep_model_tip:
         "When ON, keeps the DiT model (+ LoRA) resident on GPU between generations to skip ~16s reload. Unchecking or switching GPUs immediately unloads VRAM.",
+      rdna4_fast_label: "RDNA4 Fast Mode",
+      rdna4_fast_tip:
+        "When ON on AMD RDNA4 GPUs, enables an optional speed boost with virtually unchanged quality (default OFF).",
       keep_model_resident_tip:
         "Resident on GPU PCI {bus} ({model}). Uncheck or switch GPUs to unload immediately.",
       btn_enhancer_settings: "✨ Enhancer",
@@ -708,6 +714,9 @@
       keep_model_label: "保持模型常驻",
       keep_model_tip:
         "开启后，生成完成仍将 DiT 模型（及 LoRA）保留在显存中，跳过下次约16秒重载。关闭或切换 GPU 时立即卸载。",
+      rdna4_fast_label: "RDNA4 加速",
+      rdna4_fast_tip:
+        "在 AMD RDNA4 GPU 上开启后，启用额外加速选项，画质几乎无差异（默认关闭）。",
       keep_model_resident_tip:
         "当前常驻于 GPU PCI {bus}（{model}）。取消勾选或切换 GPU 将立即卸载。",
       btn_enhancer_settings: "✨ 增强器设置",
