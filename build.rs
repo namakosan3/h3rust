@@ -297,8 +297,27 @@ fn build_hip(manifest_dir: &Path, out_dir: &Path) {
     fs::create_dir_all(&obj_dir).expect("create hip_obj dir");
 
     let arch_stamp_path = obj_dir.join(".arch_stamp");
+    let stamp_val = format!("{}|{}", arch_env.trim(), rocm_path.display());
     let prev_arch = fs::read_to_string(&arch_stamp_path).unwrap_or_default();
-    let arch_changed = prev_arch.trim() != arch_env.trim();
+    let arch_changed = prev_arch.trim() != stamp_val.trim();
+
+    // ROCm 10.x Windows split-wheel layout: hipcc/amdhip64 live in _rocm_sdk_core,
+    // while rocblas headers & import libs live in sibling _rocm_sdk_devel / _rocm_sdk_libraries.
+    let mut extra_rocm_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(dp) = env::var("ROCM_DEVEL_PATH") {
+        let pb = PathBuf::from(dp.trim());
+        if pb.is_dir() && pb != rocm_path {
+            extra_rocm_roots.push(pb);
+        }
+    }
+    if let Some(parent) = rocm_path.parent() {
+        for sib in ["_rocm_sdk_devel", "_rocm_sdk_libraries", "_rocm_sdk_core"] {
+            let pb = parent.join(sib);
+            if pb.is_dir() && pb != rocm_path && !extra_rocm_roots.contains(&pb) {
+                extra_rocm_roots.push(pb);
+            }
+        }
+    }
 
     let build_rs_mtime = mtime(&manifest_dir.join("build.rs"));
     let obj_ext = if cfg!(windows) { "obj" } else { "o" };
@@ -346,6 +365,13 @@ fn build_hip(manifest_dir: &Path, out_dir: &Path) {
                 .arg(format!("-I{}", hip_dir.display()))
                 .arg(format!("-I{}", rocm_path.join("include").display()));
 
+            for extra in &extra_rocm_roots {
+                let inc = extra.join("include");
+                if inc.is_dir() {
+                    cmd.arg(format!("-I{}", inc.display()));
+                }
+            }
+
             if let Some(ref bc) = bitcode_dir {
                 cmd.arg(format!("--rocm-device-lib-path={}", bc.display()));
             }
@@ -375,7 +401,7 @@ fn build_hip(manifest_dir: &Path, out_dir: &Path) {
     }
 
     if arch_changed {
-        let _ = fs::write(&arch_stamp_path, arch_env.trim());
+        let _ = fs::write(&arch_stamp_path, &stamp_val);
     }
 
     if cfg!(windows) {
@@ -422,6 +448,12 @@ fn build_hip(manifest_dir: &Path, out_dir: &Path) {
 
     let rocm_lib = rocm_path.join("lib");
     println!("cargo:rustc-link-search=native={}", rocm_lib.display());
+    for extra in &extra_rocm_roots {
+        let lib = extra.join("lib");
+        if lib.is_dir() {
+            println!("cargo:rustc-link-search=native={}", lib.display());
+        }
+    }
     println!("cargo:rustc-link-lib=amdhip64");
     println!("cargo:rustc-link-lib=rocblas");
     if !cfg!(windows) {

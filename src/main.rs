@@ -1561,8 +1561,30 @@ fn init_rocm_portable_env() {
                 for rel in ["hipblaslt\\library", "lib\\hipblaslt\\library"] {
                     let cand = dir.join(rel);
                     if cand.is_dir() {
+                        // ROCm 10.x stores hipBLASLt kernels under per-arch subdirs (e.g. hipblaslt\library\gfx1201).
+                        // Prefer a matching subdir if flat TensileLibrary_* files are absent at the top level.
+                        let has_flat_tensile = std::fs::read_dir(&cand)
+                            .ok()
+                            .map(|rd| {
+                                rd.flatten().any(|e| {
+                                    e.file_name()
+                                        .to_string_lossy()
+                                        .starts_with("TensileLibrary_")
+                                })
+                            })
+                            .unwrap_or(false);
+                        let mut chosen = cand.clone();
+                        if !has_flat_tensile {
+                            for arch in ["gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102"] {
+                                let sub = cand.join(arch);
+                                if sub.is_dir() {
+                                    chosen = sub;
+                                    break;
+                                }
+                            }
+                        }
                         unsafe {
-                            env::set_var("HIPBLASLT_TENSILE_LIBPATH", &cand);
+                            env::set_var("HIPBLASLT_TENSILE_LIBPATH", &chosen);
                         }
                         break;
                     }
