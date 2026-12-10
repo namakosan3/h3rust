@@ -23,7 +23,7 @@ fn cmd_info() {
         "h3_get_device_count",
     );
     if cfg!(feature = "hip") {
-        println!("h3rust (AMD RDNA4 ROCm/HIP) - {} HIP device(s):", count);
+        println!("h3rust (AMD RDNA3/RDNA4 ROCm/HIP) - {} HIP device(s):", count);
     } else {
         println!("h3rust (RTX 5090 sm_120a / RTX 4090 sm_89) - {} CUDA device(s):", count);
     }
@@ -1572,11 +1572,87 @@ fn init_rocm_portable_env() {
     }
 }
 
+#[cfg(feature = "hip")]
+fn maybe_filter_unsupported_hip_gpus(args: &[String]) {
+    if args.len() < 2 {
+        return;
+    }
+    match args[1].as_str() {
+        "info" | "help" | "--help" | "-h" => return,
+        _ => {}
+    }
+    if env::var_os("HIP_VISIBLE_DEVICES").is_some()
+        || env::var_os("ROCR_VISIBLE_DEVICES").is_some()
+        || env::var_os("H3_HIP_AUTO_FILTERED").is_some()
+    {
+        return;
+    }
+
+    let mut count: i32 = 0;
+    if unsafe { ffi::h3_get_device_count(&mut count) } != 0 || count <= 1 {
+        return;
+    }
+
+    let mut supported: Vec<i32> = Vec::new();
+    let mut has_unsupported = false;
+    for id in 0..count {
+        let mut info = std::mem::MaybeUninit::<ffi::H3DeviceInfo>::uninit();
+        if unsafe { ffi::h3_get_device_info(id, info.as_mut_ptr()) } == 0 {
+            let info = unsafe { info.assume_init() };
+            if info.major >= 11 {
+                supported.push(id);
+            } else {
+                has_unsupported = true;
+            }
+        }
+    }
+
+    // ROCm hip_fatbin validates code objects against ALL visible HIP devices on first kernel launch.
+    // On systems with an unsupported iGPU (e.g. Ryzen gfx1036) alongside RDNA3/RDNA4, transparently
+    // hide major < 11 devices via HIP_VISIBLE_DEVICES so kernels never fail with hipErrorInvalidImage.
+    if has_unsupported && !supported.is_empty() {
+        let visible = supported
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut new_args: Vec<String> = args[1..].to_vec();
+        let mut i = 0usize;
+        while i + 1 < new_args.len() {
+            if new_args[i] == "--device" {
+                if let Ok(orig_id) = new_args[i + 1].parse::<i32>() {
+                    if let Some(pos) = supported.iter().position(|&id| id == orig_id) {
+                        new_args[i + 1] = pos.to_string();
+                    }
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if let Ok(exe) = env::current_exe() {
+            match std::process::Command::new(exe)
+                .args(&new_args)
+                .env("HIP_VISIBLE_DEVICES", &visible)
+                .env("H3_HIP_AUTO_FILTERED", "1")
+                .status()
+            {
+                Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+                Err(e) => {
+                    eprintln!("Warning: failed to re-exec with HIP_VISIBLE_DEVICES={}: {}", visible, e);
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     #[cfg(feature = "hip")]
     init_rocm_portable_env();
-    cuda_mem::install_ctrl_handler();
     let args: Vec<String> = env::args().collect();
+    #[cfg(feature = "hip")]
+    maybe_filter_unsupported_hip_gpus(&args);
+    cuda_mem::install_ctrl_handler();
     if args.len() < 2 {
         print_usage();
         return;

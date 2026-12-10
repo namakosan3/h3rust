@@ -186,7 +186,7 @@ fn build_cuda(manifest_dir: &Path, out_dir: &Path) {
 }
 
 // ============================================================================
-// AMD ROCm / HIP Backend Build (RDNA4: gfx1201 / gfx1200)
+// AMD ROCm / HIP Backend Build (RDNA3: gfx1100/1101/1102 + RDNA4: gfx1200/1201)
 // ============================================================================
 fn has_hipcc(root: &Path) -> bool {
     if cfg!(windows) {
@@ -224,6 +224,7 @@ fn find_rocm_path() -> PathBuf {
         // Check C:\ROCm or local Python rocm-sdk-devel installation
         let fallbacks = [
             PathBuf::from(r"C:\ROCm"),
+            PathBuf::from(r"C:\work\rocm721_env\.venv\Lib\site-packages\_rocm_sdk_devel"),
             PathBuf::from(r"C:\work\openai-compatible-chat-qwen3-tts-windows\.venv-tts\Lib\site-packages\_rocm_sdk_devel"),
         ];
         for fb in fallbacks {
@@ -239,7 +240,7 @@ fn find_rocm_path() -> PathBuf {
     }
 
     panic!(
-        "ROCm / HIP SDK not found! Set ROCM_PATH or HIP_PATH to a directory containing bin/hipcc."
+        "ROCm / HIP SDK not found! Set ROCM_PATH (or HIP_PATH) to a directory containing bin/hipcc (e.g. ...\\_rocm_sdk_devel). Optional: set H3_HIP_ARCH=gfx1100 or gfx1100,gfx1101,gfx1102,gfx1200,gfx1201."
     );
 }
 
@@ -252,7 +253,8 @@ fn build_hip(manifest_dir: &Path, out_dir: &Path) {
         rocm_path.join("bin").join("hipcc")
     };
 
-    let arch_env = env::var("H3_HIP_ARCH").unwrap_or_else(|_| "gfx1201".to_string());
+    let arch_env = env::var("H3_HIP_ARCH")
+        .unwrap_or_else(|_| "gfx1100,gfx1101,gfx1102,gfx1200,gfx1201".to_string());
     let arches: Vec<&str> = arch_env
         .split([',', ';', ' '])
         .map(|s| s.trim())
@@ -294,6 +296,10 @@ fn build_hip(manifest_dir: &Path, out_dir: &Path) {
     let obj_dir = out_dir.join("hip_obj");
     fs::create_dir_all(&obj_dir).expect("create hip_obj dir");
 
+    let arch_stamp_path = obj_dir.join(".arch_stamp");
+    let prev_arch = fs::read_to_string(&arch_stamp_path).unwrap_or_default();
+    let arch_changed = prev_arch.trim() != arch_env.trim();
+
     let build_rs_mtime = mtime(&manifest_dir.join("build.rs"));
     let obj_ext = if cfg!(windows) { "obj" } else { "o" };
     let mut objs: Vec<PathBuf> = Vec::new();
@@ -313,7 +319,7 @@ fn build_hip(manifest_dir: &Path, out_dir: &Path) {
         let obj = obj_dir.join(format!("{}.{}", stem, obj_ext));
 
         let src_mtime = mtime(src);
-        let needs_build = if obj.exists() {
+        let needs_build = if !arch_changed && obj.exists() {
             let obj_mtime = mtime(&obj);
             src_mtime > obj_mtime || newest_header > obj_mtime || build_rs_mtime > obj_mtime
         } else {
@@ -366,6 +372,10 @@ fn build_hip(manifest_dir: &Path, out_dir: &Path) {
             any_recompiled = true;
         }
         objs.push(obj);
+    }
+
+    if arch_changed {
+        let _ = fs::write(&arch_stamp_path, arch_env.trim());
     }
 
     if cfg!(windows) {

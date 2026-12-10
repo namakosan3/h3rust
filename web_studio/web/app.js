@@ -423,11 +423,22 @@ function syncRdna4FastForSelectedGpu() {
   if (!wrap || !chk) return;
   const g = getSelectedGpuInfo();
   const isRdna4 = !!(g && g.is_rdna4);
-  wrap.classList.toggle("hidden", !isRdna4);
-  if (!isRdna4) {
+  const isRdna3 = !!(g && !isRdna4 && g.is_rdna3);
+  const isSupported = isRdna4 || isRdna3;
+  wrap.classList.toggle("hidden", !isSupported);
+  if (!isSupported) {
     chk.checked = false;
     return;
   }
+  const labelSpan = wrap.querySelector("span");
+  if (labelSpan) {
+    const labelKey = isRdna3 ? "rdna3_fast_label" : "rdna4_fast_label";
+    labelSpan.setAttribute("data-i18n", labelKey);
+    if (typeof t === "function") labelSpan.textContent = t(labelKey);
+  }
+  const tipKey = isRdna3 ? "rdna3_fast_tip" : "rdna4_fast_tip";
+  wrap.setAttribute("data-i18n-title", tipKey);
+  if (typeof t === "function") wrap.title = t(tipKey);
   const key = normalizeGpuKey(g.pci_bus);
   if (state.rdna4FastByGpu[key] === undefined) {
     const saved = localStorage.getItem(`h3rust_rdna4_fast_${key}`);
@@ -3706,7 +3717,7 @@ function bindEvents() {
   if ($("rdna4FastCheck")) {
     $("rdna4FastCheck").addEventListener("change", () => {
       const g = getSelectedGpuInfo();
-      if (!g || !g.is_rdna4) return;
+      if (!g || (!g.is_rdna4 && !g.is_rdna3)) return;
       const key = normalizeGpuKey(g.pci_bus);
       const enabled = $("rdna4FastCheck").checked;
       state.rdna4FastByGpu[key] = enabled;

@@ -77,8 +77,13 @@ int h3_ctx_create(int device_id, H3Context** out_ctx) {
         (void)hipGetLastError();
     }
 
+    hipDeviceProp_t prop;
+    H3_HIP_CHECK(hipGetDeviceProperties(&prop, device_id));
+
     auto* ctx = new H3Context();
     ctx->device_id = device_id;
+    ctx->arch_major = prop.major;
+    ctx->arch_minor = prop.minor;
     ctx->cublas_workspace_bytes = 64ULL * 1024ULL * 1024ULL; // 64 MiB shared workspace
 
     H3_HIP_CHECK(hipStreamCreateWithFlags(&ctx->compute_stream, hipStreamNonBlocking));
