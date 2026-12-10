@@ -1636,9 +1636,9 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_fp8v_kernel(
 }
 
 // ============================================================================
-// Stage 3B-Dense: Dedicated Dense INT8 QK^T + FP8 E4M3FN PV
+// Stage 3B-Dense: Dedicated Dense INT8 QK^T + FP8 E4M3FN PV (+ optional Wave32 PV-Skip)
 // ============================================================================
-template <typename T, int D>
+template <typename T, int D, bool ENABLE_PV_SKIP = false>
 __global__ void __launch_bounds__(256) sage_wmma_attn_fp8v_dense_kernel(
     const int8_t* __restrict__ q_i8,
     const float* __restrict__ q_sc,
@@ -1650,7 +1650,8 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_fp8v_dense_kernel(
     T* __restrict__ O,
     int S, int S_pad, int H, int nblk, int nqsb,
     int64_t o_ss, int64_t o_sh,
-    float sm_scale)
+    float sm_scale,
+    float pv_skip_log2 = -1000.0f)
 {
     constexpr int BLOCK_M = 128;
     constexpr int BLOCK_N = 64;
@@ -1757,41 +1758,50 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_fp8v_dense_kernel(
         }
 
         float row_max = fmaxf(local_max, H3_SHFL_XOR(local_max, 16)) * q_scale_log2;
-        float m_new = fmaxf(m_i, row_max);
-        float alpha = (m_i > -1e29f) ? exp2f(m_i - m_new) : 0.0f;
-        float neg_m_sh = LOG2_448 - m_new;
 
-        v2i32 p_frag[4];
-        float local_sum = 0.0f;
-        #pragma unroll
-        for (int nb = 0; nb < 4; ++nb) {
-            float p[8];
+        bool wave_skip = false;
+        if constexpr (ENABLE_PV_SKIP) {
+            int skip_ok = (q_actual >= S) || ((m_i > -1e29f) && ((row_max - m_i) < pv_skip_log2));
+            wave_skip = (__all(skip_ok) != 0);
+        }
+
+        if (!wave_skip) {
+            float m_new = fmaxf(m_i, row_max);
+            float alpha = (m_i > -1e29f) ? exp2f(m_i - m_new) : 0.0f;
+            float neg_m_sh = LOG2_448 - m_new;
+
+            v2i32 p_frag[4];
+            float local_sum = 0.0f;
             #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                float v = exp2f(fmaf(s_f32[nb][r], q_scale_log2, neg_m_sh));
-                p[r] = v;
-                local_sum += v;
+            for (int nb = 0; nb < 4; ++nb) {
+                float p[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    float v = exp2f(fmaf(s_f32[nb][r], q_scale_log2, neg_m_sh));
+                    p[r] = v;
+                    local_sum += v;
+                }
+                p_frag[nb][0] = pack_f32x4_to_fp8x4_noclamp(p[0], p[1], p[2], p[3]);
+                p_frag[nb][1] = pack_f32x4_to_fp8x4_noclamp(p[4], p[5], p[6], p[7]);
             }
-            p_frag[nb][0] = pack_f32x4_to_fp8x4_noclamp(p[0], p[1], p[2], p[3]);
-            p_frag[nb][1] = pack_f32x4_to_fp8x4_noclamp(p[4], p[5], p[6], p[7]);
-        }
-        float tile_sum = local_sum + H3_SHFL_XOR(local_sum, 16);
+            float tile_sum = local_sum + H3_SHFL_XOR(local_sum, 16);
 
-        if (alpha != 1.0f) {
-            #pragma unroll
-            for (int dc = 0; dc < D_CHUNKS; ++dc) o_acc[dc] *= alpha;
-        }
-        l_i = l_i * alpha + tile_sum;
-        m_i = m_new;
+            if (alpha != 1.0f) {
+                #pragma unroll
+                for (int dc = 0; dc < D_CHUNKS; ++dc) o_acc[dc] *= alpha;
+            }
+            l_i = l_i * alpha + tile_sum;
+            m_i = m_new;
 
-        #pragma unroll
-        for (int nb = 0; nb < 4; ++nb) {
-            v2i32 pb = p_frag[nb];
-            int v_col = nb * 16 + kv_half_off;
             #pragma unroll
-            for (int dc = 0; dc < D_CHUNKS; ++dc) {
-                v2i32 va = *reinterpret_cast<const v2i32*>(&sVt[dc * 16 + lane16][v_col]);
-                o_acc[dc] = wmma_f32_fp8_16x16x16(va, pb, o_acc[dc]);
+            for (int nb = 0; nb < 4; ++nb) {
+                v2i32 pb = p_frag[nb];
+                int v_col = nb * 16 + kv_half_off;
+                #pragma unroll
+                for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                    v2i32 va = *reinterpret_cast<const v2i32*>(&sVt[dc * 16 + lane16][v_col]);
+                    o_acc[dc] = wmma_f32_fp8_16x16x16(va, pb, o_acc[dc]);
+                }
             }
         }
         __syncthreads();
@@ -2152,9 +2162,9 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_fp8qk_fp8v_kernel(
 }
 
 // ============================================================================
-// Stage 3C-Dense: Dedicated Dense FP8 QK^T + FP8 PV (9 waves/SIMD, zero OOB/sparse in hot loop)
+// Stage 3C-Dense: Dedicated Dense FP8 QK^T + FP8 PV (+ optional Wave32 PV-Skip)
 // ============================================================================
-template <typename T, int D>
+template <typename T, int D, bool ENABLE_PV_SKIP = false>
 __global__ void __launch_bounds__(256) sage_wmma_attn_fp8qk_fp8v_dense_kernel(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ q_tok_sc,
@@ -2166,7 +2176,8 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_fp8qk_fp8v_dense_kernel(
     T* __restrict__ O,
     int S, int S_pad, int H, int nblk, int nqsb,
     int64_t o_ss, int64_t o_sh,
-    float sm_scale)
+    float sm_scale,
+    float pv_skip_log2 = -1000.0f)
 {
     constexpr int BLOCK_M = 128;
     constexpr int BLOCK_N = 64;
@@ -2271,44 +2282,53 @@ __global__ void __launch_bounds__(256) sage_wmma_attn_fp8qk_fp8v_dense_kernel(
         }
 
         float row_max = fmaxf(local_max, H3_SHFL_XOR(local_max, 16));
-        float m_new = fmaxf(m_i, row_max);
-        float alpha = (m_i > -1e29f) ? exp2f(m_i - m_new) : 0.0f;
-        float neg_m_sh = LOG2_448 - m_new;
 
-        v2i32 p_frag[4];
-        float local_sum = 0.0f;
-        #pragma unroll
-        for (int nb = 0; nb < 4; ++nb) {
-            float sc = qk_sc[nb];
-            float p[8];
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                float v = exp2f(fmaf(s_acc[nb][r], sc, neg_m_sh));
-                p[r] = v;
-                local_sum += v;
-            }
-            p_frag[nb][0] = pack_f32x4_to_fp8x4_noclamp(p[0], p[1], p[2], p[3]);
-            p_frag[nb][1] = pack_f32x4_to_fp8x4_noclamp(p[4], p[5], p[6], p[7]);
+        bool wave_skip = false;
+        if constexpr (ENABLE_PV_SKIP) {
+            int skip_ok = (q_actual >= S) || ((m_i > -1e29f) && ((row_max - m_i) < pv_skip_log2));
+            wave_skip = (__all(skip_ok) != 0);
         }
-        float tile_sum = local_sum + H3_SHFL_XOR(local_sum, 16);
 
-        if (alpha != 1.0f) {
+        if (!wave_skip) {
+            float m_new = fmaxf(m_i, row_max);
+            float alpha = (m_i > -1e29f) ? exp2f(m_i - m_new) : 0.0f;
+            float neg_m_sh = LOG2_448 - m_new;
+
+            v2i32 p_frag[4];
+            float local_sum = 0.0f;
             #pragma unroll
-            for (int dc = 0; dc < D_CHUNKS; ++dc) {
-                o_acc[dc] *= alpha;
+            for (int nb = 0; nb < 4; ++nb) {
+                float sc = qk_sc[nb];
+                float p[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    float v = exp2f(fmaf(s_acc[nb][r], sc, neg_m_sh));
+                    p[r] = v;
+                    local_sum += v;
+                }
+                p_frag[nb][0] = pack_f32x4_to_fp8x4_noclamp(p[0], p[1], p[2], p[3]);
+                p_frag[nb][1] = pack_f32x4_to_fp8x4_noclamp(p[4], p[5], p[6], p[7]);
             }
-        }
-        l_i = l_i * alpha + tile_sum;
-        m_i = m_new;
+            float tile_sum = local_sum + H3_SHFL_XOR(local_sum, 16);
 
-        #pragma unroll
-        for (int nb = 0; nb < 4; ++nb) {
-            v2i32 pb = p_frag[nb];
-            int v_col = nb * 16 + kv_half_off;
+            if (alpha != 1.0f) {
+                #pragma unroll
+                for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                    o_acc[dc] *= alpha;
+                }
+            }
+            l_i = l_i * alpha + tile_sum;
+            m_i = m_new;
+
             #pragma unroll
-            for (int dc = 0; dc < D_CHUNKS; ++dc) {
-                v2i32 va = *reinterpret_cast<const v2i32*>(&sVt[dc * 16 + lane16][v_col]);
-                o_acc[dc] = wmma_f32_fp8_16x16x16(va, pb, o_acc[dc]);
+            for (int nb = 0; nb < 4; ++nb) {
+                v2i32 pb = p_frag[nb];
+                int v_col = nb * 16 + kv_half_off;
+                #pragma unroll
+                for (int dc = 0; dc < D_CHUNKS; ++dc) {
+                    v2i32 va = *reinterpret_cast<const v2i32*>(&sVt[dc * 16 + lane16][v_col]);
+                    o_acc[dc] = wmma_f32_fp8_16x16x16(va, pb, o_acc[dc]);
+                }
             }
         }
         __syncthreads();
@@ -2542,11 +2562,18 @@ int h3_sage_sparse_attn_d128_bf16_v2(
 
         if (!use_sparse && !do_pv_skip) {
             hipLaunchKernelGGL(
-                HIP_KERNEL_NAME(sage_wmma_attn_fp8qk_fp8v_dense_kernel<h3_bf16, D>),
+                HIP_KERNEL_NAME(sage_wmma_attn_fp8qk_fp8v_dense_kernel<h3_bf16, D, false>),
                 dim3(nqsb, H), dim3(256), 0, ctx->compute_stream,
                 q_fp8, q_tok_sc, k_fp8, k_qtr_sc, v_tile_fp8, v_mean, v_scale,
                 (h3_bf16*)O,
-                S, S_pad, H, nblk, nqsb, o_ss, o_sh, sm_scale);
+                S, S_pad, H, nblk, nqsb, o_ss, o_sh, sm_scale, -1000.0f);
+        } else if (!use_sparse && do_pv_skip) {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(sage_wmma_attn_fp8qk_fp8v_dense_kernel<h3_bf16, D, true>),
+                dim3(nqsb, H), dim3(256), 0, ctx->compute_stream,
+                q_fp8, q_tok_sc, k_fp8, k_qtr_sc, v_tile_fp8, v_mean, v_scale,
+                (h3_bf16*)O,
+                S, S_pad, H, nblk, nqsb, o_ss, o_sh, sm_scale, pv_skip_log2);
         } else if (do_pv_skip) {
             hipLaunchKernelGGL(
                 HIP_KERNEL_NAME(sage_wmma_attn_fp8qk_fp8v_kernel<h3_bf16, D, true>),
@@ -2617,11 +2644,18 @@ int h3_sage_sparse_attn_d128_bf16_v2(
 
         if (!use_sparse && !do_pv_skip) {
             hipLaunchKernelGGL(
-                HIP_KERNEL_NAME(sage_wmma_attn_fp8v_dense_kernel<h3_bf16, D>),
+                HIP_KERNEL_NAME(sage_wmma_attn_fp8v_dense_kernel<h3_bf16, D, false>),
                 dim3(nqsb, H), dim3(256), 0, ctx->compute_stream,
                 q_i8, q_sc, k_i8, k_sc, v_tile_fp8, v_mean, v_scale,
                 (h3_bf16*)O,
-                S, S_pad, H, nblk, nqsb, o_ss, o_sh, sm_scale);
+                S, S_pad, H, nblk, nqsb, o_ss, o_sh, sm_scale, -1000.0f);
+        } else if (!use_sparse && do_pv_skip) {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(sage_wmma_attn_fp8v_dense_kernel<h3_bf16, D, true>),
+                dim3(nqsb, H), dim3(256), 0, ctx->compute_stream,
+                q_i8, q_sc, k_i8, k_sc, v_tile_fp8, v_mean, v_scale,
+                (h3_bf16*)O,
+                S, S_pad, H, nblk, nqsb, o_ss, o_sh, sm_scale, pv_skip_log2);
         } else if (do_pv_skip) {
             hipLaunchKernelGGL(
                 HIP_KERNEL_NAME(sage_wmma_attn_fp8v_kernel<h3_bf16, D, true>),

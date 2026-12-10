@@ -1249,18 +1249,37 @@ fn sample_cut(
         }
     }
 
+    // Optional RDNA4 HIP ultra-safe Wave32 PV-Skip via H3_RDNA4_PV_SKIP (default OFF -> exact Dense).
+    // Applies only to FP8++ early steps; final BF16-PV detail step always stays exact (-1000.0).
+    let eff_pv_skip_log2 = if req.pv_skip_log2 > -100.0 {
+        req.pv_skip_log2
+    } else if cfg!(feature = "hip") {
+        std::env::var("H3_RDNA4_PV_SKIP")
+            .ok()
+            .and_then(|raw| {
+                let s = raw.trim().to_ascii_lowercase();
+                if s.is_empty() || s == "0" || s == "false" || s == "off" || s == "no" {
+                    None
+                } else if s == "1" || s == "true" || s == "on" || s == "safe" {
+                    Some(-12.0f32)
+                } else {
+                    s.parse::<f32>().ok().filter(|&v| v > -100.0 && v <= 0.0)
+                }
+            })
+            .unwrap_or(-1000.0f32)
+    } else {
+        -1000.0f32
+    };
+
     let detail_fp8_mode = match req.fp8_pv_mode {
         Fp8PvMode::Fp8QkPv | Fp8PvMode::Fp8QkPvDetailBf16 => 2,
         Fp8PvMode::All => 1,
         Fp8PvMode::Step0Only | Fp8PvMode::Off => 0,
     };
-    let detail_pv_skip = if matches!(
-        req.fp8_pv_mode,
-        Fp8PvMode::Step0Only | Fp8PvMode::Fp8QkPv | Fp8PvMode::Fp8QkPvDetailBf16
-    ) {
+    let detail_pv_skip = if matches!(req.fp8_pv_mode, Fp8PvMode::Step0Only | Fp8PvMode::Off) {
         -1000.0f32
     } else {
-        req.pv_skip_log2
+        eff_pv_skip_log2
     };
     let attn_mode = if req.use_sparse_attn {
         DitAttentionMode::SparseInt8 {
@@ -1316,13 +1335,10 @@ fn sample_cut(
                 Fp8PvMode::Fp8QkPv => "FP8++(mma_fp8.mma_fp8)",
                 Fp8PvMode::Fp8QkPvDetailBf16 => "FP8++(Early)+BF16-Final",
             };
-            let skip_tag = if req.pv_skip_log2 > -100.0
-                && !matches!(
-                    req.fp8_pv_mode,
-                    Fp8PvMode::Off | Fp8PvMode::Fp8QkPv | Fp8PvMode::Fp8QkPvDetailBf16
-                )
+            let skip_tag = if eff_pv_skip_log2 > -100.0
+                && !matches!(req.fp8_pv_mode, Fp8PvMode::Off)
             {
-                format!(",pvskip={:.1}", req.pv_skip_log2)
+                format!(",pvskip={:.1}", eff_pv_skip_log2)
             } else {
                 String::new()
             };
@@ -1375,13 +1391,10 @@ fn sample_cut(
                 Fp8PvMode::Step0Only | Fp8PvMode::All => 1,
                 Fp8PvMode::Off => 0,
             };
-            let step0_pv_skip = if matches!(
-                req.fp8_pv_mode,
-                Fp8PvMode::Fp8QkPv | Fp8PvMode::Fp8QkPvDetailBf16
-            ) {
+            let step0_pv_skip = if matches!(req.fp8_pv_mode, Fp8PvMode::Off) {
                 -1000.0f32
             } else {
-                req.pv_skip_log2
+                eff_pv_skip_log2
             };
             if req.dense_first_step {
                 DitAttentionMode::SparseInt8 {

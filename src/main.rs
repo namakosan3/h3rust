@@ -858,7 +858,8 @@ Generate Options (Ref2VA + AddGuide / FL2VA):
   --dense-fp8                       100% Dense full-previz mma_fp8.mma_fp8 (--fp8-attn --sparse-tau 0 --previz-band-sec 0 --pv-skip -1000)
   --dense-fp8-hq                    100% Dense hybrid: mma_fp8.mma_fp8 on early steps + exact INT8-QK/BF16-PV on final detail step (default)
   --no-fp8-pv                       Use exact BF16 PV TensorCore MMA on all steps (highest fidelity)
-  --pv-skip <log2_thresh>           SpargeAttn dynamic PV-Skip threshold in log2 space (default: -1000 disabled; e.g. -10.0 for --fp8-pv)
+  --pv-skip <log2_thresh>           SpargeAttn dynamic PV-Skip threshold in log2 space (default: -1000 disabled; e.g. -12.0 ultra-safe)
+  --rdna4-pv-skip                   RDNA4 HIP opt-in: enable ultra-safe Wave32 PV-Skip (-12.0 = 2^-12) on FP8++ early steps (or set H3_RDNA4_PV_SKIP=1/-12/-10)
   --previz-band-sec <sec>           Previz temporal-band half-width in seconds for sparse steps (default: 0 disabled; e.g. 1.5–2.0 for sparse)
   --previz-scale <f32>              Spatial scale for --ref-video previz encoding (default: 0.5 = half W/H, keeps all frames; 1.0 = native)
   --video-vae-int8                  Enable fast W8A8 CUTLASS INT8 Video VAE decoder (default: on, PSNR 51.78 dB)
@@ -1063,14 +1064,12 @@ fn parse_generate_args(args: &[String]) -> Result<ParsedGenerate, String> {
                         req.fp8_pv_mode = pipeline::Fp8PvMode::Fp8QkPv;
                         req.sparse_tau = 0.0;
                         req.previz_band_sec = 0.0;
-                        req.pv_skip_log2 = -1000.0;
                     }
                     "fp8-hq" | "fp8++_hq" | "dense-fp8-hq" | "fp8_hq" => {
                         req.use_sparse_attn = true;
                         req.fp8_pv_mode = pipeline::Fp8PvMode::Fp8QkPvDetailBf16;
                         req.sparse_tau = 0.0;
                         req.previz_band_sec = 0.0;
-                        req.pv_skip_log2 = -1000.0;
                     }
                     _ => req.use_sparse_attn = true,
                 }
@@ -1093,19 +1092,22 @@ fn parse_generate_args(args: &[String]) -> Result<ParsedGenerate, String> {
                 req.fp8_pv_mode = pipeline::Fp8PvMode::Fp8QkPv;
                 req.sparse_tau = 0.0;
                 req.previz_band_sec = 0.0;
-                req.pv_skip_log2 = -1000.0;
             }
             "--dense-fp8-hq" => {
                 req.use_sparse_attn = true;
                 req.fp8_pv_mode = pipeline::Fp8PvMode::Fp8QkPvDetailBf16;
                 req.sparse_tau = 0.0;
                 req.previz_band_sec = 0.0;
-                req.pv_skip_log2 = -1000.0;
             }
             "--no-fp8-pv" => req.fp8_pv_mode = pipeline::Fp8PvMode::Off,
             "--pv-skip" => {
                 let s = next(&mut i, flag)?;
                 req.pv_skip_log2 = s.parse().map_err(|_| format!("invalid --pv-skip '{}'", s))?;
+            }
+            "--rdna4-pv-skip" => {
+                // Ultra-safe RDNA4 Wave32 PV-Skip (2^-12 = 0.024% threshold on FP8++ early steps;
+                // final BF16-PV detail step always remains exact).
+                req.pv_skip_log2 = -12.0;
             }
             "--previz-band-sec" => {
                 let s = next(&mut i, flag)?;
