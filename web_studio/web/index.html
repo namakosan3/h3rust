@@ -836,11 +836,34 @@
             <input id="vqBusInput" type="text" placeholder="01" />
           </div>
           <div class="field">
-            <label for="vqTokenInput" data-i18n="vq_token_label">認証トークン（任意）</label>
-            <input id="vqTokenInput" type="password" placeholder="H3RUST_REMOTE_TOKEN" />
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <label for="vqTokenInput" data-i18n="vq_token_label">認証トークン（任意）</label>
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;cursor:pointer;margin:0;">
+                <input id="vqNoAuthCheck" type="checkbox" checked />
+                <span data-i18n="vq_no_auth">トークン認証なし</span>
+              </label>
+            </div>
+            <input id="vqTokenInput" type="password" placeholder="認証なし" disabled />
           </div>
         </div>
         <div id="vqStatusMsg" class="status-msg"></div>
+        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0 10px;" />
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px;" data-i18n="vq_srv_title">この Studio の受け入れ設定（別 PC から呼ばれる側）</div>
+        <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:8px;">
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+            <input id="vqSrvAllowCheck" type="checkbox" checked />
+            <span data-i18n="vq_srv_allow">他 PC からの接続を受け入れる</span>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+            <input id="vqSrvNoAuthCheck" type="checkbox" checked />
+            <span data-i18n="vq_srv_no_auth">トークン認証なし（LAN 内向け）</span>
+          </label>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input id="vqSrvTokenInput" type="password" style="flex:1;" placeholder="トークン認証ありの場合のみ入力" disabled />
+          <button type="button" id="btnVqSrvSave" class="btn btn-sm" data-i18n="vq_srv_save">受け入れ設定を保存</button>
+        </div>
+        <div id="vqSrvStatusMsg" class="status-msg"></div>
       </div>
       <div class="app-dialog-foot">
         <button type="button" id="btnVqRefresh" class="btn btn-sm" data-i18n="vq_refresh_btn">↻ 再確認</button>

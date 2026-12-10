@@ -60,7 +60,7 @@
 - `keep_model: true` の場合、別 GPU へ切り替えても他 GPU のモデルは解放されず、`keep_model: false` または `unload_now: true` の明示指定時に解放されます。
 - 対象 GPU に実行中またはキュー待機中のジョブが残っている間は、その GPU の `keep_model` 解除およびモデル解放はできません（先に `cancel_generation` でキューを取り消してください）。
 - `rdna4_fast_mode: true` を指定すると、AMD RDNA4 GPU 利用時に追加の高速化オプションを有効にします（既定 `false`、非対象 GPU では無視されます）。
-- 仮想キューを登録すると、その GPU は `id@PCI` 形式（例: `pc-5070ti@01`）の `gpu_pci_bus` として `list_gpus` に表示され、ローカル GPU と同様に `configure_runtime` や `generate_video` で指定できます（素材と生成結果は呼び出し元 Studio 側で一元管理されます）。
+- 仮想キューを登録すると、その GPU は `id@PCI` 形式（例: `pc-5070ti@01`）の `gpu_pci_bus` として `list_gpus` に表示され、ローカル GPU と同様に `configure_runtime` や `generate_video` で指定できます（素材と生成結果は呼び出し元 Studio 側で一元管理されます）。トークン認証を使わない場合は `token` を省略または空文字にして登録できます。
 
 ### 3-2. プロジェクト・カット管理
 

@@ -4083,10 +4083,12 @@ function bindEvents() {
       const gpuSummary = Array.isArray(n.gpus) && n.gpus.length
         ? n.gpus.map((g) => `${g.pci_bus} (${shortGpuName(g.name || "GPU")})`).join(", ")
         : n.error || "-";
+      const authBadge = n.has_token ? t("vq_auth_token_badge") : t("vq_auth_none_badge");
       left.innerHTML = `
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <strong>${escapeHtml(n.name || n.id)}</strong>
           <span class="badge badge-muted">${escapeHtml(n.id)}</span>
+          <span class="badge badge-muted">${escapeHtml(authBadge)}</span>
           <span style="font-size:11px;font-weight:600;color:${badgeColor};">● ${escapeHtml(badgeTxt)}</span>
         </div>
         <div style="font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all;">${escapeHtml(n.url)}${n.gpu_pci_bus ? ` (PCI ${escapeHtml(n.gpu_pci_bus)})` : ""}</div>
@@ -4135,10 +4137,31 @@ function bindEvents() {
     }
   };
 
+  const syncVqTokenInputs = () => {
+    if ($("vqNoAuthCheck") && $("vqTokenInput")) {
+      const noAuth = $("vqNoAuthCheck").checked;
+      $("vqTokenInput").disabled = noAuth;
+      if (noAuth) $("vqTokenInput").value = "";
+      $("vqTokenInput").placeholder = noAuth ? "認証なし" : "H3RUST_REMOTE_TOKEN";
+    }
+    if ($("vqSrvNoAuthCheck") && $("vqSrvTokenInput")) {
+      const srvNoAuth = $("vqSrvNoAuthCheck").checked;
+      $("vqSrvTokenInput").disabled = srvNoAuth;
+      if (srvNoAuth) $("vqSrvTokenInput").value = "";
+      $("vqSrvTokenInput").placeholder = srvNoAuth ? "認証なし（LAN 内向け）" : "共有トークンを入力";
+    }
+  };
+
   const refreshVqModalAndGpus = async () => {
     try {
-      const data = await api("/api/remote-nodes?check=1");
+      const [data, srv] = await Promise.all([
+        api("/api/remote-nodes?check=1"),
+        api("/api/remote-server-config"),
+      ]);
       renderVqList(data.nodes || []);
+      if ($("vqSrvAllowCheck")) $("vqSrvAllowCheck").checked = srv.allow_remote !== false;
+      if ($("vqSrvNoAuthCheck")) $("vqSrvNoAuthCheck").checked = !srv.require_token;
+      syncVqTokenInputs();
       const g = await api("/api/gpus");
       if (state.system) state.system.gpus = g.gpus || [];
       renderGpuSelect(g.gpus || []);
@@ -4149,10 +4172,14 @@ function bindEvents() {
 
   const openVqModal = async () => {
     $("vqStatusMsg").textContent = "";
+    if ($("vqSrvStatusMsg")) $("vqSrvStatusMsg").textContent = "";
+    syncVqTokenInputs();
     $("virtualQueueModal").classList.remove("hidden");
     await refreshVqModalAndGpus();
   };
   const closeVqModal = () => $("virtualQueueModal").classList.add("hidden");
+  if ($("vqNoAuthCheck")) $("vqNoAuthCheck").addEventListener("change", syncVqTokenInputs);
+  if ($("vqSrvNoAuthCheck")) $("vqSrvNoAuthCheck").addEventListener("change", syncVqTokenInputs);
   if ($("btnVirtualQueues")) $("btnVirtualQueues").addEventListener("click", openVqModal);
   if ($("btnCloseVqModal")) $("btnCloseVqModal").addEventListener("click", closeVqModal);
   if ($("virtualQueueModal")) {
@@ -4161,12 +4188,39 @@ function bindEvents() {
     });
   }
   if ($("btnVqRefresh")) $("btnVqRefresh").addEventListener("click", refreshVqModalAndGpus);
+  if ($("btnVqSrvSave")) {
+    $("btnVqSrvSave").addEventListener("click", async () => {
+      const allow_remote = $("vqSrvAllowCheck") ? $("vqSrvAllowCheck").checked : true;
+      const no_auth = $("vqSrvNoAuthCheck") ? $("vqSrvNoAuthCheck").checked : true;
+      const token = ($("vqSrvTokenInput") ? $("vqSrvTokenInput").value : "").trim();
+      $("vqSrvStatusMsg").textContent = "保存中...";
+      try {
+        const res = await api("/api/remote-server-config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            allow_remote,
+            require_token: !no_auth,
+            no_auth,
+            token: no_auth ? "" : token || undefined,
+          }),
+        });
+        $("vqSrvStatusMsg").textContent = res.require_token
+          ? "保存しました（トークン認証あり）"
+          : "保存しました（トークン認証なし）";
+        if ($("vqSrvTokenInput")) $("vqSrvTokenInput").value = "";
+      } catch (err) {
+        $("vqSrvStatusMsg").textContent = String(err.message || err);
+      }
+    });
+  }
   if ($("btnVqSave")) {
     $("btnVqSave").addEventListener("click", async () => {
       const id = ($("vqIdInput").value || "").trim();
       const name = ($("vqNameInput").value || "").trim();
       const url = ($("vqUrlInput").value || "").trim();
       const gpu_pci_bus = ($("vqBusInput").value || "").trim();
+      const no_auth = $("vqNoAuthCheck") ? $("vqNoAuthCheck").checked : true;
       const token = ($("vqTokenInput").value || "").trim();
       if (!id || !url) {
         $("vqStatusMsg").textContent = "ID と URL を入力してください。";
@@ -4182,7 +4236,8 @@ function bindEvents() {
             name: name || id,
             url,
             gpu_pci_bus: gpu_pci_bus || null,
-            token: token || undefined,
+            no_auth,
+            token: no_auth ? "" : token || undefined,
             enabled: true,
             test_connection: true,
           }),

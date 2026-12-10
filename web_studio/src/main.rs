@@ -280,6 +280,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         ("POST", ["api", "remote-nodes"]) => handle_upsert_remote_node(&mut stream, &req, &state),
         ("DELETE", ["api", "remote-nodes", nid]) => handle_delete_remote_node(&mut stream, nid, &state),
         ("POST", ["api", "remote-nodes", nid, "probe"]) => handle_probe_remote_node(&mut stream, nid, &state),
+        ("GET", ["api", "remote-server-config"]) => {
+            let sc = remote::RemoteServerConfig::load(&state.cfg);
+            send_json(&mut stream, 200, &sc.to_public_json());
+        }
+        ("POST", ["api", "remote-server-config"]) => handle_save_remote_server_config(&mut stream, &req, &state),
         // Inbound Remote Execution API (Remote Studio worker endpoints)
         ("GET", ["api", "remote", "info"]) => handle_remote_info(&mut stream, &req, &state),
         ("POST", ["api", "remote", "preview-plan"]) => handle_remote_preview_plan(&mut stream, &req, &state),
@@ -2213,7 +2218,16 @@ fn handle_upsert_remote_node(stream: &mut TcpStream, req: &HttpRequest, state: &
         return;
     };
     let name = body.get_str("name");
-    let token = body.get_str("token");
+    let no_auth = body.get_bool("no_auth").unwrap_or(false);
+    let token = if no_auth {
+        Some("")
+    } else {
+        body.get("token").and_then(|v| match v {
+            JsonValue::Null => Some(""),
+            JsonValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        })
+    };
     let gpu_pci_bus = body.get("gpu_pci_bus").and_then(|v| match v {
         JsonValue::Null => Some(""),
         JsonValue::Str(s) => Some(s.as_str()),
@@ -2279,6 +2293,47 @@ fn handle_probe_remote_node(stream: &mut TcpStream, nid: &str, state: &AppState)
     };
     let probe = remote::probe_remote_node(&node, 2500);
     send_json(stream, 200, &probe.to_json());
+}
+
+fn handle_save_remote_server_config(stream: &mut TcpStream, req: &HttpRequest, state: &AppState) {
+    let body = match parse_body_json(req) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let mut sc = remote::RemoteServerConfig::load(&state.cfg);
+    if let Some(a) = body.get_bool("allow_remote") {
+        sc.allow_remote = a;
+    }
+    if let Some(rt) = body.get_bool("require_token") {
+        sc.require_token = rt;
+    }
+    if body.get_bool("no_auth").unwrap_or(false) {
+        sc.require_token = false;
+        sc.token.clear();
+    } else if let Some(v) = body.get("token") {
+        match v {
+            JsonValue::Null => sc.token.clear(),
+            JsonValue::Str(s) => sc.token = s.trim().to_string(),
+            _ => {}
+        }
+    }
+    if sc.require_token && sc.token.trim().is_empty() {
+        send_error(stream, 400, "トークン認証を有効にする場合はトークンを入力してください");
+        return;
+    }
+    if let Err(e) = sc.save(&state.cfg) {
+        send_error(stream, 500, &e);
+        return;
+    }
+    let mut m = match sc.to_public_json() {
+        JsonValue::Object(obj) => obj,
+        _ => JsonValue::obj(),
+    };
+    m.insert("ok".into(), JsonValue::Bool(true));
+    send_json(stream, 200, &JsonValue::from_obj(m));
 }
 
 // ============================================================================

@@ -1057,7 +1057,11 @@ fn tool_register_virtual_queue(state: &AppState, args: &JsonValue) -> JsonValue 
         return tool_err("url is required");
     };
     let name = args.get_str("name");
-    let token = args.get_str("token");
+    let token = args.get("token").and_then(|v| match v {
+        JsonValue::Null => Some(""),
+        JsonValue::Str(s) => Some(s.as_str()),
+        _ => None,
+    });
     let gpu_pci_bus = args.get("gpu_pci_bus").and_then(|v| match v {
         JsonValue::Null => Some(""),
         JsonValue::Str(s) => Some(s.as_str()),
@@ -3431,7 +3435,7 @@ pub fn tools_manifest() -> JsonValue {
                 ("url", prop("string", "Base URL of the remote h3rust Studio (e.g. 'http://192.168.1.50:7860').")),
                 ("name", prop("string", "Optional display label for this virtual queue.")),
                 ("gpu_pci_bus", prop("string", "Optional remote GPU PCI bus ID to expose only that GPU (omit to expose all GPUs on the remote PC).")),
-                ("token", prop("string", "Optional authentication token if configured on the remote Studio.")),
+                ("token", prop("string", "Optional authentication token (omit or pass empty/null for no authentication).")),
                 ("enabled", prop("boolean", "Enable or disable this virtual queue (default true).")),
                 ("test_connection", prop("boolean", "Check connectivity and discover remote GPUs immediately (default true).")),
             ],

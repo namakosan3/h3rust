@@ -969,15 +969,70 @@ pub fn collect_take_asset_refs(
 }
 
 // ============================================================================
-// Inbound Remote Server Helpers (Remote Studio side: /api/remote/*)
+// Inbound Remote Server Configuration (Remote Studio side: /api/remote/*)
 // ============================================================================
 
-pub fn check_remote_auth(req: &HttpRequest, cfg: &AppConfig) -> Result<(), (u16, String)> {
-    if !cfg.remote_allow {
-        return Err((403, "Remote execution is disabled on this Studio instance (H3RUST_REMOTE_ALLOW=0).".to_string()));
+#[derive(Debug, Clone)]
+pub struct RemoteServerConfig {
+    pub allow_remote: bool,
+    pub require_token: bool,
+    pub token: String,
+}
+
+impl RemoteServerConfig {
+    fn config_path(cfg: &AppConfig) -> PathBuf {
+        cfg.data_dir.join("remote_server.json")
     }
-    let expected = cfg.remote_token.trim();
-    if expected.is_empty() {
+
+    pub fn load(cfg: &AppConfig) -> Self {
+        let mut sc = Self {
+            allow_remote: cfg.remote_allow,
+            require_token: !cfg.remote_token.trim().is_empty(),
+            token: cfg.remote_token.trim().to_string(),
+        };
+        let p = Self::config_path(cfg);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Ok(v) = json::parse_json(&raw) {
+                if let Some(a) = v.get_bool("allow_remote") {
+                    sc.allow_remote = a;
+                }
+                if let Some(rt) = v.get_bool("require_token") {
+                    sc.require_token = rt;
+                }
+                if let Some(tok) = v.get_str("token") {
+                    sc.token = tok.trim().to_string();
+                }
+            }
+        }
+        sc
+    }
+
+    pub fn save(&self, cfg: &AppConfig) -> Result<(), String> {
+        fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("mkdir data_dir: {}", e))?;
+        let mut m = JsonValue::obj();
+        m.insert("allow_remote".into(), JsonValue::Bool(self.allow_remote));
+        m.insert("require_token".into(), JsonValue::Bool(self.require_token));
+        m.insert("token".into(), JsonValue::Str(self.token.clone()));
+        fs::write(Self::config_path(cfg), JsonValue::from_obj(m).to_pretty_string())
+            .map_err(|e| format!("save remote_server.json: {}", e))
+    }
+
+    pub fn to_public_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("allow_remote".into(), JsonValue::Bool(self.allow_remote));
+        m.insert("require_token".into(), JsonValue::Bool(self.require_token));
+        m.insert("has_token".into(), JsonValue::Bool(!self.token.trim().is_empty()));
+        JsonValue::from_obj(m)
+    }
+}
+
+pub fn check_remote_auth(req: &HttpRequest, cfg: &AppConfig) -> Result<(), (u16, String)> {
+    let sc = RemoteServerConfig::load(cfg);
+    if !sc.allow_remote {
+        return Err((403, "Remote execution is disabled on this Studio instance.".to_string()));
+    }
+    let expected = sc.token.trim();
+    if !sc.require_token || expected.is_empty() {
         return Ok(());
     }
     let provided = req
