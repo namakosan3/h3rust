@@ -1138,6 +1138,7 @@ pub fn build_remote_synthetic_plan_inputs(
                 ext,
                 size: fs::metadata(&proj_path).map(|m| m.len()).unwrap_or(0),
                 created_at: 0,
+                prompt: String::new(),
             },
         );
         Some(id)
@@ -1265,21 +1266,15 @@ pub fn build_remote_synthetic_plan_inputs(
     let proj = ProjectData {
         id: cache_proj_id.to_string(),
         name: "Remote Cache".to_string(),
+        work_title: String::new(),
+        comment: String::new(),
         created_at: 0,
         updated_at: 0,
         default_width: width,
         default_height: height,
         default_fps: fps,
         last_selected_cut_id: None,
-        cuts: vec![CutRecord {
-            id: "remote".to_string(),
-            number: 0,
-            name: "Remote".to_string(),
-            active_take_id: None,
-            link_source: None,
-            settings: None,
-            created_at: 0,
-        }],
+        cuts: vec![CutRecord::new("remote".to_string(), 0, "Remote".to_string(), 0)],
         assets: asset_map,
         takes: Vec::new(),
         renders: Vec::new(),

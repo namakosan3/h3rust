@@ -15,6 +15,103 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Format Unix epoch seconds as compact ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+/// Zero-dependency conversion (Howard Hinnant civil-from-days algorithm).
+pub fn format_unix_iso(ts: u64) -> String {
+    if ts == 0 {
+        return String::new();
+    }
+    let days = (ts / 86_400) as i64;
+    let secs = ts % 86_400;
+    let hour = secs / 3_600;
+    let min = (secs % 3_600) / 60;
+    let sec = secs % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, hour, min, sec)
+}
+
+pub fn append_revision_line(existing: &str, note: &str, ts: u64) -> String {
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return existing.to_string();
+    }
+    let line = format!("{} {}", format_unix_iso(ts), trimmed);
+    if existing.trim().is_empty() {
+        line
+    } else {
+        format!("{}\n{}", existing.trim_end(), line)
+    }
+}
+
+/// Normalize a structured dialogue array/string input into compact stored text.
+pub fn encode_dialogue_param(v: &JsonValue) -> Result<String, String> {
+    match v {
+        JsonValue::Str(s) => Ok(s.clone()),
+        JsonValue::Null => Ok(String::new()),
+        JsonValue::Array(items) => {
+            if items.is_empty() {
+                return Ok(String::new());
+            }
+            let mut out_arr = Vec::with_capacity(items.len());
+            for item in items {
+                let mut obj = JsonValue::obj();
+                obj.insert(
+                    "speaker".into(),
+                    JsonValue::Str(item.get_str("speaker").unwrap_or("").trim().to_string()),
+                );
+                obj.insert(
+                    "text".into(),
+                    JsonValue::Str(item.get_str("text").unwrap_or("").to_string()),
+                );
+                let tags_of = |key: &str| -> JsonValue {
+                    let vals = item
+                        .get(key)
+                        .and_then(JsonValue::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(JsonValue::as_str)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| JsonValue::Str(s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    JsonValue::Array(vals)
+                };
+                obj.insert("emotion_tags".into(), tags_of("emotion_tags"));
+                obj.insert("style_tags".into(), tags_of("style_tags"));
+                out_arr.push(JsonValue::from_obj(obj));
+            }
+            Ok(JsonValue::Array(out_arr).to_json_string())
+        }
+        _ => Err("dialogue must be an array of objects or a string".to_string()),
+    }
+}
+
+/// Return structured dialogue as a JSON array when valid JSON array text, otherwise as string.
+pub fn dialogue_json_value(raw: &str) -> JsonValue {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        if let Ok(parsed) = json::parse_json(trimmed) {
+            if matches!(parsed, JsonValue::Array(_)) {
+                return parsed;
+            }
+        }
+    }
+    JsonValue::Str(raw.to_string())
+}
+
 pub fn make_unique_id(prefix: &str) -> String {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -116,6 +213,7 @@ pub struct AssetMeta {
     pub ext: String,
     pub size: u64,
     pub created_at: u64,
+    pub prompt: String,
 }
 
 impl AssetMeta {
@@ -131,6 +229,9 @@ impl AssetMeta {
         m.insert("ext".into(), JsonValue::Str(self.ext.clone()));
         m.insert("size".into(), JsonValue::Number(self.size as f64));
         m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
+        if !self.prompt.is_empty() {
+            m.insert("prompt".into(), JsonValue::Str(self.prompt.clone()));
+        }
         JsonValue::from_obj(m)
     }
 
@@ -142,6 +243,7 @@ impl AssetMeta {
             ext: v.get_str("ext").unwrap_or("bin").to_string(),
             size: v.get_u64("size").unwrap_or(0),
             created_at: v.get_u64("created_at").unwrap_or(0),
+            prompt: v.get_str("prompt").unwrap_or("").to_string(),
         })
     }
 }
@@ -292,22 +394,98 @@ impl TakeAssets {
 }
 
 #[derive(Debug, Clone)]
+pub struct SfxFileEntry {
+    pub name: String,
+    pub asset: String,
+    pub prompt: String,
+}
+
+impl SfxFileEntry {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("name".into(), JsonValue::Str(self.name.clone()));
+        m.insert("asset".into(), JsonValue::Str(self.asset.clone()));
+        if !self.prompt.is_empty() {
+            m.insert("prompt".into(), JsonValue::Str(self.prompt.clone()));
+        }
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let asset = v.get_str("asset").filter(|s| !s.trim().is_empty())?.trim().to_string();
+        let name = v.get_str("name").unwrap_or("").trim().to_string();
+        let prompt = v.get_str("prompt").unwrap_or("").to_string();
+        Some(Self { name, asset, prompt })
+    }
+
+    pub fn parse_array(v: &JsonValue) -> Vec<Self> {
+        v.as_array()
+            .map(|arr| arr.iter().filter_map(Self::from_json).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CutRecord {
     pub id: String,
     pub number: i32,
     pub name: String,
+    pub scene_number: String,
+    pub scene_name: String,
+    pub script: String,
+    pub dialogue: String,
+    pub sound_effects: String,
+    pub sfx_files: Vec<SfxFileEntry>,
+    pub revision_history: String,
+    pub comment: String,
+    pub adopted: bool,
     pub active_take_id: Option<String>,
     pub link_source: Option<CutLinkSource>,
     pub settings: Option<JsonValue>,
     pub created_at: u64,
+    pub updated_at: u64,
 }
 
 impl CutRecord {
+    pub fn new(id: String, number: i32, name: String, now: u64) -> Self {
+        Self {
+            id,
+            number,
+            name,
+            scene_number: String::new(),
+            scene_name: String::new(),
+            script: String::new(),
+            dialogue: String::new(),
+            sound_effects: String::new(),
+            sfx_files: Vec::new(),
+            revision_history: String::new(),
+            comment: String::new(),
+            adopted: true,
+            active_take_id: None,
+            link_source: None,
+            settings: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = JsonValue::obj();
         m.insert("id".into(), JsonValue::Str(self.id.clone()));
         m.insert("number".into(), JsonValue::Number(self.number as f64));
         m.insert("name".into(), JsonValue::Str(self.name.clone()));
+        m.insert("scene_number".into(), JsonValue::Str(self.scene_number.clone()));
+        m.insert("scene_name".into(), JsonValue::Str(self.scene_name.clone()));
+        m.insert("script".into(), JsonValue::Str(self.script.clone()));
+        m.insert("dialogue".into(), JsonValue::Str(self.dialogue.clone()));
+        m.insert("sound_effects".into(), JsonValue::Str(self.sound_effects.clone()));
+        m.insert(
+            "sfx_files".into(),
+            JsonValue::Array(self.sfx_files.iter().map(SfxFileEntry::to_json).collect()),
+        );
+        m.insert("revision_history".into(), JsonValue::Str(self.revision_history.clone()));
+        m.insert("comment".into(), JsonValue::Str(self.comment.clone()));
+        m.insert("adopted".into(), JsonValue::Bool(self.adopted));
         m.insert(
             "active_take_id".into(),
             self.active_take_id.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
@@ -324,6 +502,7 @@ impl CutRecord {
             self.settings.clone().unwrap_or(JsonValue::Null),
         );
         m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
+        m.insert("updated_at".into(), JsonValue::Number(self.updated_at as f64));
         JsonValue::from_obj(m)
     }
 
@@ -332,14 +511,26 @@ impl CutRecord {
             JsonValue::Object(_) => Some(s.clone()),
             _ => None,
         });
+        let created_at = v.get_u64("created_at").unwrap_or(0);
+        let updated_at = v.get_u64("updated_at").unwrap_or(created_at);
         Some(Self {
             id: v.get_str("id")?.to_string(),
             number: v.get_i64("number").unwrap_or(0) as i32,
             name: v.get_str("name").unwrap_or("").to_string(),
+            scene_number: v.get_str("scene_number").unwrap_or("").to_string(),
+            scene_name: v.get_str("scene_name").unwrap_or("").to_string(),
+            script: v.get_str("script").unwrap_or("").to_string(),
+            dialogue: v.get_str("dialogue").unwrap_or("").to_string(),
+            sound_effects: v.get_str("sound_effects").unwrap_or("").to_string(),
+            sfx_files: v.get("sfx_files").map(SfxFileEntry::parse_array).unwrap_or_default(),
+            revision_history: v.get_str("revision_history").unwrap_or("").to_string(),
+            comment: v.get_str("comment").unwrap_or("").to_string(),
+            adopted: v.get_bool("adopted").unwrap_or(true),
             active_take_id: v.get_str("active_take_id").map(String::from),
             link_source: v.get("link_source").and_then(CutLinkSource::from_json),
             settings,
-            created_at: v.get_u64("created_at").unwrap_or(0),
+            created_at,
+            updated_at,
         })
     }
 }
@@ -592,6 +783,8 @@ impl RenderRecord {
 pub struct ProjectData {
     pub id: String,
     pub name: String,
+    pub work_title: String,
+    pub comment: String,
     pub created_at: u64,
     pub updated_at: u64,
     pub default_width: usize,
@@ -609,6 +802,8 @@ impl ProjectData {
         let mut m = JsonValue::obj();
         m.insert("id".into(), JsonValue::Str(self.id.clone()));
         m.insert("name".into(), JsonValue::Str(self.name.clone()));
+        m.insert("work_title".into(), JsonValue::Str(self.work_title.clone()));
+        m.insert("comment".into(), JsonValue::Str(self.comment.clone()));
         m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
         m.insert("updated_at".into(), JsonValue::Number(self.updated_at as f64));
         m.insert("default_width".into(), JsonValue::Number(self.default_width as f64));
@@ -669,6 +864,8 @@ impl ProjectData {
         Some(Self {
             id: v.get_str("id")?.to_string(),
             name: v.get_str("name").unwrap_or("Untitled").to_string(),
+            work_title: v.get_str("work_title").unwrap_or("").to_string(),
+            comment: v.get_str("comment").unwrap_or("").to_string(),
             created_at: v.get_u64("created_at").unwrap_or(0),
             updated_at: v.get_u64("updated_at").unwrap_or(0),
             default_width: v.get_u64("default_width").unwrap_or(1280) as usize,
@@ -689,6 +886,8 @@ impl ProjectData {
         let mut m = JsonValue::obj();
         m.insert("id".into(), JsonValue::Str(self.id.clone()));
         m.insert("name".into(), JsonValue::Str(self.name.clone()));
+        m.insert("work_title".into(), JsonValue::Str(self.work_title.clone()));
+        m.insert("comment".into(), JsonValue::Str(self.comment.clone()));
         m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
         m.insert("updated_at".into(), JsonValue::Number(self.updated_at as f64));
         m.insert("default_width".into(), JsonValue::Number(self.default_width as f64));
@@ -771,6 +970,8 @@ impl ProjectStore {
             } else {
                 name.trim().to_string()
             },
+            work_title: String::new(),
+            comment: String::new(),
             created_at: now,
             updated_at: now,
             default_width: width,
@@ -778,15 +979,7 @@ impl ProjectStore {
             default_fps: fps,
             last_selected_cut_id: Some(initial_cut_id.clone()),
             assets: BTreeMap::new(),
-            cuts: vec![CutRecord {
-                id: initial_cut_id,
-                number: 0,
-                name: "Cut 0".to_string(),
-                active_take_id: None,
-                link_source: None,
-                settings: None,
-                created_at: now,
-            }],
+            cuts: vec![CutRecord::new(initial_cut_id, 0, "Cut 0".to_string(), now)],
             takes: Vec::new(),
             renders: Vec::new(),
         };
@@ -853,6 +1046,7 @@ impl ProjectStore {
             ext,
             size: bytes.len() as u64,
             created_at: now_unix_secs(),
+            prompt: String::new(),
         };
         let dst = adir.join(meta.file_name());
         if !dst.is_file() {
@@ -972,11 +1166,16 @@ impl ProjectStore {
         for t in &proj.takes {
             t.assets.collect_ids(&mut still_referenced);
         }
-        // Also protect any asset currently referenced by a Cut's persisted Generation Settings
+        // Also protect any asset currently referenced by a Cut's persisted Generation Settings or SFX files
         for c in &proj.cuts {
             if let Some(ref settings) = c.settings {
                 if let Some(assets_v) = settings.get("assets") {
                     TakeAssets::from_json(assets_v).collect_ids(&mut still_referenced);
+                }
+            }
+            for sfx in &c.sfx_files {
+                if !sfx.asset.is_empty() {
+                    still_referenced.insert(sfx.asset.clone());
                 }
             }
         }

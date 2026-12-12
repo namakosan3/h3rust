@@ -9,7 +9,8 @@ use crate::http::{
 use crate::json::{self, JsonValue};
 use crate::media;
 use crate::store::{
-    CutLinkSource, CutRecord, KeyframeEntry, ProjectData, ProjectStore, TakeAssets, TakeRecord,
+    CutLinkSource, CutRecord, KeyframeEntry, ProjectData, ProjectStore, SfxFileEntry, TakeAssets,
+    TakeRecord, append_revision_line, dialogue_json_value, encode_dialogue_param, format_unix_iso,
     make_unique_id, mime_from_ext, now_unix_secs, sanitize_id,
 };
 use crate::zip_io;
@@ -436,16 +437,19 @@ fn dispatch_tool(state: &AppState, sid: Option<&str>, name: &str, args: &JsonVal
         "list_projects" => tool_list_projects(state, sid),
         "create_project" => tool_create_project(state, sid, args),
         "select_project" => tool_select_project(state, sid, args),
+        "project_details" => tool_project_details(state, sid, args),
         "backup_project" => tool_backup_project(state, sid, args),
         "delete_project" => tool_delete_project(state, sid, args),
         "list_cuts" => tool_list_cuts(state, sid, args),
         "create_cut" => tool_create_cut(state, sid, args),
         "select_cut" => tool_select_cut(state, sid, args),
         "update_cut" => tool_update_cut(state, sid, args),
+        "cut_details" => tool_cut_details(state, sid, args),
         "delete_cut" => tool_delete_cut(state, sid, args),
         "list_presets" => tool_list_presets(state),
         "configure_cut" => tool_configure_cut(state, sid, args),
         "set_cut_materials" => tool_set_cut_materials(state, sid, args),
+        "asset_prompt" => tool_asset_prompt(state, sid, args),
         "generate_video" => tool_generate_video_inner(state, sid, args, None),
         "get_queue" => tool_get_queue(state, args),
         "cancel_generation" => tool_cancel_generation(state, args),
@@ -1520,6 +1524,13 @@ fn tool_list_cuts(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Json
             JsonValue::Object(x) => x,
             _ => JsonValue::obj(),
         };
+        // Keep list_cuts compact; fetch long text fields via cut_details.
+        obj.remove("script");
+        obj.remove("dialogue");
+        obj.remove("sound_effects");
+        obj.remove("sfx_files");
+        obj.remove("revision_history");
+        obj.remove("comment");
         let done_count = proj
             .takes
             .iter()
@@ -1563,15 +1574,9 @@ fn tool_create_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| format!("Cut {}", number));
-        let cut = CutRecord {
-            id: make_unique_id("cut"),
-            number,
-            name,
-            active_take_id: None,
-            link_source: None,
-            settings: Some(JsonValue::from_obj(default_cut_settings_json(&proj))),
-            created_at: now_unix_secs(),
-        };
+        let now = now_unix_secs();
+        let mut cut = CutRecord::new(make_unique_id("cut"), number, name, now);
+        cut.settings = Some(JsonValue::from_obj(default_cut_settings_json(&proj)));
         proj.cuts.push(cut.clone());
         proj.cuts.sort_by_key(|c| c.number);
         if select {
@@ -1660,6 +1665,7 @@ fn tool_update_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
             name.trim().to_string()
         };
     }
+    proj.cuts[idx].updated_at = now_unix_secs();
     let updated = proj.cuts[idx].clone();
     for t in &mut proj.takes {
         if t.cut_id == updated.id {
@@ -1674,6 +1680,283 @@ fn tool_update_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
     let mut m = JsonValue::obj();
     m.insert("project_id".into(), JsonValue::Str(pid));
     m.insert("cut".into(), updated.to_json());
+    tool_result(JsonValue::from_obj(m), false)
+}
+
+fn extract_requested_fields(args: &JsonValue) -> Option<Vec<String>> {
+    let arr = args.get("fields")?.as_array()?;
+    let fields: Vec<String> = arr
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if fields.is_empty() {
+        None
+    } else {
+        Some(fields)
+    }
+}
+
+fn project_detail_value(proj: &ProjectData, key: &str) -> Option<JsonValue> {
+    match key {
+        "name" => Some(JsonValue::Str(proj.name.clone())),
+        "work_title" => Some(JsonValue::Str(proj.work_title.clone())),
+        "comment" => Some(JsonValue::Str(proj.comment.clone())),
+        "created_at" => Some(JsonValue::Str(format_unix_iso(proj.created_at))),
+        "updated_at" => Some(JsonValue::Str(format_unix_iso(proj.updated_at))),
+        _ => None,
+    }
+}
+
+fn cut_detail_value(cut: &CutRecord, key: &str) -> Option<JsonValue> {
+    match key {
+        "number" => Some(JsonValue::Number(cut.number as f64)),
+        "name" => Some(JsonValue::Str(cut.name.clone())),
+        "scene_number" => Some(JsonValue::Str(cut.scene_number.clone())),
+        "scene_name" => Some(JsonValue::Str(cut.scene_name.clone())),
+        "script" => Some(JsonValue::Str(cut.script.clone())),
+        "dialogue" => Some(dialogue_json_value(&cut.dialogue)),
+        "sound_effects" => Some(JsonValue::Str(cut.sound_effects.clone())),
+        "sfx_files" => Some(JsonValue::Array(cut.sfx_files.iter().map(SfxFileEntry::to_json).collect())),
+        "revision_history" => Some(JsonValue::Str(cut.revision_history.clone())),
+        "comment" => Some(JsonValue::Str(cut.comment.clone())),
+        "adopted" => Some(JsonValue::Bool(cut.adopted)),
+        "created_at" => Some(JsonValue::Str(format_unix_iso(cut.created_at))),
+        "updated_at" => Some(JsonValue::Str(format_unix_iso(cut.updated_at))),
+        _ => None,
+    }
+}
+
+fn tool_project_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let mut changed_keys: Vec<&'static str> = Vec::new();
+    if let Some(name) = args.get_str("name") {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return tool_err("name cannot be empty");
+        }
+        proj.name = trimmed.to_string();
+        changed_keys.push("name");
+    }
+    if let Some(wt) = args.get_str("work_title") {
+        proj.work_title = wt.trim().to_string();
+        changed_keys.push("work_title");
+    }
+    if let Some(cm) = args.get_str("comment") {
+        proj.comment = cm.to_string();
+        changed_keys.push("comment");
+    }
+    if !changed_keys.is_empty() {
+        if let Err(e) = st.save_project(&proj) {
+            return tool_err(e);
+        }
+        proj.updated_at = now_unix_secs();
+    }
+
+    let mut out = JsonValue::obj();
+    out.insert("id".into(), JsonValue::Str(proj.id.clone()));
+    if let Some(req_fields) = extract_requested_fields(args) {
+        for k in req_fields {
+            if let Some(v) = project_detail_value(&proj, &k) {
+                out.insert(k, v);
+            }
+        }
+    } else if !changed_keys.is_empty() {
+        for k in changed_keys {
+            if let Some(v) = project_detail_value(&proj, k) {
+                out.insert(k.into(), v);
+            }
+        }
+        out.insert("updated_at".into(), JsonValue::Str(format_unix_iso(proj.updated_at)));
+    } else {
+        for k in ["name", "work_title", "comment", "created_at", "updated_at"] {
+            if let Some(v) = project_detail_value(&proj, k) {
+                out.insert(k.into(), v);
+            }
+        }
+    }
+    tool_result(JsonValue::from_obj(out), false)
+}
+
+fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let sess = state.mcp.get_session_clone(sid);
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let idx = match resolve_cut_index(&proj, &sess, args) {
+        Ok(i) => i,
+        Err(e) => return tool_err(e),
+    };
+    let mut changed_keys: Vec<&'static str> = Vec::new();
+    let now = now_unix_secs();
+    if let Some(n) = args.get_i64("number") {
+        proj.cuts[idx].number = n as i32;
+        changed_keys.push("number");
+    }
+    if let Some(name) = args.get_str("name") {
+        proj.cuts[idx].name = if name.trim().is_empty() {
+            format!("Cut {}", proj.cuts[idx].number)
+        } else {
+            name.trim().to_string()
+        };
+        changed_keys.push("name");
+    }
+    if let Some(sn) = args.get_str("scene_number") {
+        proj.cuts[idx].scene_number = sn.trim().to_string();
+        changed_keys.push("scene_number");
+    }
+    if let Some(sname) = args.get_str("scene_name") {
+        proj.cuts[idx].scene_name = sname.trim().to_string();
+        changed_keys.push("scene_name");
+    }
+    if let Some(sc) = args.get_str("script") {
+        proj.cuts[idx].script = sc.to_string();
+        changed_keys.push("script");
+    }
+    if let Some(dl_v) = args.get("dialogue") {
+        match encode_dialogue_param(dl_v) {
+            Ok(encoded) => {
+                proj.cuts[idx].dialogue = encoded;
+                changed_keys.push("dialogue");
+            }
+            Err(e) => return tool_err(e),
+        }
+    }
+    if let Some(sfx) = args.get_str("sound_effects") {
+        proj.cuts[idx].sound_effects = sfx.to_string();
+        changed_keys.push("sound_effects");
+    }
+    if let Some(sf_v) = args.get("sfx_files") {
+        proj.cuts[idx].sfx_files = SfxFileEntry::parse_array(sf_v);
+        changed_keys.push("sfx_files");
+    }
+    if let Some(rh) = args.get_str("revision_history") {
+        proj.cuts[idx].revision_history = rh.to_string();
+        changed_keys.push("revision_history");
+    }
+    if let Some(rev) = args.get_str("append_revision") {
+        if !rev.trim().is_empty() {
+            proj.cuts[idx].revision_history =
+                append_revision_line(&proj.cuts[idx].revision_history, rev, now);
+            if !changed_keys.contains(&"revision_history") {
+                changed_keys.push("revision_history");
+            }
+        }
+    }
+    if let Some(cm) = args.get_str("comment") {
+        proj.cuts[idx].comment = cm.to_string();
+        changed_keys.push("comment");
+    }
+    if let Some(ad) = args.get_bool("adopted") {
+        proj.cuts[idx].adopted = ad;
+        changed_keys.push("adopted");
+    }
+
+    let cut = if !changed_keys.is_empty() {
+        proj.cuts[idx].updated_at = now;
+        let updated = proj.cuts[idx].clone();
+        if changed_keys.contains(&"number") || changed_keys.contains(&"name") {
+            for t in &mut proj.takes {
+                if t.cut_id == updated.id {
+                    t.cut_number = updated.number;
+                    t.cut_name = updated.name.clone();
+                }
+            }
+            proj.cuts.sort_by_key(|c| c.number);
+        }
+        if let Err(e) = st.save_project(&proj) {
+            return tool_err(e);
+        }
+        updated
+    } else {
+        proj.cuts[idx].clone()
+    };
+
+    let mut out = JsonValue::obj();
+    out.insert("id".into(), JsonValue::Str(cut.id.clone()));
+    if let Some(req_fields) = extract_requested_fields(args) {
+        for k in req_fields {
+            if let Some(v) = cut_detail_value(&cut, &k) {
+                out.insert(k, v);
+            }
+        }
+    } else if !changed_keys.is_empty() {
+        for k in changed_keys {
+            if let Some(v) = cut_detail_value(&cut, k) {
+                out.insert(k.into(), v);
+            }
+        }
+        out.insert("updated_at".into(), JsonValue::Str(format_unix_iso(cut.updated_at)));
+    } else {
+        for k in [
+            "number",
+            "name",
+            "scene_number",
+            "scene_name",
+            "script",
+            "dialogue",
+            "sound_effects",
+            "sfx_files",
+            "revision_history",
+            "comment",
+            "adopted",
+            "created_at",
+            "updated_at",
+        ] {
+            if let Some(v) = cut_detail_value(&cut, k) {
+                out.insert(k.into(), v);
+            }
+        }
+    }
+    tool_result(JsonValue::from_obj(out), false)
+}
+
+fn tool_asset_prompt(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let Some(aid) = args.get_str("asset_id").filter(|s| !s.trim().is_empty()) else {
+        return tool_err("asset_id is required");
+    };
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let Some(meta) = proj.assets.get_mut(aid) else {
+        return tool_err(format!("asset not found: {}", aid));
+    };
+    let mut updated = false;
+    if let Some(p) = args.get_str("prompt") {
+        meta.prompt = p.to_string();
+        updated = true;
+    }
+    let prompt_out = meta.prompt.clone();
+    let aid_out = meta.id.clone();
+    if updated {
+        if let Err(e) = st.save_project(&proj) {
+            return tool_err(e);
+        }
+    }
+    let mut m = JsonValue::obj();
+    m.insert("asset_id".into(), JsonValue::Str(aid_out));
+    m.insert("prompt".into(), JsonValue::Str(prompt_out));
     tool_result(JsonValue::from_obj(m), false)
 }
 
@@ -3496,6 +3779,18 @@ pub fn tools_manifest() -> JsonValue {
             &["project_id"],
         ),
         tool_def(
+            "project_details",
+            "Get or update project details. Omit update fields to read; pass fields to return only selected keys.",
+            vec![
+                ("project_id", prop("string", "Project ID (default: selected).")),
+                ("fields", prop_str_array("Keys to return: name, work_title, comment, created_at, updated_at.")),
+                ("name", prop("string", "New project name.")),
+                ("work_title", prop("string", "Work title.")),
+                ("comment", prop("string", "Project comment.")),
+            ],
+            &[],
+        ),
+        tool_def(
             "backup_project",
             "Return a project backup ZIP download URL (optionally saving the ZIP to save_to). Choose whether to include generation history and sequence renders.",
             vec![
@@ -3548,6 +3843,38 @@ pub fn tools_manifest() -> JsonValue {
                 ("cut_number", prop("integer", "Existing cut number if cut_id is omitted.")),
                 ("number", prop("integer", "New cut number.")),
                 ("name", prop("string", "New cut name.")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "cut_details",
+            "Get or update cut details. Omit update fields to read; pass fields to return only selected keys.",
+            vec![
+                ("project_id", prop("string", "Project ID (default: selected).")),
+                ("cut_id", prop("string", "Cut ID (default: selected).")),
+                ("cut_number", prop("integer", "Cut number (alternative to cut_id).")),
+                ("fields", prop_str_array("Keys to return: number, name, scene_number, scene_name, script, dialogue, sound_effects, sfx_files, revision_history, comment, adopted, created_at, updated_at.")),
+                ("number", prop("integer", "New cut number.")),
+                ("name", prop("string", "New cut name.")),
+                ("scene_number", prop("string", "Scene number.")),
+                ("scene_name", prop("string", "Scene name.")),
+                ("script", prop("string", "Script text.")),
+                ("dialogue", {
+                    let mut m = JsonValue::obj();
+                    m.insert("description".into(), JsonValue::Str("Dialogue entries [{speaker, text, emotion_tags, style_tags}] or JSON/plain string.".into()));
+                    JsonValue::from_obj(m)
+                }),
+                ("sound_effects", prop("string", "Sound effects and their prompts (Markdown).")),
+                ("sfx_files", {
+                    let mut m = JsonValue::obj();
+                    m.insert("type".into(), JsonValue::Str("array".into()));
+                    m.insert("description".into(), JsonValue::Str("Named SFX WAV entries [{name, asset, prompt?}].".into()));
+                    JsonValue::from_obj(m)
+                }),
+                ("revision_history", prop("string", "Replace revision history text.")),
+                ("append_revision", prop("string", "Append one timestamped line to revision_history.")),
+                ("comment", prop("string", "Cut comment.")),
+                ("adopted", prop("boolean", "Include this cut in sequence renders (default true).")),
             ],
             &[],
         ),
@@ -3651,6 +3978,16 @@ pub fn tools_manifest() -> JsonValue {
             &["slot"],
         ),
         tool_def(
+            "asset_prompt",
+            "Get or set the generation prompt stored on a keyframe or reference image asset. Omit prompt to read.",
+            vec![
+                ("project_id", prop("string", "Project ID (default: selected).")),
+                ("asset_id", prop("string", "Asset ID (SHA-256).")),
+                ("prompt", prop("string", "Generation prompt text (Markdown ok).")),
+            ],
+            &["asset_id"],
+        ),
+        tool_def(
             "generate_video",
             "Generate a video for a cut on the selected (or specified) GPU. Use mode='queue' to enqueue immediately on that GPU's queue, or mode='sync' to wait until completion with streaming progress updates.",
             vec![
@@ -3739,7 +4076,7 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "render_sequence",
-            "Concatenate adopted takes from start_cut through end_cut into one continuous video (missing cut numbers are skipped; linked cuts are auto-trimmed at their join point).",
+            "Concatenate adopted cuts (adopted=true) using each cut's active take from start_cut through end_cut into one continuous video (missing cut numbers are skipped; linked cuts are auto-trimmed at their join point).",
             vec![
                 ("project_id", prop("string", "Project ID (defaults to selected project).")),
                 ("start_cut", prop("integer", "Starting cut number (inclusive).")),
@@ -3867,5 +4204,89 @@ mod tests {
         assert_eq!(filtered.ref_images, vec!["img1".to_string()]);
         assert_eq!(filtered.ref_videos, vec!["vid0".to_string()]);
         assert_eq!(filtered.audio.as_deref(), Some("aud0"));
+    }
+
+    #[test]
+    fn details_iso_format_and_revision_append() {
+        assert_eq!(format_unix_iso(0), "");
+        assert_eq!(format_unix_iso(1_700_000_000), "2023-11-14T22:13:20Z");
+        let r1 = append_revision_line("", "初稿作成", 1_700_000_000);
+        assert_eq!(r1, "2023-11-14T22:13:20Z 初稿作成");
+        let r2 = append_revision_line(&r1, "表情修正", 1_700_000_060);
+        assert_eq!(r2, "2023-11-14T22:13:20Z 初稿作成\n2023-11-14T22:14:20Z 表情修正");
+
+        let legacy_cut = json::parse_json(r#"{"id":"cut_1","number":3,"name":"Cut 3","created_at":1700000000}"#)
+            .expect("legacy cut");
+        let c = CutRecord::from_json(&legacy_cut).expect("parse cut");
+        assert_eq!(c.scene_number, "");
+        assert!(c.adopted);
+        assert_eq!(c.updated_at, 1_700_000_000);
+
+        let dl_in = json::parse_json(
+            r#"[{"speaker":"Selen","text":"Hi","emotion_tags":["calm"," sleepy "],"style_tags":["whisper"]}]"#,
+        )
+        .expect("dl json");
+        let encoded = encode_dialogue_param(&dl_in).expect("encode dialogue");
+        let decoded = dialogue_json_value(&encoded);
+        let arr = decoded.as_array().expect("decoded array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0].get_str("speaker"), Some("Selen"));
+        assert_eq!(arr[0].get_str("text"), Some("Hi"));
+    }
+
+    #[test]
+    fn backup_restore_backward_compat_and_new_fields_roundtrip() {
+        // Legacy project.json without any of the newly added fields must parse cleanly
+        let legacy = json::parse_json(
+            r#"{
+                "id":"proj_old","name":"OldProj","created_at":1700000000,"updated_at":1700000100,
+                "assets":{"h1":{"id":"h1","kind":"keyframe","orig_name":"k.png","ext":"png","size":10,"created_at":1700000000}},
+                "cuts":[{"id":"c1","number":0,"name":"Cut 0","created_at":1700000000}]
+            }"#,
+        )
+        .expect("parse legacy");
+        let p_old = ProjectData::from_json(&legacy).expect("legacy ProjectData");
+        assert_eq!(p_old.work_title, "");
+        assert_eq!(p_old.comment, "");
+        assert_eq!(p_old.assets["h1"].prompt, "");
+        assert_eq!(p_old.cuts[0].scene_number, "");
+        assert_eq!(p_old.cuts[0].dialogue, "");
+        assert_eq!(p_old.cuts[0].sound_effects, "");
+        assert!(p_old.cuts[0].sfx_files.is_empty());
+        assert!(p_old.cuts[0].adopted);
+        assert_eq!(p_old.cuts[0].updated_at, 1_700_000_000);
+
+        // New fields roundtrip cleanly and SFX asset is retained in history-less backup filter
+        let mut p_new = p_old.clone();
+        p_new.work_title = "EP01".into();
+        p_new.comment = "note".into();
+        p_new.assets.get_mut("h1").unwrap().prompt = "anime girl".into();
+        p_new.assets.insert(
+            "sfx1".into(),
+            crate::store::AssetMeta {
+                id: "sfx1".into(),
+                kind: "audio".into(),
+                orig_name: "door.wav".into(),
+                ext: "wav".into(),
+                size: 42,
+                created_at: 1_700_000_000,
+                prompt: "wooden door creak".into(),
+            },
+        );
+        p_new.cuts[0].sfx_files.push(SfxFileEntry {
+            name: "扉".into(),
+            asset: "sfx1".into(),
+            prompt: String::new(),
+        });
+        p_new.cuts[0].adopted = false;
+        let round = ProjectData::from_json(&p_new.to_json()).expect("roundtrip");
+        assert_eq!(round.work_title, "EP01");
+        assert_eq!(round.assets["h1"].prompt, "anime girl");
+        assert_eq!(round.assets["sfx1"].prompt, "wooden door creak");
+        assert_eq!(round.cuts[0].sfx_files.len(), 1);
+        assert_eq!(round.cuts[0].sfx_files[0].asset, "sfx1");
+        assert!(!round.cuts[0].adopted);
+        let kept = crate::collect_cut_referenced_asset_ids(&round);
+        assert!(kept.contains("sfx1"));
     }
 }

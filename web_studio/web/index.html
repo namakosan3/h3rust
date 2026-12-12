@@ -47,6 +47,7 @@
         <label for="projectSelect" data-i18n="project_label">プロジェクト</label>
         <select id="projectSelect"></select>
         <button id="btnNewProject" class="btn btn-sm" data-i18n="btn_new_project">+ 新規</button>
+        <button id="btnProjectDetails" class="btn btn-sm" data-i18n="btn_project_details" data-i18n-title="btn_project_details_tip" title="プロジェクト詳細（作品名・コメント・日時）を編集">📝 詳細</button>
         <button id="btnBackupProject" class="btn btn-sm" data-i18n="btn_backup_project" data-i18n-title="btn_backup_tip" title="選択中プロジェクトをZIPでバックアップ">📦 バックアップ</button>
         <button id="btnRestoreProject" class="btn btn-sm" data-i18n="btn_restore_project" data-i18n-title="btn_restore_tip" title="バックアップZIPから選択中プロジェクトを置き換えてリストア">📥 リストア</button>
       </div>
@@ -337,6 +338,16 @@
               </div>
             </div>
             <div id="slot_audio" class="mat-body empty" data-i18n="mat_empty">未設定</div>
+          </div>
+          <div class="mat-slot mat-slot-wide" data-slot="sfx_files">
+            <div class="mat-head">
+              <span data-i18n="sfx_slot_label">効果音（WAV等・名前＆プロンプト管理）</span>
+              <div class="inline-controls">
+                <input id="sfxNameInput" type="text" class="input-xs sfx-name-input" data-i18n-placeholder="sfx_name_ph" placeholder="効果音名（例: 扉が開く音）" />
+                <label class="btn btn-xs"><span data-i18n="sfx_upload_btn">+ WAV追加</span><input type="file" accept=".wav,audio/*" multiple class="hidden-file" data-upload="sfx_files" /></label>
+              </div>
+            </div>
+            <div id="slot_sfx_files" class="mat-body empty" data-i18n="mat_empty">未設定</div>
           </div>
         </div>
 
@@ -868,6 +879,160 @@
       <div class="app-dialog-foot">
         <button type="button" id="btnVqRefresh" class="btn btn-sm" data-i18n="vq_refresh_btn">↻ 再確認</button>
         <button type="button" id="btnVqSave" class="btn btn-sm btn-primary" data-i18n="vq_add_btn">登録・接続テスト</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Project Details Modal -->
+  <div id="projectDetailsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-app-dialog modal-details">
+      <div class="modal-head">
+        <span class="modal-title" data-i18n="pd_modal_title">📝 プロジェクト詳細</span>
+        <button type="button" id="btnCloseProjectDetails" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
+      </div>
+      <div class="app-dialog-body">
+        <div class="field">
+          <label for="pdNameInput" data-i18n="pd_name_label">プロジェクト名</label>
+          <input id="pdNameInput" type="text" />
+        </div>
+        <div class="field">
+          <label for="pdWorkTitleInput" data-i18n="pd_work_title_label">作品名</label>
+          <input id="pdWorkTitleInput" type="text" data-i18n-placeholder="pd_work_title_ph" placeholder="例: 第3話「朝のキッチン」" />
+        </div>
+        <div class="field">
+          <label for="pdCommentInput" data-i18n="pd_comment_label">コメント</label>
+          <textarea id="pdCommentInput" rows="4" data-i18n-placeholder="pd_comment_ph" placeholder="作品のメモや方針など"></textarea>
+        </div>
+        <div class="details-meta-row">
+          <div><span data-i18n="meta_created_at">作成日時</span>: <strong id="pdCreatedAt">—</strong></div>
+          <div><span data-i18n="meta_updated_at">最終更新</span>: <strong id="pdUpdatedAt">—</strong></div>
+        </div>
+      </div>
+      <div class="app-dialog-foot">
+        <button type="button" id="btnCancelProjectDetails" class="btn btn-sm" data-i18n="dlg_cancel">キャンセル</button>
+        <button type="button" id="btnSaveProjectDetails" class="btn btn-sm btn-primary" data-i18n="dlg_save_btn">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cut Details Modal -->
+  <div id="cutDetailsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-app-dialog modal-details modal-details-wide">
+      <div class="modal-head">
+        <span id="cdModalTitle" class="modal-title" data-i18n="cd_modal_title">🎬 カット詳細</span>
+        <button type="button" id="btnCloseCutDetails" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
+      </div>
+      <div class="app-dialog-body">
+        <div class="row-2">
+          <div class="field">
+            <label for="cdNumberInput" data-i18n="dlg_cut_num_field">カット番号</label>
+            <input id="cdNumberInput" type="number" />
+          </div>
+          <div class="field">
+            <label for="cdNameInput" data-i18n="dlg_cut_name_field">カット名</label>
+            <input id="cdNameInput" type="text" />
+          </div>
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <label for="cdSceneNumInput" data-i18n="cd_scene_num_label">シーン番号</label>
+            <input id="cdSceneNumInput" type="text" data-i18n-placeholder="cd_scene_num_ph" placeholder="例: 1, 2A" />
+          </div>
+          <div class="field">
+            <label for="cdSceneNameInput" data-i18n="cd_scene_name_label">シーン名</label>
+            <input id="cdSceneNameInput" type="text" data-i18n-placeholder="cd_scene_name_ph" placeholder="例: 朝の食卓" />
+          </div>
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="cdScriptInput" data-i18n="cd_script_label">脚本</label>
+            <div class="md-toggle" data-md-for="cdScript">
+              <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+              <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+            </div>
+          </div>
+          <textarea id="cdScriptInput" rows="3" data-i18n-placeholder="cd_script_ph" placeholder="ト書き・アクション・カメラ指示など（Markdown 対応）"></textarea>
+          <div id="cdScriptPreview" class="md-preview hidden"></div>
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="cdDialogueInput" data-i18n="cd_dialogue_label">セリフ（JSON / 話者・感情・スタイルタグ）</label>
+            <div class="md-toggle" id="cdDialogueToggle">
+              <button type="button" class="md-tab active" data-dl-mode="form" data-i18n="dl_mode_form">フォーム</button>
+              <button type="button" class="md-tab" data-dl-mode="json" data-i18n="dl_mode_json">JSON</button>
+              <button type="button" class="md-tab" data-dl-mode="preview" data-i18n="md_preview">プレビュー</button>
+            </div>
+          </div>
+          <div id="cdDialogueFormWrap" class="dl-form-wrap">
+            <div id="cdDialogueRows" class="dl-rows"></div>
+            <button type="button" id="btnAddDialogueRow" class="btn btn-xs" data-i18n="btn_add_dialogue">+ セリフ追加</button>
+          </div>
+          <textarea id="cdDialogueInput" class="hidden" rows="4" data-i18n-placeholder="cd_dialogue_ph" placeholder='[{"speaker":"話者","text":"セリフ","emotion_tags":["穏やか"],"style_tags":["ささやき"]}]'></textarea>
+          <div id="cdDialoguePreview" class="dl-preview hidden"></div>
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="cdRevisionInput" data-i18n="cd_revision_label">修正内容歴</label>
+            <div class="md-toggle" data-md-for="cdRevision">
+              <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+              <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+            </div>
+          </div>
+          <textarea id="cdRevisionInput" rows="3" data-i18n-placeholder="cd_revision_ph" placeholder="日時と修正内容の履歴（Markdown 対応）"></textarea>
+          <div id="cdRevisionPreview" class="md-preview hidden"></div>
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="cdCommentInput" data-i18n="cd_comment_label">コメント</label>
+            <div class="md-toggle" data-md-for="cdComment">
+              <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+              <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+            </div>
+          </div>
+          <textarea id="cdCommentInput" rows="2" data-i18n-placeholder="cd_comment_ph" placeholder="申し送りやメモ（Markdown 対応）"></textarea>
+          <div id="cdCommentPreview" class="md-preview hidden"></div>
+        </div>
+        <div class="details-meta-row">
+          <div><span data-i18n="meta_created_at">作成日時</span>: <strong id="cdCreatedAt">—</strong></div>
+          <div><span data-i18n="meta_updated_at">最終更新</span>: <strong id="cdUpdatedAt">—</strong></div>
+        </div>
+      </div>
+      <div class="app-dialog-foot">
+        <button type="button" id="btnCancelCutDetails" class="btn btn-sm" data-i18n="dlg_cancel">キャンセル</button>
+        <button type="button" id="btnSaveCutDetails" class="btn btn-sm btn-primary" data-i18n="dlg_save_btn">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Asset Generation Prompt Modal -->
+  <div id="assetPromptModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-app-dialog modal-details">
+      <div class="modal-head">
+        <span id="apModalTitle" class="modal-title" data-i18n="ap_modal_title">📝 素材プロンプト</span>
+        <button type="button" id="btnCloseAssetPrompt" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
+      </div>
+      <div class="app-dialog-body">
+        <div id="apAssetHead" class="ap-asset-head"></div>
+        <div class="field" style="margin-top:8px">
+          <div class="label-row">
+            <label for="apPromptInput" data-i18n="ap_prompt_label">生成プロンプト（Markdown 対応）</label>
+            <div class="inline-controls">
+              <label class="btn btn-xs"><span data-i18n="ap_load_file">📄 ファイル読込</span><input id="apFileInput" type="file" accept=".txt,.md,.markdown,.json,text/*" class="hidden-file" /></label>
+              <div class="md-toggle" data-md-for="apPrompt">
+                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              </div>
+            </div>
+          </div>
+          <div id="apDropZone" class="sfx-drop-zone" style="padding:6px">
+            <textarea id="apPromptInput" rows="7" data-i18n-placeholder="ap_prompt_ph" placeholder="このキーフレーム / 参照画像を生成したプロンプトを入力、または .txt / .md をここへドラッグ＆ドロップ"></textarea>
+            <div id="apPromptPreview" class="md-preview hidden"></div>
+          </div>
+        </div>
+      </div>
+      <div class="app-dialog-foot">
+        <button type="button" id="btnCancelAssetPrompt" class="btn btn-sm" data-i18n="dlg_cancel">キャンセル</button>
+        <button type="button" id="btnSaveAssetPrompt" class="btn btn-sm btn-primary" data-i18n="dlg_save_btn">保存</button>
       </div>
     </div>
   </div>

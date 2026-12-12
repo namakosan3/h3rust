@@ -770,7 +770,8 @@ function renderCuts() {
   for (const c of cuts) {
     const takes = state.project.takes.filter((t) => t.cut_id === c.id && t.status === "done");
     const div = document.createElement("div");
-    div.className = "cut-item" + (state.selectedCutId === c.id ? " active" : "");
+    const isAdopted = c.adopted !== false;
+    div.className = "cut-item" + (state.selectedCutId === c.id ? " active" : "") + (isAdopted ? "" : " is-unadopted");
     const linkInfo = c.link_source
       ? `<div class="cut-meta">${escapeHtml(
           t("cut_link_from", {
@@ -781,51 +782,50 @@ function renderCuts() {
           })
         )}</div>`
       : "";
+    const sceneText = [c.scene_number ? `S${c.scene_number}` : "", c.scene_name || ""].filter(Boolean).join(" ");
+    const sceneBadge = sceneText ? `<span class="scene-badge">${escapeHtml(sceneText)}</span>` : "";
     div.innerHTML = `
       <div class="cut-item-top">
-        <div>
+        <div class="cut-title-wrap">
+          <label class="cut-adopt-toggle" title="${escapeHtml(t("cut_adopt_tip"))}">
+            <input type="checkbox" data-act="adopt" ${isAdopted ? "checked" : ""} />
+            <span>${escapeHtml(t("cut_adopt_label"))}</span>
+          </label>
           <span class="cut-num-badge">#${c.number}</span>
-          <strong>${escapeHtml(c.name || "Cut " + c.number)}</strong>
+          <strong>${escapeHtml(c.name || "Cut " + c.number)}</strong>${sceneBadge}
         </div>
         <div class="cut-actions">
-          <button class="btn btn-xs" data-act="edit">${escapeHtml(t("cut_edit"))}</button>
+          <button class="btn btn-xs" data-act="details">${escapeHtml(t("cut_details_btn"))}</button>
           <button class="btn btn-xs btn-danger" data-act="del">×</button>
         </div>
       </div>
-      <div class="cut-meta">${escapeHtml(t("cut_generated_count", { n: takes.length }))}</div>
+      <div class="cut-meta">${escapeHtml(t("cut_generated_count", { n: takes.length }))}${isAdopted ? "" : ` · ${escapeHtml(t("cut_unadopted_tag"))}`}</div>
       ${linkInfo}
     `;
     div.addEventListener("click", (e) => {
-      if (e.target.closest("button")) return;
+      if (e.target.closest("button") || e.target.closest(".cut-adopt-toggle")) return;
       selectCut(c);
     });
-    div.querySelector('[data-act="edit"]').addEventListener("click", async () => {
-      const vals = await showInputDialog({
-        title: t("dlg_edit_cut_title"),
-        message: t("dlg_edit_cut_msg", { num: c.number }),
-        fields: [
-          { key: "number", label: t("dlg_cut_num_field"), type: "number", value: String(c.number) },
-          { key: "name", label: t("dlg_cut_name_field"), type: "text", value: c.name || `Cut ${c.number}` },
-        ],
-        confirmText: t("dlg_save_btn"),
-      });
-      if (!vals) return;
-      const newNum = parseInt(vals.number, 10);
-      if (Number.isNaN(newNum)) return showToast("Cut # must be a number");
-      const newName = vals.name.trim() || `Cut ${newNum}`;
-      await api(`/api/projects/${state.project.id}/cuts/${c.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ number: newNum, name: newName }),
-      });
-      await loadProject(state.project.id, { preserveForm: true });
-      if (state.selectedCutId === c.id) {
-        $("cutNumberInput").value = newNum;
-        $("cutNameInput").value = newName;
-        sessionStorage.setItem(`h3rust_cut_${state.project.id}`, String(newNum));
+    div.querySelector('[data-act="adopt"]').addEventListener("change", async (e) => {
+      const checked = e.target.checked;
+      c.adopted = checked;
+      div.classList.toggle("is-unadopted", !checked);
+      try {
+        await api(`/api/projects/${state.project.id}/cuts/${c.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ adopted: checked }),
+        });
+        renderCuts();
+      } catch (err) {
+        c.adopted = !checked;
+        e.target.checked = !checked;
+        div.classList.toggle("is-unadopted", checked);
+        showToast(`採用状態の保存失敗: ${err.message}`, 4000);
       }
-      updateAdjacentKeyframeButtons();
-      showToast(`Cut #${newNum}`);
+    });
+    div.querySelector('[data-act="details"]').addEventListener("click", () => {
+      openCutDetailsModal(c);
     });
     div.querySelector('[data-act="del"]').addEventListener("click", async () => {
       const ok = await showConfirmDialog({
@@ -2120,6 +2120,8 @@ function renderMaterialSlots() {
       const ext = meta ? (meta.ext || "").toLowerCase() : "";
       const isImg = isImageExt(ext);
       const url = `/api/projects/${state.project.id}/assets/${aid}`;
+      const hasPrompt = !!(meta && meta.prompt && meta.prompt.trim());
+      const showPromptBtn = isImg && (slotKey === "first_key" || slotKey === "last_key" || slotKey === "ref_images");
       const chip = document.createElement("div");
       chip.className = "mat-chip" + (isDisabled ? " mat-chip-disabled" : "");
       const tag = isMulti ? (isDisabled ? "OFF: " : `${kindLabel}${activeOrd}: `) : "";
@@ -2129,8 +2131,9 @@ function renderMaterialSlots() {
           ${isImg ? `<img src="${url}" />` : `<span>${mediaIcon(ext)}</span>`}
           <span class="mat-name">${escapeHtml(tag + name)}</span>
         </span>
+        ${showPromptBtn ? `<button type="button" class="mat-prompt-btn${hasPrompt ? " has-prompt" : ""}" data-act="prompt" title="${hasPrompt ? "生成プロンプト（登録済）を編集" : "生成プロンプトを登録・アップロード"}">📝</button>` : ""}
         <a href="${url}?download=1" title="ダウンロード">⬇</a>
-        <button type="button" title="外す">×</button>
+        <button type="button" data-act="remove" title="外す">×</button>
       `;
       if (hasToggle) {
         const chk = chip.querySelector(".mat-enable-chk");
@@ -2155,7 +2158,13 @@ function renderMaterialSlots() {
       chip.querySelector(".mat-preview-trigger").addEventListener("click", () => {
         openMediaModal(url, tag + name, ext);
       });
-      chip.querySelector("button").addEventListener("click", () => {
+      const pBtn = chip.querySelector('[data-act="prompt"]');
+      if (pBtn) {
+        pBtn.addEventListener("click", () => {
+          if (window.openAssetPromptModal) window.openAssetPromptModal(aid, tag + name);
+        });
+      }
+      chip.querySelector('[data-act="remove"]').addEventListener("click", () => {
         if (slotEl.id === "slot_first_key") {
           state.assets.first_key = null;
           state.linkSource = null;
@@ -2225,8 +2234,9 @@ function renderMaterialSlots() {
               <span class="mat-name">${escapeHtml(name)}</span>
             </span>
             ${outOfRange ? `<span class="badge badge-err">範囲外</span>` : ""}
+            <button type="button" class="mat-prompt-btn${meta && meta.prompt && meta.prompt.trim() ? " has-prompt" : ""}" data-act="prompt" title="${meta && meta.prompt && meta.prompt.trim() ? "生成プロンプト（登録済）を編集" : "生成プロンプトを登録・アップロード"}">📝</button>
             <a href="${url}?download=1" title="ダウンロード">⬇</a>
-            <button type="button" title="削除">×</button>
+            <button type="button" data-act="remove" title="削除">×</button>
           `;
           const kChk = chip.querySelector(".mat-enable-chk");
           kChk.addEventListener("change", () => {
@@ -2241,6 +2251,9 @@ function renderMaterialSlots() {
           });
           chip.querySelector(".mat-preview-trigger").addEventListener("click", () => {
             openMediaModal(url, `[f${k.frame_idx}] ${name}`, ext);
+          });
+          chip.querySelector('[data-act="prompt"]').addEventListener("click", () => {
+            if (window.openAssetPromptModal) window.openAssetPromptModal(k.asset, `[f${k.frame_idx}] ${name}`);
           });
           const fInp = chip.querySelector(".key-frame-input");
           fInp.addEventListener("change", () => {
@@ -2278,7 +2291,7 @@ function renderMaterialSlots() {
             schedulePlanPreview();
             flushSaveCutSettings({ force: true });
           });
-          chip.querySelector("button").addEventListener("click", () => {
+          chip.querySelector('[data-act="remove"]').addEventListener("click", () => {
             state.assets.keys = (state.assets.keys || []).filter((x) => x.frame_idx !== k.frame_idx);
             state.disabledMaterials.keys = (state.disabledMaterials.keys || []).filter((f) => f !== k.frame_idx);
             renderMaterialSlots();
@@ -2295,6 +2308,64 @@ function renderMaterialSlots() {
   renderOne($("slot_ref_images"), state.assets.ref_images, true, "P", "ref_images");
   renderOne($("slot_ref_videos"), state.assets.ref_videos, true, "V", "ref_videos");
   renderOne($("slot_audio"), state.assets.audio, false, "", "audio");
+
+  // Render named SFX WAV files attached to the current cut (same green D&D / prompt 📝 UX)
+  const sfxSlotEl = $("slot_sfx_files");
+  if (sfxSlotEl) {
+    const curCut = state.project
+      ? (state.project.cuts || []).find((c) => c.id === state.selectedCutId)
+      : null;
+    const sfxList = curCut && Array.isArray(curCut.sfx_files) ? curCut.sfx_files : [];
+    sfxSlotEl.innerHTML = "";
+    if (!sfxList.length) {
+      sfxSlotEl.classList.add("empty");
+      sfxSlotEl.textContent = t("mat_empty");
+    } else {
+      sfxSlotEl.classList.remove("empty");
+      sfxList.forEach((entry, idx) => {
+        const meta = state.project.assets[entry.asset];
+        const ext = meta ? (meta.ext || "wav").toLowerCase() : "wav";
+        const url = `/api/projects/${state.project.id}/assets/${entry.asset}`;
+        const hasPrompt = !!(meta && meta.prompt && meta.prompt.trim());
+        const dispName = entry.name || (meta ? meta.orig_name : entry.asset.slice(0, 8));
+        const chip = document.createElement("div");
+        chip.className = "mat-chip";
+        chip.innerHTML = `
+          <span class="mat-preview-trigger" title="クリックで再生">
+            <span>${mediaIcon(ext)}</span>
+          </span>
+          <input type="text" class="sfx-chip-name" value="${escapeHtml(entry.name || "")}" placeholder="${escapeHtml(t("sfx_name_ph"))}" />
+          <button type="button" class="mat-prompt-btn${hasPrompt ? " has-prompt" : ""}" data-act="prompt" title="${hasPrompt ? "生成プロンプト（登録済）を編集" : "生成プロンプトを登録・アップロード"}">📝</button>
+          <a href="${url}?download=1" title="ダウンロード">⬇</a>
+          <button type="button" data-act="remove" title="外す">×</button>
+        `;
+        chip.querySelector(".mat-preview-trigger").addEventListener("click", () => {
+          openMediaModal(url, dispName, ext);
+        });
+        chip.querySelector(".sfx-chip-name").addEventListener("change", async (e) => {
+          entry.name = e.target.value.trim();
+          await api(`/api/projects/${state.project.id}/cuts/${curCut.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sfx_files: sfxList }),
+          }).catch(() => {});
+        });
+        chip.querySelector('[data-act="prompt"]').addEventListener("click", () => {
+          if (window.openAssetPromptModal) window.openAssetPromptModal(entry.asset, dispName);
+        });
+        chip.querySelector('[data-act="remove"]').addEventListener("click", async () => {
+          sfxList.splice(idx, 1);
+          renderMaterialSlots();
+          await api(`/api/projects/${state.project.id}/cuts/${curCut.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sfx_files: sfxList }),
+          }).catch(() => {});
+        });
+        sfxSlotEl.appendChild(chip);
+      });
+    }
+  }
 
   const banner = $("linkSourceBanner");
   const bannerParts = [];
@@ -2328,6 +2399,7 @@ async function uploadFilesForSlot(slot, files) {
     ref_images: "ref_image",
     ref_videos: "ref_video",
     audio: "audio",
+    sfx_files: "audio",
   };
   let keyFrameIdx = null;
   if (slot === "keys") {
@@ -2384,6 +2456,22 @@ async function uploadFilesForSlot(slot, files) {
         break;
       } else if (slot === "audio") {
         state.assets.audio = asset.id;
+      } else if (slot === "sfx_files") {
+        const cut = await ensureSelectedCutRecord();
+        if (!Array.isArray(cut.sfx_files)) cut.sfx_files = [];
+        const nameInputEl = $("sfxNameInput");
+        const customName = nameInputEl ? nameInputEl.value.trim() : "";
+        const sfxName = customName || file.name.replace(/\.[^.]+$/, "");
+        if (customName && nameInputEl) nameInputEl.value = "";
+        cut.sfx_files.push({ name: sfxName, asset: asset.id, prompt: "" });
+        await api(`/api/projects/${state.project.id}/cuts/${cut.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sfx_files: cut.sfx_files }),
+        });
+        showToast(`効果音を追加しました: ${sfxName}`);
+        renderMaterialSlots();
+        continue;
       } else if (slot === "ref_images") {
         if (state.assets.ref_images.length < 9) state.assets.ref_images.push(asset.id);
       } else if (slot === "ref_videos") {
@@ -3537,6 +3625,543 @@ function bindEvents() {
   function closeBackupModal() {
     $("backupModal").classList.add("hidden");
   }
+
+  function fmtUnixLocal(ts) {
+    if (!ts) return "—";
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function closeProjectDetailsModal() {
+    $("projectDetailsModal").classList.add("hidden");
+  }
+  function openProjectDetailsModal() {
+    if (!state.project) return showToast("プロジェクトが選択されていません");
+    $("pdNameInput").value = state.project.name || "";
+    $("pdWorkTitleInput").value = state.project.work_title || "";
+    $("pdCommentInput").value = state.project.comment || "";
+    $("pdCreatedAt").textContent = fmtUnixLocal(state.project.created_at);
+    $("pdUpdatedAt").textContent = fmtUnixLocal(state.project.updated_at);
+    $("projectDetailsModal").classList.remove("hidden");
+  }
+  $("btnProjectDetails").addEventListener("click", openProjectDetailsModal);
+  $("btnCloseProjectDetails").addEventListener("click", closeProjectDetailsModal);
+  $("btnCancelProjectDetails").addEventListener("click", closeProjectDetailsModal);
+  $("projectDetailsModal").addEventListener("click", (e) => {
+    if (e.target === $("projectDetailsModal")) closeProjectDetailsModal();
+  });
+  $("btnSaveProjectDetails").addEventListener("click", async () => {
+    if (!state.project) return;
+    const name = $("pdNameInput").value.trim();
+    if (!name) return showToast("プロジェクト名を入力してください");
+    try {
+      const updated = await api(`/api/projects/${state.project.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          work_title: $("pdWorkTitleInput").value.trim(),
+          comment: $("pdCommentInput").value,
+        }),
+      });
+      state.project.name = updated.name;
+      state.project.work_title = updated.work_title;
+      state.project.comment = updated.comment;
+      state.project.updated_at = updated.updated_at;
+      await loadProjects(state.project.id);
+      closeProjectDetailsModal();
+      showToast("プロジェクト詳細を保存しました");
+    } catch (e) {
+      showToast(`保存失敗: ${e.message}`, 5000);
+    }
+  });
+
+  function renderInlineMd(escapedLine) {
+    let s = escapedLine;
+    // Inline code (protect first via placeholder)
+    const codes = [];
+    s = s.replace(/`([^`]+)`/g, (_, c) => {
+      codes.push(`<code>${c}</code>`);
+      return `\u0000C${codes.length - 1}\u0000`;
+    });
+    // Links [text](url) — allow http/https/mailto only
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    // Bold, italic, strikethrough
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+    s = s.replace(/\u0000C(\d+)\u0000/g, (_, i) => codes[Number(i)]);
+    return s;
+  }
+
+  function renderMarkdown(raw) {
+    const src = String(raw || "").replace(/\r\n/g, "\n");
+    if (!src.trim()) return "";
+    const lines = src.split("\n");
+    const out = [];
+    let inCode = false;
+    let codeBuf = [];
+    let listType = null;
+    const closeList = () => {
+      if (listType) {
+        out.push(`</${listType}>`);
+        listType = null;
+      }
+    };
+    const isTableSep = (ln) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(ln);
+    const splitTableRow = (ln) =>
+      ln.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^```/.test(line.trim())) {
+        if (inCode) {
+          out.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+          codeBuf = [];
+          inCode = false;
+        } else {
+          closeList();
+          inCode = true;
+        }
+        continue;
+      }
+      if (inCode) {
+        codeBuf.push(line);
+        continue;
+      }
+      if (!line.trim()) {
+        closeList();
+        continue;
+      }
+      // Horizontal rule
+      if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line)) {
+        closeList();
+        out.push("<hr />");
+        continue;
+      }
+      // Table
+      if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        closeList();
+        const headCells = splitTableRow(line).map((c) => `<th>${renderInlineMd(escapeHtml(c))}</th>`).join("");
+        const bodyRows = [];
+        i += 2;
+        while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+          const cells = splitTableRow(lines[i]).map((c) => `<td>${renderInlineMd(escapeHtml(c))}</td>`).join("");
+          bodyRows.push(`<tr>${cells}</tr>`);
+          i++;
+        }
+        i--;
+        out.push(`<table><thead><tr>${headCells}</tr></thead><tbody>${bodyRows.join("")}</tbody></table>`);
+        continue;
+      }
+      // Heading
+      const hm = line.match(/^(#{1,4})\s+(.*)$/);
+      if (hm) {
+        closeList();
+        const lvl = hm[1].length;
+        out.push(`<h${lvl}>${renderInlineMd(escapeHtml(hm[2]))}</h${lvl}>`);
+        continue;
+      }
+      // Blockquote
+      const bq = line.match(/^>\s?(.*)$/);
+      if (bq) {
+        closeList();
+        out.push(`<blockquote>${renderInlineMd(escapeHtml(bq[1]))}</blockquote>`);
+        continue;
+      }
+      // Task list item
+      const tm = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/);
+      if (tm) {
+        if (listType !== "ul") {
+          closeList();
+          out.push("<ul>");
+          listType = "ul";
+        }
+        const checked = tm[1].toLowerCase() === "x" ? "checked" : "";
+        out.push(`<li class="md-task"><input type="checkbox" disabled ${checked} /> ${renderInlineMd(escapeHtml(tm[2]))}</li>`);
+        continue;
+      }
+      // Unordered list
+      const ul = line.match(/^\s*[-*+]\s+(.*)$/);
+      if (ul) {
+        if (listType !== "ul") {
+          closeList();
+          out.push("<ul>");
+          listType = "ul";
+        }
+        out.push(`<li>${renderInlineMd(escapeHtml(ul[1]))}</li>`);
+        continue;
+      }
+      // Ordered list
+      const ol = line.match(/^\s*\d+\.\s+(.*)$/);
+      if (ol) {
+        if (listType !== "ol") {
+          closeList();
+          out.push("<ol>");
+          listType = "ol";
+        }
+        out.push(`<li>${renderInlineMd(escapeHtml(ol[1]))}</li>`);
+        continue;
+      }
+      // Paragraph (collapse consecutive non-blank lines with <br />)
+      closeList();
+      const para = [renderInlineMd(escapeHtml(line))];
+      while (
+        i + 1 < lines.length &&
+        lines[i + 1].trim() &&
+        !/^(```|#{1,4}\s|>\s?|\s*[-*+]\s|\s*\d+\.\s)/.test(lines[i + 1])
+      ) {
+        i++;
+        para.push(renderInlineMd(escapeHtml(lines[i])));
+      }
+      out.push(`<p>${para.join("<br />")}</p>`);
+    }
+    if (inCode) {
+      out.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+    }
+    closeList();
+    return out.join("");
+  }
+
+  function setMdFieldMode(prefix, mode) {
+    const ta = $(`${prefix}Input`);
+    const pv = $(`${prefix}Preview`);
+    const wrap = document.querySelector(`.md-toggle[data-md-for="${prefix}"]`);
+    if (!ta || !pv || !wrap) return;
+    wrap.querySelectorAll(".md-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mdMode === mode);
+    });
+    if (mode === "preview") {
+      const html = renderMarkdown(ta.value);
+      if (html) {
+        pv.innerHTML = html;
+        pv.classList.remove("md-empty");
+      } else {
+        pv.textContent = "(なし)";
+        pv.classList.add("md-empty");
+      }
+      ta.classList.add("hidden");
+      pv.classList.remove("hidden");
+    } else {
+      pv.classList.add("hidden");
+      ta.classList.remove("hidden");
+    }
+  }
+
+  document.querySelectorAll(".md-toggle").forEach((wrap) => {
+    const prefix = wrap.dataset.mdFor;
+    wrap.querySelectorAll(".md-tab").forEach((btn) => {
+      btn.addEventListener("click", () => setMdFieldMode(prefix, btn.dataset.mdMode));
+    });
+  });
+
+  // Structured JSON dialogue form/JSON editor
+  let dialogueEntries = [];
+  let dialogueMode = "form";
+
+  function parseDialogueRaw(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return [];
+    if (s.startsWith("[")) {
+      try {
+        const arr = JSON.parse(s);
+        if (Array.isArray(arr)) {
+          return arr.map((item) => ({
+            speaker: String(item.speaker || "").trim(),
+            text: String(item.text || ""),
+            emotion_tags: Array.isArray(item.emotion_tags) ? item.emotion_tags.map(String) : [],
+            style_tags: Array.isArray(item.style_tags) ? item.style_tags.map(String) : [],
+          }));
+        }
+      } catch {}
+    }
+    return [{ speaker: "", text: s, emotion_tags: [], style_tags: [] }];
+  }
+
+  function splitTags(str) {
+    return String(str || "")
+      .split(/[,、]/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+
+  function renderDialogueForm() {
+    const box = $("cdDialogueRows");
+    box.innerHTML = "";
+    dialogueEntries.forEach((entry, idx) => {
+      const row = document.createElement("div");
+      row.className = "dl-row";
+      row.innerHTML = `
+        <div class="dl-row-top">
+          <input type="text" data-dl-k="speaker" placeholder="${escapeHtml(t("dl_speaker_ph"))}" value="${escapeHtml(entry.speaker || "")}" />
+          <input type="text" data-dl-k="emotion_tags" placeholder="${escapeHtml(t("dl_emotion_ph"))}" value="${escapeHtml((entry.emotion_tags || []).join(", "))}" />
+          <input type="text" data-dl-k="style_tags" placeholder="${escapeHtml(t("dl_style_ph"))}" value="${escapeHtml((entry.style_tags || []).join(", "))}" />
+          <button type="button" class="btn btn-xs btn-danger" data-dl-del="${idx}">×</button>
+        </div>
+        <textarea rows="2" data-dl-k="text" placeholder="${escapeHtml(t("dl_text_ph"))}">${escapeHtml(entry.text || "")}</textarea>
+      `;
+      row.querySelectorAll("[data-dl-k]").forEach((el) => {
+        el.addEventListener("input", () => {
+          const k = el.dataset.dlK;
+          if (k === "emotion_tags" || k === "style_tags") {
+            dialogueEntries[idx][k] = splitTags(el.value);
+          } else {
+            dialogueEntries[idx][k] = el.value;
+          }
+          $("cdDialogueInput").value = dialogueEntries.length
+            ? JSON.stringify(dialogueEntries, null, 2)
+            : "";
+        });
+      });
+      row.querySelector("[data-dl-del]").addEventListener("click", () => {
+        dialogueEntries.splice(idx, 1);
+        renderDialogueForm();
+        $("cdDialogueInput").value = dialogueEntries.length
+          ? JSON.stringify(dialogueEntries, null, 2)
+          : "";
+      });
+      box.appendChild(row);
+    });
+  }
+
+  function renderDialoguePreview(entries) {
+    const pv = $("cdDialoguePreview");
+    if (!pv) return;
+    if (!entries.length) {
+      pv.textContent = "(なし)";
+      pv.classList.add("md-empty");
+      return;
+    }
+    pv.classList.remove("md-empty");
+    pv.innerHTML = entries
+      .map((entry) => {
+        const speaker = (entry.speaker || "").trim() || "（話者未指定）";
+        const emoTags = (entry.emotion_tags || [])
+          .filter(Boolean)
+          .map((x) => `<span class="dl-tag-emotion">${escapeHtml(x)}</span>`)
+          .join("");
+        const styTags = (entry.style_tags || [])
+          .filter(Boolean)
+          .map((x) => `<span class="dl-tag-style">${escapeHtml(x)}</span>`)
+          .join("");
+        const text = escapeHtml(entry.text || "");
+        return `
+          <div class="dl-pv-item">
+            <div class="dl-pv-head">
+              <span class="dl-pv-speaker">${escapeHtml(speaker)}</span>
+              ${emoTags}${styTags}
+            </div>
+            <div class="dl-pv-text">${text || '<span style="color:var(--muted)">(本文なし)</span>'}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function setDialogueMode(mode) {
+    if (dialogueMode === "json" && mode !== "json") {
+      const raw = $("cdDialogueInput").value.trim();
+      if (raw) {
+        try {
+          const arr = JSON.parse(raw);
+          if (!Array.isArray(arr)) throw new Error("JSON 配列である必要があります");
+          dialogueEntries = parseDialogueRaw(raw);
+        } catch (err) {
+          showToast(`セリフ JSON が不正です: ${err.message}`, 4000);
+          return;
+        }
+      } else {
+        dialogueEntries = [];
+      }
+      if (mode === "form") renderDialogueForm();
+    } else if (mode === "json") {
+      $("cdDialogueInput").value = dialogueEntries.length
+        ? JSON.stringify(dialogueEntries, null, 2)
+        : "";
+    }
+    if (mode === "preview") {
+      renderDialoguePreview(dialogueEntries);
+    }
+    dialogueMode = mode;
+    document.querySelectorAll("#cdDialogueToggle .md-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.dlMode === mode);
+    });
+    $("cdDialogueFormWrap").classList.toggle("hidden", mode !== "form");
+    $("cdDialogueInput").classList.toggle("hidden", mode !== "json");
+    $("cdDialoguePreview").classList.toggle("hidden", mode !== "preview");
+  }
+
+  document.querySelectorAll("#cdDialogueToggle .md-tab").forEach((btn) => {
+    btn.addEventListener("click", () => setDialogueMode(btn.dataset.dlMode));
+  });
+  $("btnAddDialogueRow").addEventListener("click", () => {
+    dialogueEntries.push({ speaker: "", text: "", emotion_tags: [], style_tags: [] });
+    renderDialogueForm();
+    $("cdDialogueInput").value = JSON.stringify(dialogueEntries, null, 2);
+  });
+
+  let editingCutDetailsId = null;
+  function closeCutDetailsModal() {
+    editingCutDetailsId = null;
+    $("cutDetailsModal").classList.add("hidden");
+  }
+  window.openCutDetailsModal = (c) => {
+    if (!state.project || !c) return;
+    editingCutDetailsId = c.id;
+    $("cdModalTitle").textContent = `${t("cd_modal_title")} — #${c.number} ${c.name || ""}`.trim();
+    $("cdNumberInput").value = c.number;
+    $("cdNameInput").value = c.name || `Cut ${c.number}`;
+    $("cdSceneNumInput").value = c.scene_number || "";
+    $("cdSceneNameInput").value = c.scene_name || "";
+    $("cdScriptInput").value = c.script || "";
+    dialogueEntries = parseDialogueRaw(c.dialogue || "");
+    $("cdDialogueInput").value = dialogueEntries.length
+      ? JSON.stringify(dialogueEntries, null, 2)
+      : "";
+    renderDialogueForm();
+    setDialogueMode("form");
+    $("cdRevisionInput").value = c.revision_history || "";
+    $("cdCommentInput").value = c.comment || "";
+    $("cdCreatedAt").textContent = fmtUnixLocal(c.created_at);
+    $("cdUpdatedAt").textContent = fmtUnixLocal(c.updated_at || c.created_at);
+    setMdFieldMode("cdScript", "raw");
+    setMdFieldMode("cdRevision", "raw");
+    setMdFieldMode("cdComment", "raw");
+    $("cutDetailsModal").classList.remove("hidden");
+  };
+  $("btnCloseCutDetails").addEventListener("click", closeCutDetailsModal);
+  $("btnCancelCutDetails").addEventListener("click", closeCutDetailsModal);
+  $("cutDetailsModal").addEventListener("click", (e) => {
+    if (e.target === $("cutDetailsModal")) closeCutDetailsModal();
+  });
+  $("btnSaveCutDetails").addEventListener("click", async () => {
+    if (!state.project || !editingCutDetailsId) return;
+    const newNum = parseInt($("cdNumberInput").value, 10);
+    if (Number.isNaN(newNum)) return showToast("Cut # must be a number");
+    const newName = $("cdNameInput").value.trim() || `Cut ${newNum}`;
+    let dialoguePayload = "";
+    if (dialogueMode === "json") {
+      const raw = $("cdDialogueInput").value.trim();
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) throw new Error("JSON 配列である必要があります");
+          dialoguePayload = parsed;
+        } catch (err) {
+          return showToast(`セリフ JSON が不正です: ${err.message}`, 4000);
+        }
+      }
+    } else {
+      dialoguePayload = dialogueEntries;
+    }
+    try {
+      await api(`/api/projects/${state.project.id}/cuts/${editingCutDetailsId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          number: newNum,
+          name: newName,
+          scene_number: $("cdSceneNumInput").value.trim(),
+          scene_name: $("cdSceneNameInput").value.trim(),
+          script: $("cdScriptInput").value,
+          dialogue: dialoguePayload,
+          revision_history: $("cdRevisionInput").value,
+          comment: $("cdCommentInput").value,
+        }),
+      });
+      const wasSelected = state.selectedCutId === editingCutDetailsId;
+      await loadProject(state.project.id, { preserveForm: true });
+      if (wasSelected) {
+        $("cutNumberInput").value = newNum;
+        $("cutNameInput").value = newName;
+        sessionStorage.setItem(`h3rust_cut_${state.project.id}`, String(newNum));
+      }
+      updateAdjacentKeyframeButtons();
+      closeCutDetailsModal();
+      showToast(`カット詳細を保存しました (#${newNum})`);
+    } catch (e) {
+      showToast(`保存失敗: ${e.message}`, 5000);
+    }
+  });
+
+  // Asset generation prompt modal (keyframes & reference images)
+  let editingAssetPromptId = null;
+  function closeAssetPromptModal() {
+    editingAssetPromptId = null;
+    $("assetPromptModal").classList.add("hidden");
+  }
+  window.openAssetPromptModal = (aid, displayLabel) => {
+    if (!state.project || !aid) return;
+    const meta = state.project.assets && state.project.assets[aid];
+    if (!meta) return;
+    editingAssetPromptId = aid;
+    const url = `/api/projects/${state.project.id}/assets/${aid}`;
+    const isImg = isImageExt((meta.ext || "").toLowerCase());
+    $("apModalTitle").textContent = `${t("ap_modal_title")} — ${displayLabel || meta.orig_name}`;
+    $("apAssetHead").innerHTML = `
+      ${isImg ? `<img src="${url}" alt="" />` : `<span class="ap-asset-icon">${mediaIcon((meta.ext || "").toLowerCase())}</span>`}
+      <div>
+        <div><strong>${escapeHtml(displayLabel || meta.orig_name)}</strong></div>
+        <div class="hint" style="margin:2px 0 0">${escapeHtml(aid.slice(0, 16))}…</div>
+      </div>
+    `;
+    $("apPromptInput").value = meta.prompt || "";
+    setMdFieldMode("apPrompt", "raw");
+    $("assetPromptModal").classList.remove("hidden");
+  };
+  async function loadPromptFileToInput(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      $("apPromptInput").value = text;
+      setMdFieldMode("apPrompt", "raw");
+      showToast(`プロンプトファイルを読み込みました: ${file.name}`);
+    } catch (err) {
+      showToast(`読み込み失敗: ${err.message}`, 4000);
+    }
+  }
+  $("apFileInput").addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    await loadPromptFileToInput(file);
+  });
+  const apDropZone = $("apDropZone");
+  apDropZone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    apDropZone.classList.add("drag-over");
+  });
+  apDropZone.addEventListener("dragleave", () => apDropZone.classList.remove("drag-over"));
+  apDropZone.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    apDropZone.classList.remove("drag-over");
+    const file = e.dataTransfer.files && e.dataTransfer.files[0];
+    await loadPromptFileToInput(file);
+  });
+  $("btnCloseAssetPrompt").addEventListener("click", closeAssetPromptModal);
+  $("btnCancelAssetPrompt").addEventListener("click", closeAssetPromptModal);
+  $("assetPromptModal").addEventListener("click", (e) => {
+    if (e.target === $("assetPromptModal")) closeAssetPromptModal();
+  });
+  $("btnSaveAssetPrompt").addEventListener("click", async () => {
+    if (!state.project || !editingAssetPromptId) return;
+    const promptText = $("apPromptInput").value;
+    try {
+      await api(`/api/projects/${state.project.id}/assets/${editingAssetPromptId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: promptText }),
+      });
+      if (state.project.assets[editingAssetPromptId]) {
+        state.project.assets[editingAssetPromptId].prompt = promptText;
+      }
+      renderMaterialSlots();
+      closeAssetPromptModal();
+      showToast("素材プロンプトを保存しました");
+    } catch (err) {
+      showToast(`保存失敗: ${err.message}`, 4000);
+    }
+  });
 
   $("btnBackupProject").addEventListener("click", async () => {
     if (!state.project) return showToast("プロジェクトが選択されていません");

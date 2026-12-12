@@ -69,13 +69,20 @@
 | `list_projects` | プロジェクト一覧と選択中プロジェクトを取得 | なし |
 | `create_project` | プロジェクトを新規作成 | `name` (必須), `default_width`, `default_height`, `default_fps`, `select` |
 | `select_project` | 操作対象プロジェクトを選択 | `project_id` (必須) |
+| `project_details` | プロジェクト詳細（プロジェクト名・作品名・コメント・作成日時・最終更新）をコンパクトに取得／部分更新 | `project_id`, `fields` (`name`\|`work_title`\|`comment`\|`created_at`\|`updated_at`), `name`, `work_title`, `comment` |
 | `backup_project` | プロジェクトのバックアップ ZIP ダウンロード URL を取得（任意でローカル保存も可） | `project_id`, `include_history` (既定 `true`), `include_renders` (既定 `false`), `save_to` |
 | `delete_project` | プロジェクトを削除 | `project_id` (必須) |
-| `list_cuts` | プロジェクト内のカット一覧（カット番号昇順）を取得 | `project_id` |
+| `list_cuts` | プロジェクト内のカット一覧（カット番号昇順・コンパクト形式：`script`/`dialogue`/`sound_effects`/`sfx_files`/`revision_history`/`comment` は除外）を取得 | `project_id` |
 | `create_cut` | カットを新規作成 | `project_id`, `number`, `name`, `select` |
 | `select_cut` | 操作対象カットを選択し、現在の設定と採用テイクを取得 | `project_id`, `cut_id` または `cut_number` |
 | `update_cut` | カットの番号・名前を更新 | `project_id`, `cut_id` / `cut_number`, `number`, `name` |
+| `cut_details` | カット詳細（番号・名前・シーン番号・シーン名・脚本・セリフ・効果音・効果音WAV・修正内容歴・コメント・採用フラグ・作成日時・最終更新）をコンパクトに取得／部分更新 | `project_id`, `cut_id` / `cut_number`, `fields`, `number`, `name`, `scene_number`, `scene_name`, `script`, `dialogue`, `sound_effects`, `sfx_files`, `revision_history`, `append_revision`, `comment`, `adopted` |
 | `delete_cut` | カットを一覧から削除（生成済み履歴は保持） | `project_id`, `cut_id` / `cut_number` |
+
+- `project_details` / `cut_details` は、更新フィールドを省略すると読み取り、指定すると部分更新を行います。
+- `fields` に欲しいキー配列だけを渡すと、そのキーと `id` のみをコンパクト JSON で返します（更新のみ指定時は変更キー＋`id`・`updated_at` のみ返却）。日時は ISO-8601 UTC（`YYYY-MM-DDTHH:MM:SSZ`）です。
+- `append_revision` を使うと `revision_history` の末尾にタイムスタンプ付き 1 行を追記できます。
+- `dialogue` は `[{"speaker":"話者","text":"セリフ","emotion_tags":["穏やか"],"style_tags":["ささやき"]}]` の JSON 配列（または JSON/プレーン文字列）を受け付け、有効な JSON 配列はそのまま配列で返します。
 
 ### 3-3. 生成設定・素材設定
 
@@ -84,6 +91,7 @@
 | `list_presets` | システムプロンプト、自動プロファイル、モデル／LoRA 一覧、音声・強化モードを取得 | なし |
 | `configure_cut` | カットの生成パラメーターを設定し、解決済み実行プランを取得 | `width`, `height`, `duration_mode` (`frames`\|`seconds`), `frames`, `duration_sec`, `fps`, `seed`, `cfg`, `system_prompt_id`, `system_prompt`, `prompt`, `negative_prompt`, `auto_enhance` (既定 `false`), `enhance_style`, `enhanced_prompt`, `enhanced_negative_prompt`, `audio_mode`, `param_mode` (`auto`\|`manual`), `priority` (`fastest`\|`speed`\|`balanced`\|`quality`\|`max_quality`), `seed_manual_from_auto`, `manual_params` |
 | `set_cut_materials` | キーフレーム（開始／終了／任意コマ `keys`）・参照画像・参照動画・音声を設定／追加／有効化・無効化／抽出／クリア | `slot` (`first_key`\|`last_key`\|`keys`\|`ref_images`\|`ref_videos`\|`audio`), `action` (`set`\|`add`\|`clear`\|`enable`\|`disable`\|`extract_prev_cut_last`\|`extract_next_cut_first`\|`extract_from_take`), `file_path`, `file_paths`, `asset_id`, `asset_ids`, `data_base64`, `filename`, `frame_idx`, `index`, `indices`, `strength` (既定 `1.0`), `keys`, `source_take_id`, `extract_mode`, `time_sec`, `audio_mode` |
+| `asset_prompt` | キーフレーム／参照画像ごとの生成プロンプトを取得／設定（`prompt` 省略で取得） | `project_id`, `asset_id` (必須), `prompt` |
 
 - `action: "enable"` / `"disable"` で、素材を削除せずに生成への利用 ON/OFF（画面のチェックボックスと共通）を切り替えられます。`keys` は `frame_idx` / `indices`、`ref_images` / `ref_videos` は `index` / `indices` / `asset_id` で個別指定（省略時はスロット全体）できます。
 
@@ -109,6 +117,6 @@
 | `select_take` | 履歴から採用テイクを更新（既定ではカット設定を上書きしない。`restore_settings: true` 指定時のみ当時の設定と素材を復元・GPU 選択は維持） | `project_id`, `take_id` (必須), `adopt` (既定 `true`), `restore_settings` (既定 `false`) |
 | `delete_takes` | 履歴を削除（採用中・実行中・待機中の履歴は自動保護） | `project_id`, `take_ids` (必須) |
 | `download_media` | 生成動画・音声・サムネイル・素材・連続レンダリング動画を取得／ローカル保存 | `project_id`, `target` (`take_video_preview`\|`take_video_master`\|`take_audio`\|`take_thumb`\|`asset`\|`render`), `take_id` / `asset_id` / `render_id`, `save_to`, `include_base64` (10 MiB 以下のみ) |
-| `render_sequence` | `start_cut`〜`end_cut` の採用テイクを昇順連結（飛番スキップ・接続点自動トリム） | `project_id`, `start_cut` (必須), `end_cut` (必須), `name`, `out_overrides`, `save_to` |
+| `render_sequence` | `start_cut`〜`end_cut` のうち採用チェック ON（`adopted=true`）のカットの採用テイクを昇順連結（飛番スキップ・接続点自動トリム） | `project_id`, `start_cut` (必須), `end_cut` (必須), `name`, `out_overrides`, `save_to` |
 | `list_renders` | 連続レンダリング済み動画の一覧・パス・ダウンロード URL を取得 | `project_id` |
 | `delete_render` | 連続レンダリング済み動画を削除 | `project_id`, `render_id` (必須) |

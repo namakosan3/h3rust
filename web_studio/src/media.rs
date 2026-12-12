@@ -258,7 +258,7 @@ pub fn render_cut_sequence(
     let mut selected_cuts: Vec<_> = proj
         .cuts
         .iter()
-        .filter(|c| c.number >= lo && c.number <= hi)
+        .filter(|c| c.number >= lo && c.number <= hi && c.adopted)
         .cloned()
         .collect();
     selected_cuts.sort_by_key(|c| c.number);
@@ -326,7 +326,7 @@ pub fn render_cut_sequence(
 
     if segs.is_empty() {
         return Err(format!(
-            "カット番号 {}〜{} の範囲に生成済み動画が見つかりません。",
+            "カット番号 {}〜{} の範囲に採用済み（採用チェックON）の生成済み動画が見つかりません。",
             lo, hi
         ));
     }

@@ -22,7 +22,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use store::{CutLinkSource, CutRecord, ProjectData, ProjectStore, TakeAssets, TakeRecord, make_unique_id, now_unix_secs, sanitize_id};
+use store::{CutLinkSource, CutRecord, ProjectData, ProjectStore, SfxFileEntry, TakeAssets, TakeRecord, append_revision_line, encode_dialogue_param, make_unique_id, now_unix_secs, sanitize_id};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
@@ -227,6 +227,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         ("DELETE", ["api", "projects", pid, "cuts", cid]) => handle_delete_cut(&mut stream, pid, cid, &state),
         ("POST", ["api", "projects", pid, "assets"]) => handle_upload_asset(&mut stream, pid, &req, &state),
         ("GET", ["api", "projects", pid, "assets", aid]) => handle_get_asset(&mut stream, pid, aid, &req, &state),
+        ("PATCH", ["api", "projects", pid, "assets", aid]) => handle_update_asset(&mut stream, pid, aid, &req, &state),
         ("GET", ["api", "projects", pid, "outputs", fname]) => handle_get_project_file(&mut stream, pid, "outputs", fname, &req, &state),
         ("GET", ["api", "projects", pid, "renders", fname]) => handle_get_project_file(&mut stream, pid, "renders", fname, &req, &state),
         ("POST", ["api", "projects", pid, "preview-plan"]) => handle_preview_plan(&mut stream, pid, &req, &state),
@@ -453,6 +454,33 @@ fn handle_update_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
             return;
         }
     };
+    if let Some(name) = body.get_str("name") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            proj.name = trimmed.to_string();
+        }
+    }
+    if let Some(wt) = body.get_str("work_title") {
+        proj.work_title = wt.trim().to_string();
+    }
+    if let Some(cm) = body.get_str("comment") {
+        proj.comment = cm.to_string();
+    }
+    if let Some(w) = body.get_u64("default_width") {
+        if w >= 64 {
+            proj.default_width = w as usize;
+        }
+    }
+    if let Some(h) = body.get_u64("default_height") {
+        if h >= 64 {
+            proj.default_height = h as usize;
+        }
+    }
+    if let Some(f) = body.get_u64("default_fps") {
+        if f >= 1 && f <= 120 {
+            proj.default_fps = f as usize;
+        }
+    }
     if let Some(sel_v) = body.get("last_selected_cut_id") {
         proj.last_selected_cut_id = sel_v.as_str().filter(|s| !s.is_empty()).map(String::from);
     }
@@ -460,8 +488,15 @@ fn handle_update_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
         send_error(stream, 500, &e);
         return;
     }
+    let updated_at = now_unix_secs();
     let mut m = JsonValue::obj();
     m.insert("ok".into(), JsonValue::Bool(true));
+    m.insert("id".into(), JsonValue::Str(proj.id.clone()));
+    m.insert("name".into(), JsonValue::Str(proj.name.clone()));
+    m.insert("work_title".into(), JsonValue::Str(proj.work_title.clone()));
+    m.insert("comment".into(), JsonValue::Str(proj.comment.clone()));
+    m.insert("created_at".into(), JsonValue::Number(proj.created_at as f64));
+    m.insert("updated_at".into(), JsonValue::Number(updated_at as f64));
     m.insert(
         "last_selected_cut_id".into(),
         proj.last_selected_cut_id
@@ -512,15 +547,22 @@ fn handle_create_cut(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state
         JsonValue::Object(_) => Some(s.clone()),
         _ => None,
     });
-    let cut = CutRecord {
-        id: make_unique_id("cut"),
-        number,
-        name,
-        active_take_id: None,
-        link_source,
-        settings,
-        created_at: now_unix_secs(),
-    };
+    let now = now_unix_secs();
+    let mut cut = CutRecord::new(make_unique_id("cut"), number, name, now);
+    cut.scene_number = body.get_str("scene_number").unwrap_or("").trim().to_string();
+    cut.scene_name = body.get_str("scene_name").unwrap_or("").trim().to_string();
+    cut.script = body.get_str("script").unwrap_or("").to_string();
+    cut.dialogue = body
+        .get("dialogue")
+        .and_then(|v| encode_dialogue_param(v).ok())
+        .unwrap_or_default();
+    cut.sound_effects = body.get_str("sound_effects").unwrap_or("").to_string();
+    cut.sfx_files = body.get("sfx_files").map(SfxFileEntry::parse_array).unwrap_or_default();
+    cut.revision_history = body.get_str("revision_history").unwrap_or("").to_string();
+    cut.comment = body.get_str("comment").unwrap_or("").to_string();
+    cut.adopted = body.get_bool("adopted").unwrap_or(true);
+    cut.link_source = link_source;
+    cut.settings = settings;
     proj.last_selected_cut_id = Some(cut.id.clone());
     proj.cuts.push(cut.clone());
     proj.cuts.sort_by_key(|c| c.number);
@@ -561,6 +603,43 @@ fn handle_update_cut(stream: &mut TcpStream, pid: &str, cid: &str, req: &HttpReq
             name.trim().to_string()
         };
     }
+    if let Some(sn) = body.get_str("scene_number") {
+        cut.scene_number = sn.trim().to_string();
+    }
+    if let Some(sname) = body.get_str("scene_name") {
+        cut.scene_name = sname.trim().to_string();
+    }
+    if let Some(sc) = body.get_str("script") {
+        cut.script = sc.to_string();
+    }
+    if let Some(dl_v) = body.get("dialogue") {
+        match encode_dialogue_param(dl_v) {
+            Ok(encoded) => cut.dialogue = encoded,
+            Err(e) => {
+                send_error(stream, 400, &e);
+                return;
+            }
+        }
+    }
+    if let Some(sfx) = body.get_str("sound_effects") {
+        cut.sound_effects = sfx.to_string();
+    }
+    if let Some(sf_v) = body.get("sfx_files") {
+        cut.sfx_files = SfxFileEntry::parse_array(sf_v);
+    }
+    if let Some(rh) = body.get_str("revision_history") {
+        cut.revision_history = rh.to_string();
+    }
+    if let Some(cm) = body.get_str("comment") {
+        cut.comment = cm.to_string();
+    }
+    if let Some(ad) = body.get_bool("adopted") {
+        cut.adopted = ad;
+    }
+    let now = now_unix_secs();
+    if let Some(rev) = body.get_str("append_revision") {
+        cut.revision_history = append_revision_line(&cut.revision_history, rev, now);
+    }
     if let Some(aid_v) = body.get("active_take_id") {
         cut.active_take_id = aid_v.as_str().map(String::from);
     }
@@ -573,6 +652,7 @@ fn handle_update_cut(stream: &mut TcpStream, pid: &str, cid: &str, req: &HttpReq
             _ => None,
         };
     }
+    cut.updated_at = now;
     let updated = cut.clone();
     if body.get_bool("select").unwrap_or(false) {
         proj.last_selected_cut_id = Some(updated.id.clone());
@@ -645,6 +725,37 @@ fn handle_upload_asset(stream: &mut TcpStream, pid: &str, req: &HttpRequest, sta
         }
         Err(e) => send_error(stream, 500, &e),
     }
+}
+
+fn handle_update_asset(stream: &mut TcpStream, pid: &str, aid: &str, req: &HttpRequest, state: &AppState) {
+    let body = match parse_body_json(req) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(pid) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(stream, 404, &e);
+            return;
+        }
+    };
+    let Some(meta) = proj.assets.get_mut(aid) else {
+        send_error(stream, 404, "asset not found");
+        return;
+    };
+    if let Some(p) = body.get_str("prompt") {
+        meta.prompt = p.to_string();
+    }
+    let updated = meta.to_json();
+    if let Err(e) = st.save_project(&proj) {
+        send_error(stream, 500, &e);
+        return;
+    }
+    send_json(stream, 200, &updated);
 }
 
 fn handle_get_asset(stream: &mut TcpStream, pid: &str, aid: &str, req: &HttpRequest, state: &AppState) {
@@ -800,15 +911,12 @@ fn handle_preview_plan(stream: &mut TcpStream, pid: &str, req: &HttpRequest, sta
             return;
         }
     };
-    let dummy_cut = CutRecord {
-        id: "preview".into(),
-        number: body.get_i64("cut_number").unwrap_or(0) as i32,
-        name: body.get_str("cut_name").unwrap_or("Cut 0").to_string(),
-        active_take_id: None,
-        link_source: None,
-        settings: None,
-        created_at: 0,
-    };
+    let dummy_cut = CutRecord::new(
+        "preview".into(),
+        body.get_i64("cut_number").unwrap_or(0) as i32,
+        body.get_str("cut_name").unwrap_or("Cut 0").to_string(),
+        0,
+    );
     let take = build_take_from_body(&body, &dummy_cut);
     let rdna4_fast_mode = body.get_bool("rdna4_fast_mode").unwrap_or(false);
 
@@ -925,15 +1033,9 @@ pub(crate) fn submit_generation_job(
             let name = cut_name_req
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("Cut {}", num));
-            let c = CutRecord {
-                id: make_unique_id("cut"),
-                number: num,
-                name,
-                active_take_id: None,
-                link_source: body.get("link_source").and_then(CutLinkSource::from_json),
-                settings: None,
-                created_at: now_unix_secs(),
-            };
+            let now = now_unix_secs();
+            let mut c = CutRecord::new(make_unique_id("cut"), num, name, now);
+            c.link_source = body.get("link_source").and_then(CutLinkSource::from_json);
             proj.cuts.push(c.clone());
             c
         };
@@ -1716,6 +1818,11 @@ pub(crate) fn collect_cut_referenced_asset_ids(proj: &ProjectData) -> HashSet<St
                 TakeAssets::from_json(assets_v).collect_ids(&mut ids);
             }
         }
+        for sfx in &c.sfx_files {
+            if !sfx.asset.is_empty() {
+                ids.insert(sfx.asset.clone());
+            }
+        }
     }
     ids
 }
@@ -2107,15 +2214,8 @@ fn handle_restore_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, 
     if restored.cuts.is_empty() {
         let cid = make_unique_id("cut");
         restored.last_selected_cut_id = Some(cid.clone());
-        restored.cuts.push(CutRecord {
-            id: cid,
-            number: 0,
-            name: "Cut 0".to_string(),
-            active_take_id: None,
-            link_source: None,
-            settings: None,
-            created_at: now_unix_secs(),
-        });
+        let now = now_unix_secs();
+        restored.cuts.push(CutRecord::new(cid, 0, "Cut 0".to_string(), now));
     }
 
     if let Err(e) = fs::write(&staged_json_path, restored.to_json().to_pretty_string()) {
