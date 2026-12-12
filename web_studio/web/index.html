@@ -967,9 +967,12 @@
           <div class="field">
             <div class="label-row">
               <label for="pdScriptInput" data-i18n="pd_script_label">📜 プロジェクト脚本（Markdown 対応）</label>
-              <div class="md-toggle" data-md-for="pdScript">
-                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
-                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              <div class="inline-controls">
+                <div class="md-toggle" data-md-for="pdScript">
+                  <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                  <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+                </div>
+                <button type="button" id="btnExpandPdScript" class="btn btn-xs" data-i18n="btn_expand_popup" title="拡大ポップアップで開く">⤢ 拡大</button>
               </div>
             </div>
             <textarea id="pdScriptInput" rows="6" data-i18n-placeholder="pd_script_ph" placeholder="作品全体の脚本・構成・プロットを Markdown で記述"></textarea>
@@ -979,9 +982,12 @@
           <div class="hist-log-box">
             <div class="label-row">
               <strong data-i18n="pd_script_hist_label">📝 脚本更新歴</strong>
-              <div class="md-toggle" data-md-for="pdScriptHistNew">
-                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
-                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              <div class="inline-controls">
+                <div class="md-toggle" data-md-for="pdScriptHistNew">
+                  <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                  <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+                </div>
+                <button type="button" id="btnExpandPdScriptHist" class="btn btn-xs" data-i18n="btn_expand_popup" title="拡大ポップアップで開く">⤢ 拡大</button>
               </div>
             </div>
             <div class="hist-add-row">
@@ -995,9 +1001,12 @@
           <div class="hist-log-box">
             <div class="label-row">
               <strong data-i18n="pd_previz_hist_label">🎬 プリビズ更新歴</strong>
-              <div class="md-toggle" data-md-for="pdPrevizHistNew">
-                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
-                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              <div class="inline-controls">
+                <div class="md-toggle" data-md-for="pdPrevizHistNew">
+                  <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                  <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+                </div>
+                <button type="button" id="btnExpandPdPrevizHist" class="btn btn-xs" data-i18n="btn_expand_popup" title="拡大ポップアップで開く">⤢ 拡大</button>
               </div>
             </div>
             <div class="hist-add-row">
@@ -1012,6 +1021,58 @@
       <div class="app-dialog-foot">
         <button type="button" id="btnCancelProjectDetails" class="btn btn-sm" data-i18n="dlg_cancel">キャンセル</button>
         <button type="button" id="btnSaveProjectDetails" class="btn btn-sm btn-primary" data-i18n="dlg_save_btn">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Expanded Script / History Viewer & Editor Modal -->
+  <div id="pdExpandModal" class="modal-backdrop modal-layer-expand hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-app-dialog modal-pd-expand">
+      <div class="modal-head">
+        <span id="pdExpandTitle" class="modal-title">📜 拡大表示</span>
+        <div class="head-actions">
+          <div id="pdExpandScriptModes" class="md-toggle hidden">
+            <button type="button" class="md-tab" data-exp-mode="raw" data-i18n="md_raw">RAW</button>
+            <button type="button" class="md-tab active" data-exp-mode="preview" data-i18n="md_preview">プレビュー</button>
+            <button type="button" class="md-tab" data-exp-mode="split" data-i18n="md_split">左右分割</button>
+          </div>
+          <button type="button" id="btnPdExpandCopy" class="btn btn-xs" data-i18n="rs_copy_md">📋 Markdown コピー</button>
+          <button type="button" id="btnClosePdExpand" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
+        </div>
+      </div>
+      <div class="app-dialog-body pd-expand-body">
+        <!-- Script Mode Pane -->
+        <div id="pdExpandScriptPane" class="pd-expand-script-pane hidden">
+          <textarea id="pdExpandScriptInput" class="pd-expand-textarea" data-i18n-placeholder="pd_script_ph" placeholder="作品全体の脚本・構成・プロットを Markdown で記述"></textarea>
+          <div id="pdExpandScriptPreview" class="md-preview pd-expand-preview"></div>
+        </div>
+        <!-- History Mode Pane (Script History / Previz History) -->
+        <div id="pdExpandHistPane" class="pd-expand-hist-pane hidden">
+          <div class="pd-expand-hist-toolbar">
+            <span id="pdExpandHistCount" class="badge">0件</span>
+            <input id="pdExpandHistSearch" type="text" class="rs-search-input" data-i18n-placeholder="rs_search_ph" placeholder="キーワード絞り込み..." />
+            <button type="button" id="btnPdExpandToggleAdd" class="btn btn-xs btn-accent" style="margin-left:auto" data-i18n="btn_add_hist_entry">＋ 更新歴を追加</button>
+          </div>
+          <div id="pdExpandHistAddBox" class="hist-log-box hidden">
+            <div class="label-row">
+              <strong id="pdExpandHistAddTitle">新しい更新歴を追加</strong>
+              <div class="md-toggle" data-md-for="pdExpandHistNew">
+                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              </div>
+            </div>
+            <div class="hist-add-row">
+              <textarea id="pdExpandHistNewInput" rows="3" placeholder="更新内容を入力（Markdown 対応）"></textarea>
+              <div id="pdExpandHistNewPreview" class="md-preview hidden"></div>
+              <button type="button" id="btnPdExpandHistAddSubmit" class="btn btn-xs btn-primary" data-i18n="btn_add_hist_entry">＋ 更新歴を追加</button>
+            </div>
+          </div>
+          <div id="pdExpandHistList" class="pd-expand-hist-list"></div>
+        </div>
+      </div>
+      <div class="app-dialog-foot">
+        <button type="button" id="btnPdExpandSaveScript" class="btn btn-sm btn-primary hidden" data-i18n="dlg_save_btn">保存</button>
+        <button type="button" id="btnClosePdExpandFoot" class="btn btn-sm" data-i18n="btn_close">✕ 閉じる</button>
       </div>
     </div>
   </div>

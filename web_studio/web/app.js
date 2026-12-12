@@ -3780,12 +3780,18 @@ function bindEvents() {
     if (!state.project) return;
     renderProjectHistoryList("pdScriptHistList", state.project.script_history, "remove_script_history_id", "脚本更新歴");
     renderProjectHistoryList("pdPrevizHistList", state.project.previz_history, "remove_previz_history_id", "プリビズ更新歴");
+    if (typeof renderPdExpandHistoryList === "function" && !$("pdExpandModal").classList.contains("hidden")) {
+      renderPdExpandHistoryList();
+    }
   }
 
   async function appendProjectHistoryEntry(fieldKey, inputId, prefix, label) {
-    if (!state.project) return;
+    if (!state.project) return false;
     const text = $(inputId).value.trim();
-    if (!text) return showToast(`${label}の更新内容を入力してください`);
+    if (!text) {
+      showToast(`${label}の更新内容を入力してください`);
+      return false;
+    }
     try {
       const updated = await api(`/api/projects/${state.project.id}`, {
         method: "PATCH",
@@ -3800,8 +3806,10 @@ function bindEvents() {
       setMdFieldMode(prefix, "raw");
       renderProjectHistoryLists();
       showToast(`${label}を追加しました`);
+      return true;
     } catch (err) {
       showToast(`追加失敗: ${err.message}`, 4500);
+      return false;
     }
   }
   $("btnAddScriptHistory").addEventListener("click", () => {
@@ -3809,6 +3817,210 @@ function bindEvents() {
   });
   $("btnAddPrevizHistory").addEventListener("click", () => {
     appendProjectHistoryEntry("append_previz_history", "pdPrevizHistNewInput", "pdPrevizHistNew", "プリビズ更新歴");
+  });
+
+  // Full-size Expand Popup for Project Script, Script History, and Previz History
+  const pdExpandState = {
+    kind: null, // "script" | "script_history" | "previz_history"
+    scriptMode: "preview", // "raw" | "preview" | "split"
+    search: "",
+  };
+
+  function renderPdExpandScriptPreview() {
+    const pv = $("pdExpandScriptPreview");
+    const raw = $("pdExpandScriptInput").value;
+    const html = renderMarkdown(raw);
+    if (html) {
+      pv.innerHTML = html;
+      pv.classList.remove("md-empty");
+    } else {
+      pv.textContent = "(未記入)";
+      pv.classList.add("md-empty");
+    }
+  }
+
+  function setPdExpandScriptMode(mode) {
+    pdExpandState.scriptMode = mode;
+    document.querySelectorAll("#pdExpandScriptModes [data-exp-mode]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.expMode === mode);
+    });
+    const ta = $("pdExpandScriptInput");
+    const pv = $("pdExpandScriptPreview");
+    ta.classList.toggle("hidden", mode === "preview");
+    pv.classList.toggle("hidden", mode === "raw");
+    if (mode !== "raw") renderPdExpandScriptPreview();
+  }
+
+  function renderPdExpandHistoryList() {
+    if (!state.project) return;
+    if (pdExpandState.kind !== "script_history" && pdExpandState.kind !== "previz_history") return;
+    const isScript = pdExpandState.kind === "script_history";
+    const entries = isScript ? (state.project.script_history || []) : (state.project.previz_history || []);
+    const removeKey = isScript ? "remove_script_history_id" : "remove_previz_history_id";
+    const label = isScript ? "脚本更新歴" : "プリビズ更新歴";
+    const q = pdExpandState.search.trim().toLowerCase();
+    const wrap = $("pdExpandHistList");
+    wrap.innerHTML = "";
+    const filtered = [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (!q || (e.content || "").toLowerCase().includes(q) || fmtUnixLocal(e.created_at).toLowerCase().includes(q)) {
+        filtered.push({ entry: e, num: i + 1 });
+      }
+    }
+    $("pdExpandHistCount").textContent = q
+      ? `${filtered.length} / ${entries.length}件`
+      : `${entries.length}件`;
+    if (!filtered.length) {
+      wrap.innerHTML = `<div class="hint" style="margin:4px 0">${entries.length ? "一致する更新歴はありません。" : "まだ更新歴はありません。"}</div>`;
+      return;
+    }
+    for (const { entry: e, num } of filtered) {
+      const card = document.createElement("div");
+      card.className = "hist-entry-card";
+      const bodyHtml = renderMarkdown(e.content || "");
+      card.innerHTML = `
+        <div class="hist-entry-head">
+          <span><strong>#${num}</strong> · ${escapeHtml(fmtUnixLocal(e.created_at))}</span>
+          <button type="button" class="btn btn-xs btn-danger" data-act="del" title="削除">🗑</button>
+        </div>
+        <div class="hist-entry-body md-preview" style="border:none;background:transparent;padding:0;min-height:0">${bodyHtml || escapeHtml(e.content || "")}</div>
+      `;
+      card.querySelector('[data-act="del"]').addEventListener("click", async () => {
+        if (!state.project) return;
+        try {
+          const updated = await api(`/api/projects/${state.project.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ [removeKey]: e.id }),
+          });
+          state.project.script_history = updated.script_history || [];
+          state.project.previz_history = updated.previz_history || [];
+          state.project.updated_at = updated.updated_at;
+          $("pdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
+          renderProjectHistoryLists();
+          showToast(`${label}を削除しました`);
+        } catch (err) {
+          showToast(`削除失敗: ${err.message}`, 4500);
+        }
+      });
+      wrap.appendChild(card);
+    }
+  }
+
+  function closePdExpandModal() {
+    if (pdExpandState.kind === "script") {
+      $("pdScriptInput").value = $("pdExpandScriptInput").value;
+      const pv = $("pdScriptPreview");
+      if (pv && !pv.classList.contains("hidden")) {
+        setMdFieldMode("pdScript", "preview");
+      }
+    }
+    pdExpandState.kind = null;
+    $("pdExpandModal").classList.add("hidden");
+  }
+
+  function openPdExpandModal(kind) {
+    if (!state.project) return;
+    pdExpandState.kind = kind;
+    pdExpandState.search = "";
+    const isScript = kind === "script";
+    $("pdExpandScriptPane").classList.toggle("hidden", !isScript);
+    $("pdExpandScriptModes").classList.toggle("hidden", !isScript);
+    $("btnPdExpandSaveScript").classList.toggle("hidden", !isScript);
+    $("pdExpandHistPane").classList.toggle("hidden", isScript);
+
+    if (isScript) {
+      $("pdExpandTitle").textContent = `${t("pd_script_label")} — ${state.project.name || ""}`;
+      $("pdExpandScriptInput").value = $("pdScriptInput").value;
+      const initialMode = $("pdScriptInput").value.trim() ? "preview" : "raw";
+      setPdExpandScriptMode(initialMode);
+    } else {
+      const isScriptHist = kind === "script_history";
+      $("pdExpandTitle").textContent = `${isScriptHist ? t("pd_script_hist_label") : t("pd_previz_hist_label")} — ${state.project.name || ""}`;
+      $("pdExpandHistAddTitle").textContent = isScriptHist ? "脚本更新歴を追加" : "プリビズ更新歴を追加";
+      $("pdExpandHistSearch").value = "";
+      $("pdExpandHistNewInput").value = "";
+      setMdFieldMode("pdExpandHistNew", "raw");
+      $("pdExpandHistAddBox").classList.add("hidden");
+      renderPdExpandHistoryList();
+    }
+    $("pdExpandModal").classList.remove("hidden");
+  }
+
+  $("btnExpandPdScript").addEventListener("click", () => openPdExpandModal("script"));
+  $("btnExpandPdScriptHist").addEventListener("click", () => openPdExpandModal("script_history"));
+  $("btnExpandPdPrevizHist").addEventListener("click", () => openPdExpandModal("previz_history"));
+  $("btnClosePdExpand").addEventListener("click", closePdExpandModal);
+  $("btnClosePdExpandFoot").addEventListener("click", closePdExpandModal);
+  $("pdExpandModal").addEventListener("click", (e) => {
+    if (e.target === $("pdExpandModal")) closePdExpandModal();
+  });
+  document.querySelectorAll("#pdExpandScriptModes [data-exp-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setPdExpandScriptMode(btn.dataset.expMode));
+  });
+  $("pdExpandScriptInput").addEventListener("input", () => {
+    $("pdScriptInput").value = $("pdExpandScriptInput").value;
+    if (pdExpandState.scriptMode !== "raw") {
+      renderPdExpandScriptPreview();
+    }
+  });
+  $("btnPdExpandSaveScript").addEventListener("click", async () => {
+    if (!state.project) return;
+    const scriptText = $("pdExpandScriptInput").value;
+    $("pdScriptInput").value = scriptText;
+    try {
+      const updated = await api(`/api/projects/${state.project.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ script: scriptText }),
+      });
+      state.project.script = updated.script || "";
+      state.project.updated_at = updated.updated_at;
+      $("pdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
+      showToast("プロジェクト脚本を保存しました");
+    } catch (e) {
+      showToast(`保存失敗: ${e.message}`, 5000);
+    }
+  });
+  $("pdExpandHistSearch").addEventListener("input", (e) => {
+    pdExpandState.search = e.target.value;
+    renderPdExpandHistoryList();
+  });
+  $("btnPdExpandToggleAdd").addEventListener("click", () => {
+    const box = $("pdExpandHistAddBox");
+    box.classList.toggle("hidden");
+    if (!box.classList.contains("hidden")) {
+      $("pdExpandHistNewInput").focus();
+    }
+  });
+  $("btnPdExpandHistAddSubmit").addEventListener("click", async () => {
+    if (pdExpandState.kind === "script_history") {
+      const ok = await appendProjectHistoryEntry("append_script_history", "pdExpandHistNewInput", "pdExpandHistNew", "脚本更新歴");
+      if (ok) $("pdExpandHistAddBox").classList.add("hidden");
+    } else if (pdExpandState.kind === "previz_history") {
+      const ok = await appendProjectHistoryEntry("append_previz_history", "pdExpandHistNewInput", "pdExpandHistNew", "プリビズ更新歴");
+      if (ok) $("pdExpandHistAddBox").classList.add("hidden");
+    }
+  });
+  $("btnPdExpandCopy").addEventListener("click", async () => {
+    if (!state.project) return;
+    let text = "";
+    if (pdExpandState.kind === "script") {
+      text = $("pdExpandScriptInput").value;
+    } else if (pdExpandState.kind === "script_history" || pdExpandState.kind === "previz_history") {
+      const entries = pdExpandState.kind === "script_history"
+        ? (state.project.script_history || [])
+        : (state.project.previz_history || []);
+      const title = pdExpandState.kind === "script_history" ? "# 脚本更新歴" : "# プリビズ更新歴";
+      text = `${title}\n\n` + entries.map((e, i) => `## #${i + 1} [${fmtUnixLocal(e.created_at)}]\n\n${(e.content || "").trim()}`).join("\n\n");
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Markdown をクリップボードにコピーしました");
+    } catch (e) {
+      showToast(`コピー失敗: ${e.message}`, 4000);
+    }
   });
 
   function closeProjectDetailsModal() {

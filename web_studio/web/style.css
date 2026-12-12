@@ -901,6 +901,7 @@ input:focus, select:focus, textarea:focus {
   padding: 20px;
 }
 .modal-layer-mid { z-index: 220; }
+.modal-layer-expand { z-index: 230; }
 .modal-layer-top { z-index: 240; }
 .modal-dialog {
   background: var(--surface);
@@ -2197,4 +2198,81 @@ input:focus, select:focus, textarea:focus {
   border-left: 6px solid transparent;
   border-right: 6px solid transparent;
   border-top: 9px solid #ef4444;
+}
+
+/* Full-Size Expand Popup Modal for Project Script & Histories */
+.modal-pd-expand {
+  width: min(1180px, 96vw);
+  height: 90vh;
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+}
+.pd-expand-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 12px 16px;
+}
+.pd-expand-script-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  gap: 12px;
+}
+.pd-expand-textarea {
+  flex: 1 1 50%;
+  min-height: 0;
+  height: 100%;
+  resize: none;
+  font-family: Consolas, "Yu Gothic UI", monospace;
+  font-size: 13px;
+  line-height: 1.65;
+  padding: 12px 14px;
+}
+.pd-expand-preview {
+  flex: 1 1 50%;
+  min-height: 0;
+  height: 100%;
+  max-height: none;
+  overflow-y: auto;
+  font-size: 13.5px;
+  line-height: 1.75;
+  padding: 14px 18px;
+}
+.pd-expand-hist-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pd-expand-hist-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.pd-expand-hist-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 4px;
+}
+.pd-expand-hist-list .hist-entry-card {
+  padding: 11px 14px;
+}
+.pd-expand-hist-list .hist-entry-body {
+  font-size: 13px;
+  line-height: 1.65;
+}
+@media (max-width: 780px) {
+  .pd-expand-script-pane {
+    flex-direction: column;
+  }
 }
