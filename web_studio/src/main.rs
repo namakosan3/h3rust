@@ -266,7 +266,32 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             if let Some(j) = state.jobs.get_job_json(jid) {
                 send_json(&mut stream, 200, &j);
             } else {
-                send_error(&mut stream, 404, "job not found");
+                let persisted = {
+                    let st = state.store.lock().unwrap();
+                    st.find_take_by_job_id(jid)
+                };
+                if let Some((proj_id, take, resolved_by)) = persisted {
+                    let mut jm = JsonValue::obj();
+                    jm.insert(
+                        "job_id".into(),
+                        take.job_id.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+                    );
+                    jm.insert("resolved_by".into(), JsonValue::Str(resolved_by.to_string()));
+                    jm.insert("project_id".into(), JsonValue::Str(proj_id));
+                    jm.insert("take_id".into(), JsonValue::Str(take.id));
+                    jm.insert("cut_id".into(), JsonValue::Str(take.cut_id));
+                    jm.insert("cut_number".into(), JsonValue::Number(take.cut_number as f64));
+                    jm.insert("status".into(), JsonValue::Str(take.status));
+                    jm.insert("created_at".into(), JsonValue::Number(take.created_at as f64));
+                    jm.insert("elapsed_sec".into(), JsonValue::Number(take.elapsed_sec));
+                    if let Some(err) = take.error {
+                        jm.insert("error".into(), JsonValue::Str(err));
+                    }
+                    jm.insert("recovered_after_restart".into(), JsonValue::Bool(true));
+                    send_json(&mut stream, 200, &JsonValue::from_obj(jm));
+                } else {
+                    send_error(&mut stream, 404, "job not found");
+                }
             }
         }
         ("POST", ["api", "jobs", jid, "cancel"]) => match state.jobs.cancel_job(jid, &state.store) {
@@ -415,7 +440,7 @@ fn handle_get_project(stream: &mut TcpStream, pid: &str, state: &AppState) {
         Ok(mut p) => {
             p.cuts.sort_by_key(|c| c.number);
             // Ensure each cut's active_take_id falls back to its latest completed take if unset/missing
-            let mut repaired = false;
+            let mut repaired_cut_ids: Vec<String> = Vec::new();
             for cut in &mut p.cuts {
                 let valid = cut.active_take_id.as_ref().is_some_and(|aid| {
                     p.takes.iter().any(|t| t.id == *aid && t.status == "done")
@@ -428,17 +453,61 @@ fn handle_get_project(stream: &mut TcpStream, pid: &str, state: &AppState) {
                         .find(|t| (t.cut_id == cut.id || t.cut_number == cut.number) && t.status == "done")
                     {
                         cut.active_take_id = Some(latest.id.clone());
-                        repaired = true;
+                        repaired_cut_ids.push(cut.id.clone());
                     }
                 }
             }
-            if repaired {
+            if !repaired_cut_ids.is_empty() {
+                let now_rep = now_unix_secs();
+                for cid in &repaired_cut_ids {
+                    p.touch_cut_by_id(cid, now_rep);
+                }
                 let _ = st.save_project(&p);
             }
             send_json(stream, 200, &p.to_json());
         }
         Err(e) => send_error(stream, 404, &e),
     }
+}
+
+fn check_rest_concurrency(
+    body: &JsonValue,
+    current_revision: u64,
+    current_updated_at: u64,
+) -> Option<(u16, JsonValue)> {
+    if let Some(rev_v) = body.get("expected_revision").filter(|v| !v.is_null()) {
+        let Some(exp_rev) = rev_v.as_u64().filter(|&r| r >= 1) else {
+            let mut em = JsonValue::obj();
+            em.insert(
+                "error".into(),
+                JsonValue::Str("expected_revision must be a positive integer".to_string()),
+            );
+            return Some((400, JsonValue::from_obj(em)));
+        };
+        if exp_rev != current_revision {
+            let mut cm = JsonValue::obj();
+            cm.insert("error".into(), JsonValue::Str("conflict".to_string()));
+            cm.insert("expected_revision".into(), JsonValue::Number(exp_rev as f64));
+            cm.insert("current_revision".into(), JsonValue::Number(current_revision as f64));
+            cm.insert("current_updated_at".into(), JsonValue::Str(format_unix_iso(current_updated_at)));
+            return Some((409, JsonValue::from_obj(cm)));
+        }
+    }
+    if let Some(exp_v) = body.get("expected_updated_at").filter(|v| !v.is_null()) {
+        let Some(exp) = store::parse_timestamp_value(exp_v) else {
+            let mut em = JsonValue::obj();
+            em.insert("error".into(), JsonValue::Str("invalid_timestamp".to_string()));
+            return Some((400, JsonValue::from_obj(em)));
+        };
+        if exp != current_updated_at {
+            let mut cm = JsonValue::obj();
+            cm.insert("error".into(), JsonValue::Str("conflict".to_string()));
+            cm.insert("current_revision".into(), JsonValue::Number(current_revision as f64));
+            cm.insert("current_updated_at".into(), JsonValue::Str(format_unix_iso(current_updated_at)));
+            return Some((409, JsonValue::from_obj(cm)));
+        }
+    }
+    None
 }
 
 fn handle_update_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: &AppState) {
@@ -457,6 +526,10 @@ fn handle_update_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
             return;
         }
     };
+    if let Some((code, err_j)) = check_rest_concurrency(&body, proj.revision, proj.updated_at) {
+        send_json(stream, code, &err_j);
+        return;
+    }
     if let Some(name) = body.get_str("name") {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
@@ -559,14 +632,16 @@ fn handle_update_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
     if let Some(sel_v) = body.get("last_selected_cut_id") {
         proj.last_selected_cut_id = sel_v.as_str().filter(|s| !s.is_empty()).map(String::from);
     }
+    let updated_at = now_unix_secs();
+    proj.touch_project(updated_at);
     if let Err(e) = st.save_project(&proj) {
         send_error(stream, 500, &e);
         return;
     }
-    let updated_at = now_unix_secs();
     let mut m = JsonValue::obj();
     m.insert("ok".into(), JsonValue::Bool(true));
     m.insert("id".into(), JsonValue::Str(proj.id.clone()));
+    m.insert("revision".into(), JsonValue::Number(proj.revision as f64));
     m.insert("name".into(), JsonValue::Str(proj.name.clone()));
     m.insert("work_title".into(), JsonValue::Str(proj.work_title.clone()));
     m.insert("comment".into(), JsonValue::Str(proj.comment.clone()));
@@ -932,6 +1007,7 @@ fn handle_create_cut(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state
     cut.adopted = body.get_bool("adopted").unwrap_or(true);
     cut.link_source = link_source;
     cut.settings = settings;
+    cut.revision = proj.touch_project(now);
     proj.last_selected_cut_id = Some(cut.id.clone());
     proj.cuts.push(cut.clone());
     proj.cuts.sort_by_key(|c| c.number);
@@ -958,10 +1034,17 @@ fn handle_update_cut(stream: &mut TcpStream, pid: &str, cid: &str, req: &HttpReq
             return;
         }
     };
-    let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == cid) else {
+    let Some(cidx) = proj.cuts.iter().position(|c| c.id == cid) else {
         send_error(stream, 404, "cut not found");
         return;
     };
+    if let Some((code, err_j)) =
+        check_rest_concurrency(&body, proj.cuts[cidx].revision, proj.cuts[cidx].updated_at)
+    {
+        send_json(stream, code, &err_j);
+        return;
+    }
+    let cut = &mut proj.cuts[cidx];
     if let Some(n) = body.get_i64("number") {
         cut.number = n as i32;
     }
@@ -1027,8 +1110,8 @@ fn handle_update_cut(stream: &mut TcpStream, pid: &str, cid: &str, req: &HttpReq
             _ => None,
         };
     }
-    cut.updated_at = now;
-    let updated = cut.clone();
+    proj.touch_cut(cidx, now);
+    let updated = proj.cuts[cidx].clone();
     if body.get_bool("select").unwrap_or(false) {
         proj.last_selected_cut_id = Some(updated.id.clone());
     }
@@ -1216,6 +1299,7 @@ pub(crate) fn build_take_from_body(body: &JsonValue, cut: &CutRecord) -> TakeRec
 
     TakeRecord {
         id: make_unique_id("take"),
+        job_id: None,
         cut_id: cut.id.clone(),
         cut_number: cut.number,
         cut_name: cut.name.clone(),
@@ -1892,6 +1976,10 @@ fn handle_put_sequence_edit(stream: &mut TcpStream, pid: &str, req: &HttpRequest
             return;
         }
     };
+    if let Some((code, err_j)) = check_rest_concurrency(&body, proj.revision, proj.updated_at) {
+        send_json(stream, code, &err_j);
+        return;
+    }
 
     if let Some(ce_v) = body.get("cut_edits") {
         let mut new_edits = std::collections::BTreeMap::new();
@@ -1983,6 +2071,7 @@ fn handle_put_sequence_edit(stream: &mut TcpStream, pid: &str, req: &HttpRequest
         proj.sequence_edit.inserts = new_inserts;
     }
 
+    proj.touch_project(now_unix_secs());
     if let Err(e) = st.save_project(&proj) {
         send_error(stream, 500, &e);
         return;

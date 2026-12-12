@@ -442,12 +442,8 @@ pub fn resolve_generation_plan(
     let is_manual = take.param_mode == "manual";
     let mp = &take.manual_params;
 
-    // 1. Model selection (auto or manual)
-    let requested_model = if is_manual {
-        mp.get_str("model").unwrap_or("auto")
-    } else {
-        "auto"
-    };
+    // 1. Model selection (honored in BOTH auto and manual modes when explicitly specified)
+    let requested_model = mp.get_str("model").unwrap_or("auto").trim();
 
     let (model_arg, is_fl2va_model) = if requested_model != "auto" && !requested_model.is_empty() {
         let low = requested_model.to_ascii_lowercase();
@@ -499,41 +495,56 @@ pub fn resolve_generation_plan(
         is_fl2va_model && has_keys && !has_any_ref
     };
 
-    // 2. LoRA & schedule selection
-    let manual_lora = if is_manual {
-        mp.get_str("lora").unwrap_or("auto")
-    } else {
-        "auto"
-    };
-    let manual_lora_strength = mp.get_f64("lora_strength").unwrap_or(1.0);
-    let manual_lora_mode = mp.get_str("lora_mode").unwrap_or("comfy");
-
-    let mut lora_spec: Option<String> = None;
-    let mut lora_label = String::from("なし");
-
-    if manual_lora == "none" {
-        lora_spec = None;
-    } else if manual_lora != "auto" && !manual_lora.is_empty() {
-        let p = if Path::new(manual_lora).is_absolute() || manual_lora == "turbo" {
-            manual_lora.to_string()
+    // 2. Primary LoRA & Extra LoRAs (honored in BOTH auto and manual modes)
+    let resolve_lora_spec = |raw_name: &str, strength: f64, mode_str: &str| -> (String, String) {
+        let p = if Path::new(raw_name).is_absolute() || raw_name == "turbo" {
+            raw_name.to_string()
         } else if let Some(ref mdir) = cfg.models_dir {
-            mdir.join("loras").join(manual_lora).to_string_lossy().to_string()
+            mdir.join("loras").join(raw_name).to_string_lossy().to_string()
         } else {
-            manual_lora.to_string()
+            raw_name.to_string()
         };
-        let suffix = if manual_lora_mode == "bypass" {
+        let suffix = if mode_str == "bypass" {
             ":bypass"
-        } else if manual_lora_mode == "merge" {
+        } else if mode_str == "merge" {
             ":merge"
         } else {
             ""
         };
-        lora_label = Path::new(&p)
+        let label = Path::new(&p)
             .file_name()
             .and_then(|x| x.to_str())
             .unwrap_or(&p)
             .to_string();
-        lora_spec = Some(format!("{}:{:.2}{}", p, manual_lora_strength, suffix));
+        (format!("{}:{:.2}{}", p, strength, suffix), label)
+    };
+
+    let requested_lora = mp.get_str("lora").unwrap_or("auto").trim();
+    let manual_lora_strength = mp.get_f64("lora_strength").unwrap_or(1.0);
+    let manual_lora_mode = mp.get_str("lora_mode").unwrap_or("comfy");
+
+    let mut lora_specs: Vec<String> = Vec::new();
+    let mut lora_labels: Vec<String> = Vec::new();
+    let mut primary_lora_label = String::from("none");
+
+    if requested_lora == "none" {
+        // Explicitly no primary LoRA
+    } else if requested_lora != "auto" && !requested_lora.is_empty() {
+        let (spec, lbl) = resolve_lora_spec(requested_lora, manual_lora_strength, manual_lora_mode);
+        primary_lora_label = lbl.clone();
+        lora_specs.push(spec);
+        lora_labels.push(if (manual_lora_strength - 1.0).abs() > 0.005 {
+            format!("{} ({:.2})", lbl, manual_lora_strength)
+        } else {
+            lbl.clone()
+        });
+        // Helpful warning if user puts a non-Turbo LoRA into the primary slot in Auto mode (CFG=1.0)
+        if !is_manual && !use_cfg && !requested_lora.to_ascii_lowercase().contains("turbo") {
+            warning = Some(
+                "自動設定のメイン LoRA に Turbo 以外が指定されています。Turbo 加速と併用したい場合はメインを「自動選択」にし、「追加 LoRA」欄へ指定してください。"
+                    .to_string(),
+            );
+        }
     } else if !use_cfg {
         // Auto LoRA when CFG == 1.0 (Turbo distilled)
         let chosen = if is_fl2va_model {
@@ -548,17 +559,59 @@ pub fn resolve_generation_plan(
             inv.ref2v_turbo_4step.clone()
         };
         if let Some(lp) = chosen {
-            lora_label = Path::new(&lp)
+            let lbl = Path::new(&lp)
                 .file_name()
                 .and_then(|x| x.to_str())
                 .unwrap_or(&lp)
                 .to_string();
-            lora_spec = Some(format!("{}:1.0", lp));
+            primary_lora_label = lbl.clone();
+            lora_specs.push(format!("{}:1.0", lp));
+            lora_labels.push(lbl);
         }
-    } else {
-        // CFG > 1.0 with negative prompt -> base model without CFG=1.0 distilled Turbo LoRA
-        lora_label = "なし (CFG>1.0ベース推論)".to_string();
     }
+
+    // Optional Extra LoRA (stacked on top of primary/auto Turbo LoRA, e.g. Motion_Repair_V2)
+    let extra_lora_single = mp.get_str("extra_lora").unwrap_or("none").trim();
+    let extra_lora_strength = mp.get_f64("extra_lora_strength").unwrap_or(1.0);
+    let extra_lora_mode = mp.get_str("extra_lora_mode").unwrap_or("comfy");
+    if !extra_lora_single.is_empty() && extra_lora_single != "none" && extra_lora_single != "auto" {
+        let (spec, lbl) = resolve_lora_spec(extra_lora_single, extra_lora_strength, extra_lora_mode);
+        lora_specs.push(spec);
+        lora_labels.push(format!("{} ({:.2})", lbl, extra_lora_strength));
+    }
+    if let Some(arr) = mp.get("extra_loras").and_then(JsonValue::as_array) {
+        for item in arr {
+            let (raw_name, str_val, mode_val) = if let Some(s) = item.as_str() {
+                (s.trim(), 1.0, "comfy")
+            } else {
+                let n = item
+                    .get_str("lora")
+                    .or_else(|| item.get_str("path"))
+                    .unwrap_or("")
+                    .trim();
+                let st = item.get_f64("strength").unwrap_or(1.0);
+                let md = item.get_str("mode").unwrap_or("comfy");
+                (n, st, md)
+            };
+            if raw_name.is_empty() || raw_name == "none" || raw_name == "auto" {
+                continue;
+            }
+            if raw_name == extra_lora_single {
+                continue;
+            }
+            let (spec, lbl) = resolve_lora_spec(raw_name, str_val, mode_val);
+            lora_specs.push(spec);
+            lora_labels.push(format!("{} ({:.2})", lbl, str_val));
+        }
+    }
+
+    let lora_label = if !lora_labels.is_empty() {
+        lora_labels.join(" + ")
+    } else if use_cfg {
+        "なし (CFG>1.0ベース推論)".to_string()
+    } else {
+        "なし".to_string()
+    };
 
     let mut args: Vec<String> = Vec::new();
     args.push("generate".into());
@@ -571,7 +624,7 @@ pub fn resolve_generation_plan(
     args.push("--model".into());
     args.push(model_arg.clone());
 
-    if let Some(ref ls) = lora_spec {
+    for ls in &lora_specs {
         args.push("--lora".into());
         args.push(ls.clone());
     }
@@ -1083,27 +1136,23 @@ pub fn resolve_generation_plan(
     }
 
     let mut eff_mp = JsonValue::obj();
-    eff_mp.insert("model".into(), JsonValue::Str(model_arg.clone()));
     eff_mp.insert(
-        "lora".into(),
-        JsonValue::Str(if lora_spec.is_some() {
-            lora_label.clone()
+        "model".into(),
+        JsonValue::Str(if requested_model != "auto" && !requested_model.is_empty() {
+            requested_model.to_string()
         } else {
-            "none".to_string()
+            model_arg.clone()
         }),
     );
-    eff_mp.insert(
-        "lora_strength".into(),
-        JsonValue::Number(if is_manual { manual_lora_strength } else { 1.0 }),
-    );
-    eff_mp.insert(
-        "lora_mode".into(),
-        JsonValue::Str(if is_manual {
-            manual_lora_mode.to_string()
-        } else {
-            "comfy".to_string()
-        }),
-    );
+    eff_mp.insert("lora".into(), JsonValue::Str(primary_lora_label));
+    eff_mp.insert("lora_strength".into(), JsonValue::Number(manual_lora_strength));
+    eff_mp.insert("lora_mode".into(), JsonValue::Str(manual_lora_mode.to_string()));
+    eff_mp.insert("extra_lora".into(), JsonValue::Str(extra_lora_single.to_string()));
+    eff_mp.insert("extra_lora_strength".into(), JsonValue::Number(extra_lora_strength));
+    eff_mp.insert("extra_lora_mode".into(), JsonValue::Str(extra_lora_mode.to_string()));
+    if let Some(arr) = mp.get("extra_loras") {
+        eff_mp.insert("extra_loras".into(), arr.clone());
+    }
     eff_mp.insert("preset".into(), JsonValue::Str(eff_preset));
     eff_mp.insert("steps".into(), JsonValue::Number(eff_steps as f64));
     eff_mp.insert("sampler".into(), JsonValue::Str(eff_sampler));
@@ -2768,6 +2817,16 @@ impl JobManager {
         }
 
         let is_inbound_remote = project_id == "__remote__";
+        if !is_inbound_remote {
+            if let Ok(st) = store.lock() {
+                if let Ok(mut proj) = st.load_project(&project_id) {
+                    if let Some(t) = proj.takes.iter_mut().find(|t| t.id == take_id) {
+                        t.job_id = Some(job_id.clone());
+                        let _ = st.save_project(&proj);
+                    }
+                }
+            }
+        }
         let queue_pos = {
             let mut q = lane.queue.lock().unwrap();
             q.push_back(QueuedTask {
@@ -3140,6 +3199,12 @@ impl JobManager {
                         if let Some(cut) = proj.cuts.iter_mut().find(|c| c.id == target_cut_id) {
                             cut.active_take_id = Some(take_id.to_string());
                         }
+                    }
+                    let now_fin = crate::store::now_unix_secs();
+                    if !target_cut_id.is_empty() {
+                        proj.touch_cut_by_id(&target_cut_id, now_fin);
+                    } else {
+                        proj.touch_project(now_fin);
                     }
                     let _ = st.save_project(&proj);
                 }

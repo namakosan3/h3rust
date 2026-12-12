@@ -1218,6 +1218,7 @@ pub fn build_remote_synthetic_plan_inputs(
 
     let take = TakeRecord {
         id: take_id.to_string(),
+        job_id: None,
         cut_id: "remote".to_string(),
         cut_number: 0,
         cut_name: "Remote Job".to_string(),
@@ -1273,6 +1274,7 @@ pub fn build_remote_synthetic_plan_inputs(
         script: String::new(),
         script_history: Vec::new(),
         previz_history: Vec::new(),
+        revision: 1,
         created_at: 0,
         updated_at: 0,
         default_width: width,

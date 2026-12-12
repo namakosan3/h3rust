@@ -41,6 +41,53 @@ pub fn format_unix_iso(ts: u64) -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, hour, min, sec)
 }
 
+/// Parse an ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ` or with fractional seconds) into Unix epoch seconds.
+pub fn parse_unix_iso(s: &str) -> Option<u64> {
+    let raw = s.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(num) = raw.parse::<u64>() {
+        return Some(num);
+    }
+    let clean = raw.strip_suffix('Z').or_else(|| raw.strip_suffix('z')).unwrap_or(raw);
+    let (date_part, time_part) = clean.split_once('T').or_else(|| clean.split_once(' '))?;
+    let mut dp = date_part.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: u32 = dp.next()?.parse().ok()?;
+    let d: u32 = dp.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let time_no_frac = time_part.split('.').next().unwrap_or(time_part);
+    let mut tp = time_no_frac.split(':');
+    let hh: u64 = tp.next()?.parse().ok()?;
+    let mm: u64 = tp.next()?.parse().ok()?;
+    let ss: u64 = tp.next().unwrap_or("0").parse().ok()?;
+    if hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let y_adj = y - if m <= 2 { 1 } else { 0 };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + hh * 3_600 + mm * 60 + ss)
+}
+
+/// Parse a timestamp parameter given as Unix seconds (number) or ISO-8601 UTC string.
+pub fn parse_timestamp_value(v: &JsonValue) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    v.as_str().and_then(parse_unix_iso)
+}
+
 pub fn append_revision_line(existing: &str, note: &str, ts: u64) -> String {
     let trimmed = note.trim();
     if trimmed.is_empty() {
@@ -54,7 +101,7 @@ pub fn append_revision_line(existing: &str, note: &str, ts: u64) -> String {
     }
 }
 
-/// Normalize a structured dialogue array/string input into compact stored text.
+/// Normalize and validate a structured dialogue array/string input into compact stored text.
 pub fn encode_dialogue_param(v: &JsonValue) -> Result<String, String> {
     match v {
         JsonValue::Str(s) => Ok(s.clone()),
@@ -64,8 +111,18 @@ pub fn encode_dialogue_param(v: &JsonValue) -> Result<String, String> {
                 return Ok(String::new());
             }
             let mut out_arr = Vec::with_capacity(items.len());
-            for item in items {
+            let mut seen_ids: HashSet<String> = HashSet::new();
+            for (idx, item) in items.iter().enumerate() {
+                if !matches!(item, JsonValue::Object(_)) {
+                    return Err(format!("dialogue[{}] must be an object", idx));
+                }
                 let mut obj = JsonValue::obj();
+                if let Some(id) = item.get_str("id").map(str::trim).filter(|s| !s.is_empty()) {
+                    if !seen_ids.insert(id.to_string()) {
+                        return Err(format!("duplicate dialogue id '{}' in cut", id));
+                    }
+                    obj.insert("id".into(), JsonValue::Str(id.to_string()));
+                }
                 obj.insert(
                     "speaker".into(),
                     JsonValue::Str(item.get_str("speaker").unwrap_or("").trim().to_string()),
@@ -74,6 +131,42 @@ pub fn encode_dialogue_param(v: &JsonValue) -> Result<String, String> {
                     "text".into(),
                     JsonValue::Str(item.get_str("text").unwrap_or("").to_string()),
                 );
+                if let Some(acting) = item.get_str("acting").map(str::trim).filter(|s| !s.is_empty()) {
+                    obj.insert("acting".into(), JsonValue::Str(acting.to_string()));
+                }
+                if let Some(tc) = item.get_str("timecode").map(str::trim).filter(|s| !s.is_empty()) {
+                    obj.insert("timecode".into(), JsonValue::Str(tc.to_string()));
+                }
+                let mut parsed_start: Option<f64> = None;
+                if let Some(sv) = item.get("start_sec") {
+                    if !sv.is_null() {
+                        let Some(ss) = sv.as_f64().filter(|x| x.is_finite() && *x >= 0.0) else {
+                            return Err(format!("dialogue[{}].start_sec must be a non-negative number", idx));
+                        };
+                        let rounded = (ss * 1000.0).round() / 1000.0;
+                        parsed_start = Some(rounded);
+                        obj.insert("start_sec".into(), JsonValue::Number(rounded));
+                    }
+                }
+                let mut parsed_end: Option<f64> = None;
+                if let Some(ev) = item.get("end_sec") {
+                    if !ev.is_null() {
+                        let Some(es) = ev.as_f64().filter(|x| x.is_finite() && *x >= 0.0) else {
+                            return Err(format!("dialogue[{}].end_sec must be a non-negative number", idx));
+                        };
+                        let rounded = (es * 1000.0).round() / 1000.0;
+                        parsed_end = Some(rounded);
+                        obj.insert("end_sec".into(), JsonValue::Number(rounded));
+                    }
+                }
+                if let (Some(ss), Some(es)) = (parsed_start, parsed_end) {
+                    if es < ss {
+                        return Err(format!(
+                            "dialogue[{}]: end_sec ({}) must be >= start_sec ({})",
+                            idx, es, ss
+                        ));
+                    }
+                }
                 let tags_of = |key: &str| -> JsonValue {
                     let vals = item
                         .get(key)
@@ -504,6 +597,7 @@ pub struct CutRecord {
     pub active_take_id: Option<String>,
     pub link_source: Option<CutLinkSource>,
     pub settings: Option<JsonValue>,
+    pub revision: u64,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -527,6 +621,7 @@ impl CutRecord {
             active_take_id: None,
             link_source: None,
             settings: None,
+            revision: 1,
             created_at: now,
             updated_at: now,
         }
@@ -565,6 +660,7 @@ impl CutRecord {
             "settings".into(),
             self.settings.clone().unwrap_or(JsonValue::Null),
         );
+        m.insert("revision".into(), JsonValue::Number(self.revision.max(1) as f64));
         m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
         m.insert("updated_at".into(), JsonValue::Number(self.updated_at as f64));
         JsonValue::from_obj(m)
@@ -577,6 +673,7 @@ impl CutRecord {
         });
         let created_at = v.get_u64("created_at").unwrap_or(0);
         let updated_at = v.get_u64("updated_at").unwrap_or(created_at);
+        let revision = v.get_u64("revision").unwrap_or(1).max(1);
         Some(Self {
             id: v.get_str("id")?.to_string(),
             number: v.get_i64("number").unwrap_or(0) as i32,
@@ -594,6 +691,7 @@ impl CutRecord {
             active_take_id: v.get_str("active_take_id").map(String::from),
             link_source: v.get("link_source").and_then(CutLinkSource::from_json),
             settings,
+            revision,
             created_at,
             updated_at,
         })
@@ -603,6 +701,7 @@ impl CutRecord {
 #[derive(Debug, Clone)]
 pub struct TakeRecord {
     pub id: String,
+    pub job_id: Option<String>,
     pub cut_id: String,
     pub cut_number: i32,
     pub cut_name: String,
@@ -649,6 +748,11 @@ impl TakeRecord {
     pub fn to_json(&self) -> JsonValue {
         let mut m = JsonValue::obj();
         m.insert("id".into(), JsonValue::Str(self.id.clone()));
+        if let Some(ref jid) = self.job_id {
+            if !jid.is_empty() {
+                m.insert("job_id".into(), JsonValue::Str(jid.clone()));
+            }
+        }
         m.insert("cut_id".into(), JsonValue::Str(self.cut_id.clone()));
         m.insert("cut_number".into(), JsonValue::Number(self.cut_number as f64));
         m.insert("cut_name".into(), JsonValue::Str(self.cut_name.clone()));
@@ -748,6 +852,10 @@ impl TakeRecord {
             .unwrap_or_default();
         Some(Self {
             id: v.get_str("id")?.to_string(),
+            job_id: v
+                .get_str("job_id")
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from),
             cut_id: v.get_str("cut_id").unwrap_or("").to_string(),
             cut_number: v.get_i64("cut_number").unwrap_or(0) as i32,
             cut_name: v.get_str("cut_name").unwrap_or("").to_string(),
@@ -1095,6 +1203,7 @@ pub struct ProjectData {
     pub script: String,
     pub script_history: Vec<HistoryEntry>,
     pub previz_history: Vec<HistoryEntry>,
+    pub revision: u64,
     pub created_at: u64,
     pub updated_at: u64,
     pub default_width: usize,
@@ -1112,6 +1221,31 @@ pub struct ProjectData {
 }
 
 impl ProjectData {
+    /// Increment project-wide monotonic revision and update timestamp.
+    pub fn touch_project(&mut self, now: u64) -> u64 {
+        self.revision = self.revision.saturating_add(1).max(1);
+        self.updated_at = now;
+        self.revision
+    }
+
+    /// Increment project-wide monotonic revision and assign it to the specified cut.
+    pub fn touch_cut(&mut self, cut_idx: usize, now: u64) -> u64 {
+        self.revision = self.revision.saturating_add(1).max(1);
+        self.updated_at = now;
+        let rev = self.revision;
+        if let Some(c) = self.cuts.get_mut(cut_idx) {
+            c.revision = rev;
+            c.updated_at = now;
+        }
+        rev
+    }
+
+    /// Increment project-wide monotonic revision and assign it to the cut matching `cut_id`.
+    pub fn touch_cut_by_id(&mut self, cut_id: &str, now: u64) -> Option<u64> {
+        let idx = self.cuts.iter().position(|c| c.id == cut_id)?;
+        Some(self.touch_cut(idx, now))
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = JsonValue::obj();
         m.insert("id".into(), JsonValue::Str(self.id.clone()));
@@ -1127,6 +1261,7 @@ impl ProjectData {
             "previz_history".into(),
             JsonValue::Array(self.previz_history.iter().map(HistoryEntry::to_json).collect()),
         );
+        m.insert("revision".into(), JsonValue::Number(self.revision.max(1) as f64));
         m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
         m.insert("updated_at".into(), JsonValue::Number(self.updated_at as f64));
         m.insert("default_width".into(), JsonValue::Number(self.default_width as f64));
@@ -1188,7 +1323,7 @@ impl ProjectData {
                 }
             }
         }
-        let cuts = v
+        let cuts: Vec<CutRecord> = v
             .get("cuts")
             .and_then(JsonValue::as_array)
             .map(|a| a.iter().filter_map(CutRecord::from_json).collect())
@@ -1215,6 +1350,8 @@ impl ProjectData {
             .get("previz_history")
             .map(HistoryEntry::parse_array)
             .unwrap_or_default();
+        let max_cut_rev = cuts.iter().map(|c: &CutRecord| c.revision).max().unwrap_or(1);
+        let revision = v.get_u64("revision").unwrap_or(1).max(max_cut_rev).max(1);
         Some(Self {
             id: v.get_str("id")?.to_string(),
             name: v.get_str("name").unwrap_or("Untitled").to_string(),
@@ -1223,6 +1360,7 @@ impl ProjectData {
             script: v.get_str("script").unwrap_or("").to_string(),
             script_history,
             previz_history,
+            revision,
             created_at: v.get_u64("created_at").unwrap_or(0),
             updated_at: v.get_u64("updated_at").unwrap_or(0),
             default_width: v.get_u64("default_width").unwrap_or(1280) as usize,
@@ -1258,6 +1396,7 @@ impl ProjectData {
         m.insert("name".into(), JsonValue::Str(self.name.clone()));
         m.insert("work_title".into(), JsonValue::Str(self.work_title.clone()));
         m.insert("comment".into(), JsonValue::Str(self.comment.clone()));
+        m.insert("revision".into(), JsonValue::Number(self.revision.max(1) as f64));
         m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
         m.insert("updated_at".into(), JsonValue::Number(self.updated_at as f64));
         m.insert("default_width".into(), JsonValue::Number(self.default_width as f64));
@@ -1363,6 +1502,7 @@ impl ProjectStore {
             script: String::new(),
             script_history: Vec::new(),
             previz_history: Vec::new(),
+            revision: 1,
             created_at: now,
             updated_at: now,
             default_width: align_cut_default_dim(width),
@@ -1463,6 +1603,29 @@ impl ProjectStore {
         Ok((p, meta))
     }
 
+    /// Look up a persisted take by its `job_id` (or `take_id` fallback) across all projects.
+    /// Returns `(project_id, take, resolved_by)` where `resolved_by` is `"job_id"` or `"take_id"`.
+    /// Exact `job_id` matches always take priority over `take_id` fallback.
+    pub fn find_take_by_job_id(&self, job_id: &str) -> Option<(String, TakeRecord, &'static str)> {
+        let projects = self.list_projects().ok()?;
+        for proj in &projects {
+            if let Some(t) = proj
+                .takes
+                .iter()
+                .rev()
+                .find(|t| t.job_id.as_deref() == Some(job_id))
+            {
+                return Some((proj.id.clone(), t.clone(), "job_id"));
+            }
+        }
+        for proj in &projects {
+            if let Some(t) = proj.takes.iter().rev().find(|t| t.id == job_id) {
+                return Some((proj.id.clone(), t.clone(), "take_id"));
+            }
+        }
+        None
+    }
+
     /// Recover any stale `running`/`queued` takes left behind after a previous server restart/crash.
     pub fn recover_stale_takes(&self) -> usize {
         let Ok(projects) = self.list_projects() else {
@@ -1539,7 +1702,13 @@ impl ProjectStore {
                 }
             }
         }
-        // Repair cut active_take_id if somehow deleted
+        // Repair cut active_take_id if somehow deleted and bump cut revisions for affected cuts
+        let mut affected_cut_ids: HashSet<String> = HashSet::new();
+        for t in &removed {
+            if !t.cut_id.is_empty() {
+                affected_cut_ids.insert(t.cut_id.clone());
+            }
+        }
         for cut in &mut proj.cuts {
             if let Some(ref aid) = cut.active_take_id {
                 if del_set.contains(aid.as_str()) {
@@ -1549,8 +1718,17 @@ impl ProjectStore {
                         .rev()
                         .find(|t| t.cut_id == cut.id && t.status == "done")
                         .map(|t| t.id.clone());
+                    affected_cut_ids.insert(cut.id.clone());
                 }
             }
+        }
+        let now_del = now_unix_secs();
+        if !affected_cut_ids.is_empty() {
+            for cid in &affected_cut_ids {
+                proj.touch_cut_by_id(cid, now_del);
+            }
+        } else if !removed.is_empty() {
+            proj.touch_project(now_del);
         }
         // Garbage-collect assets that are no longer referenced by any remaining take
         // (Only GC if takes were removed; keep newly uploaded assets that were never used in deleted takes!)

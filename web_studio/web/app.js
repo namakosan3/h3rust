@@ -210,6 +210,22 @@ function renderSystemPromptOptions() {
   }
 }
 
+function ensureSelectOption(sel, value, fallback) {
+  const v = value !== undefined && value !== null ? String(value).trim() : "";
+  if (!v) {
+    sel.value = fallback;
+    return;
+  }
+  if (![...sel.options].some((o) => o.value === v)) {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = v + t("m_missing_local_suffix");
+    opt.dataset.missingLocal = "1";
+    sel.appendChild(opt);
+  }
+  sel.value = v;
+}
+
 function renderManualModelAndLoraOptions() {
   const sys = state.system;
   if (!sys) return;
@@ -235,21 +251,31 @@ function renderManualModelAndLoraOptions() {
     opt.textContent = f;
     mModel.appendChild(opt);
   }
-  if (prevModel && [...mModel.options].some((o) => o.value === prevModel)) {
-    mModel.value = prevModel;
-  }
+  ensureSelectOption(mModel, prevModel || "auto", "auto");
 
+  const loraFiles = (sys.models && sys.models.lora_files) || [];
   const mLora = $("mLora");
   const prevLora = mLora.value;
   mLora.innerHTML = `<option value="auto">${escapeHtml(t("m_auto"))}</option><option value="none">${escapeHtml(t("m_none"))}</option>`;
-  for (const f of (sys.models && sys.models.lora_files) || []) {
+  for (const f of loraFiles) {
     const opt = document.createElement("option");
     opt.value = f;
     opt.textContent = f;
     mLora.appendChild(opt);
   }
-  if (prevLora && [...mLora.options].some((o) => o.value === prevLora)) {
-    mLora.value = prevLora;
+  ensureSelectOption(mLora, prevLora || "auto", "auto");
+
+  const mExtraLora = $("mExtraLora");
+  if (mExtraLora) {
+    const prevExtra = mExtraLora.value;
+    mExtraLora.innerHTML = `<option value="none">${escapeHtml(t("m_none"))}</option>`;
+    for (const f of loraFiles) {
+      const opt = document.createElement("option");
+      opt.value = f;
+      opt.textContent = f;
+      mExtraLora.appendChild(opt);
+    }
+    ensureSelectOption(mExtraLora, prevExtra || "none", "none");
   }
 }
 
@@ -893,6 +919,9 @@ function defaultCutSettings() {
       lora: "auto",
       lora_strength: 1.0,
       lora_mode: "comfy",
+      extra_lora: "none",
+      extra_lora_strength: 1.0,
+      extra_lora_mode: "comfy",
       preset: "express3",
       steps: 4,
       sampler: "euler",
@@ -1003,6 +1032,9 @@ function collectCutSettingsFromForm() {
       lora: $("mLora").value,
       lora_strength: parseFloat($("mLoraStrength").value) || 1.0,
       lora_mode: $("mLoraMode").value,
+      extra_lora: $("mExtraLora") ? $("mExtraLora").value : "none",
+      extra_lora_strength: $("mExtraLoraStrength") ? (parseFloat($("mExtraLoraStrength").value) || 1.0) : 1.0,
+      extra_lora_mode: $("mExtraLoraMode") ? $("mExtraLoraMode").value : "comfy",
       preset: $("mPreset").value,
       steps: parseInt($("mSteps").value, 10) || 4,
       sampler: $("mSampler").value,
@@ -1035,10 +1067,19 @@ function applyManualParamsToForm(rawMp) {
     ...def.manual_params,
     ...(rawMp && typeof rawMp === "object" ? rawMp : {}),
   };
-  $("mModel").value = [...$("mModel").options].some((o) => o.value === mp.model) ? mp.model : "auto";
-  $("mLora").value = [...$("mLora").options].some((o) => o.value === mp.lora) ? mp.lora : "auto";
+  ensureSelectOption($("mModel"), mp.model || "auto", "auto");
+  ensureSelectOption($("mLora"), mp.lora || "auto", "auto");
   $("mLoraStrength").value = mp.lora_strength !== undefined ? mp.lora_strength : 1.0;
   $("mLoraMode").value = mp.lora_mode || "comfy";
+  if ($("mExtraLora")) {
+    ensureSelectOption($("mExtraLora"), mp.extra_lora || "none", "none");
+  }
+  if ($("mExtraLoraStrength")) {
+    $("mExtraLoraStrength").value = mp.extra_lora_strength !== undefined ? mp.extra_lora_strength : 1.0;
+  }
+  if ($("mExtraLoraMode")) {
+    $("mExtraLoraMode").value = mp.extra_lora_mode || "comfy";
+  }
   $("mPreset").value = mp.preset || "express3";
   $("mSteps").value = mp.steps || 4;
   $("mSampler").value = mp.sampler || "euler";
@@ -2596,6 +2637,9 @@ function collectRequestPayload() {
       lora: $("mLora").value,
       lora_strength: parseFloat($("mLoraStrength").value) || 1.0,
       lora_mode: $("mLoraMode").value,
+      extra_lora: $("mExtraLora") ? $("mExtraLora").value : "none",
+      extra_lora_strength: $("mExtraLoraStrength") ? (parseFloat($("mExtraLoraStrength").value) || 1.0) : 1.0,
+      extra_lora_mode: $("mExtraLoraMode") ? $("mExtraLoraMode").value : "comfy",
       preset: $("mPreset").value,
       steps: parseInt($("mSteps").value, 10) || 4,
       sampler: $("mSampler").value,
@@ -4306,16 +4350,41 @@ function bindEvents() {
       try {
         const arr = JSON.parse(s);
         if (Array.isArray(arr)) {
-          return arr.map((item) => ({
-            speaker: String(item.speaker || "").trim(),
-            text: String(item.text || ""),
-            emotion_tags: Array.isArray(item.emotion_tags) ? item.emotion_tags.map(String) : [],
-            style_tags: Array.isArray(item.style_tags) ? item.style_tags.map(String) : [],
-          }));
+          return arr.map((item) => {
+            const out = {
+              speaker: String(item.speaker || "").trim(),
+              text: String(item.text || ""),
+              emotion_tags: Array.isArray(item.emotion_tags) ? item.emotion_tags.map(String) : [],
+              style_tags: Array.isArray(item.style_tags) ? item.style_tags.map(String) : [],
+            };
+            if (item.id != null && String(item.id).trim()) out.id = String(item.id).trim();
+            if (item.acting != null && String(item.acting).trim()) out.acting = String(item.acting).trim();
+            if (item.timecode != null && String(item.timecode).trim()) out.timecode = String(item.timecode).trim();
+            if (typeof item.start_sec === "number" && Number.isFinite(item.start_sec)) out.start_sec = item.start_sec;
+            if (typeof item.end_sec === "number" && Number.isFinite(item.end_sec)) out.end_sec = item.end_sec;
+            return out;
+          });
         }
       } catch {}
     }
     return [{ speaker: "", text: s, emotion_tags: [], style_tags: [] }];
+  }
+
+  function cleanDialogueEntries(entries) {
+    return entries.map((e) => {
+      const out = {
+        speaker: String(e.speaker || "").trim(),
+        text: String(e.text || ""),
+        emotion_tags: Array.isArray(e.emotion_tags) ? e.emotion_tags : [],
+        style_tags: Array.isArray(e.style_tags) ? e.style_tags : [],
+      };
+      if (e.id && String(e.id).trim()) out.id = String(e.id).trim();
+      if (e.acting && String(e.acting).trim()) out.acting = String(e.acting).trim();
+      if (e.timecode && String(e.timecode).trim()) out.timecode = String(e.timecode).trim();
+      if (typeof e.start_sec === "number" && Number.isFinite(e.start_sec)) out.start_sec = e.start_sec;
+      if (typeof e.end_sec === "number" && Number.isFinite(e.end_sec)) out.end_sec = e.end_sec;
+      return out;
+    });
   }
 
   function splitTags(str) {
@@ -4333,10 +4402,17 @@ function bindEvents() {
       row.className = "dl-row";
       row.innerHTML = `
         <div class="dl-row-top">
+          <input type="text" data-dl-k="id" style="max-width:74px" placeholder="ID (D001)" value="${escapeHtml(entry.id || "")}" />
           <input type="text" data-dl-k="speaker" placeholder="${escapeHtml(t("dl_speaker_ph"))}" value="${escapeHtml(entry.speaker || "")}" />
+          <input type="text" data-dl-k="timecode" style="max-width:96px" placeholder="時刻 (00:12+04)" value="${escapeHtml(entry.timecode || "")}" />
           <input type="text" data-dl-k="emotion_tags" placeholder="${escapeHtml(t("dl_emotion_ph"))}" value="${escapeHtml((entry.emotion_tags || []).join(", "))}" />
           <input type="text" data-dl-k="style_tags" placeholder="${escapeHtml(t("dl_style_ph"))}" value="${escapeHtml((entry.style_tags || []).join(", "))}" />
           <button type="button" class="btn btn-xs btn-danger" data-dl-del="${idx}">×</button>
+        </div>
+        <div class="dl-row-top" style="margin-top:4px">
+          <input type="text" data-dl-k="acting" placeholder="演技指示（任意: 例 目をそらしながら）" value="${escapeHtml(entry.acting || "")}" />
+          <input type="number" data-dl-k="start_sec" style="max-width:86px" step="0.05" min="0" placeholder="開始(s)" value="${entry.start_sec ?? ""}" />
+          <input type="number" data-dl-k="end_sec" style="max-width:86px" step="0.05" min="0" placeholder="終了(s)" value="${entry.end_sec ?? ""}" />
         </div>
         <textarea rows="2" data-dl-k="text" placeholder="${escapeHtml(t("dl_text_ph"))}">${escapeHtml(entry.text || "")}</textarea>
       `;
@@ -4345,11 +4421,18 @@ function bindEvents() {
           const k = el.dataset.dlK;
           if (k === "emotion_tags" || k === "style_tags") {
             dialogueEntries[idx][k] = splitTags(el.value);
+          } else if (k === "start_sec" || k === "end_sec") {
+            const n = parseFloat(el.value);
+            if (el.value.trim() !== "" && Number.isFinite(n) && n >= 0) {
+              dialogueEntries[idx][k] = Math.round(n * 1000) / 1000;
+            } else {
+              delete dialogueEntries[idx][k];
+            }
           } else {
             dialogueEntries[idx][k] = el.value;
           }
           $("cdDialogueInput").value = dialogueEntries.length
-            ? JSON.stringify(dialogueEntries, null, 2)
+            ? JSON.stringify(cleanDialogueEntries(dialogueEntries), null, 2)
             : "";
         });
       });
@@ -4357,7 +4440,7 @@ function bindEvents() {
         dialogueEntries.splice(idx, 1);
         renderDialogueForm();
         $("cdDialogueInput").value = dialogueEntries.length
-          ? JSON.stringify(dialogueEntries, null, 2)
+          ? JSON.stringify(cleanDialogueEntries(dialogueEntries), null, 2)
           : "";
       });
       box.appendChild(row);
@@ -4376,6 +4459,13 @@ function bindEvents() {
     pv.innerHTML = entries
       .map((entry) => {
         const speaker = (entry.speaker || "").trim() || "（話者未指定）";
+        const idTag = entry.id ? `<span class="badge" style="font-size:10px">${escapeHtml(entry.id)}</span>` : "";
+        const timeParts = [];
+        if (entry.timecode) timeParts.push(entry.timecode);
+        if (entry.start_sec != null || entry.end_sec != null) {
+          timeParts.push(`${entry.start_sec ?? 0}s〜${entry.end_sec ?? ""}s`);
+        }
+        const timeTag = timeParts.length ? `<span class="seq-row-sub">[${escapeHtml(timeParts.join(" / "))}]</span>` : "";
         const emoTags = (entry.emotion_tags || [])
           .filter(Boolean)
           .map((x) => `<span class="dl-tag-emotion">${escapeHtml(x)}</span>`)
@@ -4384,13 +4474,18 @@ function bindEvents() {
           .filter(Boolean)
           .map((x) => `<span class="dl-tag-style">${escapeHtml(x)}</span>`)
           .join("");
+        const actingHtml = entry.acting
+          ? `<div class="seq-row-sub" style="margin:2px 0">🎭 ${escapeHtml(entry.acting)}</div>`
+          : "";
         const text = escapeHtml(entry.text || "");
         return `
           <div class="dl-pv-item">
             <div class="dl-pv-head">
+              ${idTag}
               <span class="dl-pv-speaker">${escapeHtml(speaker)}</span>
-              ${emoTags}${styTags}
+              ${timeTag}${emoTags}${styTags}
             </div>
+            ${actingHtml}
             <div class="dl-pv-text">${text || '<span style="color:var(--muted)">(本文なし)</span>'}</div>
           </div>
         `;
@@ -5172,17 +5267,36 @@ function bindEvents() {
     scheduleSaveCutSettings();
   });
 
-  // Manual inputs trigger preview update & per-cut auto-save
+  // Model / LoRA / Manual inputs trigger preview update & per-cut auto-save
   [
-    "mModel", "mLora", "mLoraStrength", "mLoraMode", "mPreset", "mSteps",
+    "mModel", "mLora", "mLoraStrength", "mLoraMode",
+    "mExtraLora", "mExtraLoraStrength", "mExtraLoraMode",
+    "mPreset", "mSteps",
     "mSampler", "mScheduler", "mAttn", "mPrevizScale", "mOffload", "mSigmas",
     "mVaeInt8", "mFl2vaMode", "audioModeSelect", "cutNameInput"
   ].forEach((id) => {
-    $(id).addEventListener("change", () => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("change", () => {
       schedulePlanPreview();
       scheduleSaveCutSettings();
     });
   });
+
+  if ($("btnRefreshModels")) {
+    $("btnRefreshModels").addEventListener("click", async () => {
+      try {
+        state.system = await api("/api/system");
+        renderManualModelAndLoraOptions();
+        schedulePlanPreview();
+        const modelsCount = ((state.system.models && state.system.models.diffusion_files) || []).length;
+        const lorasCount = ((state.system.models && state.system.models.lora_files) || []).length;
+        toast(t("toast_models_refreshed", { models: modelsCount, loras: lorasCount }));
+      } catch (e) {
+        toast(String(e.message || e), true);
+      }
+    });
+  }
   $("cutNumberInput").addEventListener("change", schedulePlanPreview);
 
   $("cutNumberInput").addEventListener("change", () => {

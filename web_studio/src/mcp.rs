@@ -18,7 +18,7 @@ use crate::{
     AppState, build_prepared_backup_entries, build_take_from_body, load_vision_images_for_enhance,
     plan_project_backup_files, submit_generation_job,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -186,9 +186,206 @@ fn tool_result(payload: JsonValue, is_error: bool) -> JsonValue {
 
     let mut m = JsonValue::obj();
     m.insert("content".into(), JsonValue::Array(vec![JsonValue::from_obj(item)]));
-    m.insert("structuredContent".into(), payload);
     m.insert("isError".into(), JsonValue::Bool(is_error));
     JsonValue::from_obj(m)
+}
+
+const PROJECT_DETAILS_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "work_title",
+    "comment",
+    "script",
+    "script_history",
+    "previz_history",
+    "has_script",
+    "script_history_count",
+    "previz_history_count",
+    "render_width",
+    "render_height",
+    "render_fps",
+    "default_width",
+    "default_height",
+    "default_fps",
+    "revision",
+    "created_at",
+    "updated_at",
+];
+
+const CUT_DETAILS_FIELDS: &[&str] = &[
+    "id",
+    "number",
+    "name",
+    "scene_number",
+    "scene_name",
+    "script",
+    "dialogue",
+    "sound_effects",
+    "sfx_files",
+    "revision_history",
+    "review_notes",
+    "comment",
+    "adopted",
+    "revision",
+    "created_at",
+    "updated_at",
+];
+
+const LIST_CUTS_FIELDS: &[&str] = &[
+    "id",
+    "number",
+    "name",
+    "scene_number",
+    "scene_name",
+    "script",
+    "dialogue",
+    "sound_effects",
+    "sfx_files",
+    "revision_history",
+    "review_notes",
+    "comment",
+    "adopted",
+    "active_take_id",
+    "completed_take_count",
+    "has_review_notes",
+    "selected",
+    "settings",
+    "link_source",
+    "revision",
+    "created_at",
+    "updated_at",
+];
+
+const LIST_TAKES_FIELDS: &[&str] = &[
+    "id",
+    "job_id",
+    "cut_id",
+    "cut_number",
+    "cut_name",
+    "status",
+    "is_adopted",
+    "created_at",
+    "elapsed_sec",
+    "error",
+    "gpu_pci_bus",
+    "gpu_name",
+    "width",
+    "height",
+    "frames",
+    "aligned_frames",
+    "fps",
+    "duration_mode",
+    "duration_sec",
+    "seed",
+    "cfg",
+    "system_prompt_id",
+    "system_prompt",
+    "prompt",
+    "enhanced_prompt",
+    "negative_prompt",
+    "enhanced_negative_prompt",
+    "auto_enhance",
+    "enhance_style",
+    "param_mode",
+    "priority",
+    "manual_params",
+    "audio_mode",
+    "resolved_model",
+    "resolved_lora",
+    "resolved_args",
+    "assets",
+    "link_source",
+    "last_key_link_source",
+    "video_preview",
+    "video_master",
+    "audio_wav",
+    "thumb",
+    "download_urls",
+    "materials_detail",
+];
+
+fn validate_requested_fields(
+    fields: &[String],
+    allowed: &[&str],
+    hint: Option<&str>,
+) -> Result<(), JsonValue> {
+    let unknown: Vec<JsonValue> = fields
+        .iter()
+        .filter(|f| !allowed.contains(&f.as_str()))
+        .map(|f| JsonValue::Str(f.clone()))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let mut m = JsonValue::obj();
+    m.insert("error".into(), JsonValue::Str("unknown_fields".to_string()));
+    m.insert("unknown_fields".into(), JsonValue::Array(unknown));
+    m.insert(
+        "allowed_fields".into(),
+        JsonValue::Array(allowed.iter().map(|s| JsonValue::Str((*s).to_string())).collect()),
+    );
+    if let Some(h) = hint {
+        m.insert("hint".into(), JsonValue::Str(h.to_string()));
+    }
+    Err(tool_result(JsonValue::from_obj(m), true))
+}
+
+fn check_optimistic_concurrency(
+    args: &JsonValue,
+    target: &str,
+    id: &str,
+    current_revision: u64,
+    current_updated_at: u64,
+) -> Result<(), JsonValue> {
+    if let Some(rev_v) = args.get("expected_revision").filter(|v| !v.is_null()) {
+        let Some(expected_rev) = rev_v.as_u64().filter(|&r| r >= 1) else {
+            return Err(tool_err("expected_revision must be a positive integer"));
+        };
+        if expected_rev != current_revision {
+            let mut m = JsonValue::obj();
+            m.insert("error".into(), JsonValue::Str("conflict".to_string()));
+            m.insert("target".into(), JsonValue::Str(target.to_string()));
+            m.insert("id".into(), JsonValue::Str(id.to_string()));
+            m.insert("expected_revision".into(), JsonValue::Number(expected_rev as f64));
+            m.insert("current_revision".into(), JsonValue::Number(current_revision as f64));
+            m.insert(
+                "current_updated_at".into(),
+                JsonValue::Str(format_unix_iso(current_updated_at)),
+            );
+            return Err(tool_result(JsonValue::from_obj(m), true));
+        }
+    }
+    if let Some(v) = args.get("expected_updated_at").filter(|v| !v.is_null()) {
+        let Some(expected) = crate::store::parse_timestamp_value(v) else {
+            let mut m = JsonValue::obj();
+            m.insert("error".into(), JsonValue::Str("invalid_timestamp".to_string()));
+            m.insert("parameter".into(), JsonValue::Str("expected_updated_at".to_string()));
+            m.insert(
+                "message".into(),
+                JsonValue::Str(
+                    "expected_updated_at must be a Unix timestamp (integer) or ISO-8601 UTC string".to_string(),
+                ),
+            );
+            return Err(tool_result(JsonValue::from_obj(m), true));
+        };
+        if expected != current_updated_at {
+            let mut m = JsonValue::obj();
+            m.insert("error".into(), JsonValue::Str("conflict".to_string()));
+            m.insert("target".into(), JsonValue::Str(target.to_string()));
+            m.insert("id".into(), JsonValue::Str(id.to_string()));
+            m.insert("current_revision".into(), JsonValue::Number(current_revision as f64));
+            m.insert(
+                "expected_updated_at".into(),
+                JsonValue::Str(format_unix_iso(expected)),
+            );
+            m.insert(
+                "current_updated_at".into(),
+                JsonValue::Str(format_unix_iso(current_updated_at)),
+            );
+            return Err(tool_result(JsonValue::from_obj(m), true));
+        }
+    }
+    Ok(())
 }
 
 fn tool_err(msg: impl Into<String>) -> JsonValue {
@@ -786,6 +983,37 @@ fn resolve_active_gpu(state: &AppState, sess: &McpSession, explicit: Option<&str
     (chosen, name)
 }
 
+fn summarize_take_json(proj: &ProjectData, take: &TakeRecord) -> JsonValue {
+    let is_adopted = proj
+        .cuts
+        .iter()
+        .any(|c| c.id == take.cut_id && c.active_take_id.as_deref() == Some(take.id.as_str()));
+    let mut m = JsonValue::obj();
+    m.insert("id".into(), JsonValue::Str(take.id.clone()));
+    if let Some(ref jid) = take.job_id {
+        if !jid.is_empty() {
+            m.insert("job_id".into(), JsonValue::Str(jid.clone()));
+        }
+    }
+    m.insert("cut_id".into(), JsonValue::Str(take.cut_id.clone()));
+    m.insert("cut_number".into(), JsonValue::Number(take.cut_number as f64));
+    m.insert("status".into(), JsonValue::Str(take.status.clone()));
+    m.insert("is_adopted".into(), JsonValue::Bool(is_adopted));
+    m.insert("created_at".into(), JsonValue::Str(format_unix_iso(take.created_at)));
+    m.insert("elapsed_sec".into(), JsonValue::Number((take.elapsed_sec * 100.0).round() / 100.0));
+    m.insert("width".into(), JsonValue::Number(take.width as f64));
+    m.insert("height".into(), JsonValue::Number(take.height as f64));
+    m.insert("aligned_frames".into(), JsonValue::Number(take.aligned_frames as f64));
+    m.insert("fps".into(), JsonValue::Number(take.fps as f64));
+    m.insert("seed".into(), JsonValue::Number(take.seed as f64));
+    if let Some(ref err) = take.error {
+        if !err.is_empty() {
+            m.insert("error".into(), JsonValue::Str(err.clone()));
+        }
+    }
+    JsonValue::from_obj(m)
+}
+
 fn enrich_take_json(base_url: &str, proj: &ProjectData, take: &TakeRecord) -> JsonValue {
     let mut obj = match take.to_json() {
         JsonValue::Object(m) => m,
@@ -796,6 +1024,7 @@ fn enrich_take_json(base_url: &str, proj: &ProjectData, take: &TakeRecord) -> Js
         .iter()
         .any(|c| c.id == take.cut_id && c.active_take_id.as_deref() == Some(take.id.as_str()));
     obj.insert("is_adopted".into(), JsonValue::Bool(is_adopted));
+    obj.insert("created_at".into(), JsonValue::Str(format_unix_iso(take.created_at)));
 
     let mut urls = JsonValue::obj();
     if let Some(ref f) = take.video_preview {
@@ -824,27 +1053,18 @@ fn enrich_take_json(base_url: &str, proj: &ProjectData, take: &TakeRecord) -> Js
     }
     obj.insert("download_urls".into(), JsonValue::from_obj(urls));
 
-    // Attach asset metadata & URLs for materials referenced by this take
+    // Attach concise material metadata (no duplicate sha256/resolved_frame_idx or asset prompt blobs)
     let mut mat_arr = Vec::new();
     let mut push_mat = |role: &str, aid: &str, extra: Option<(usize, f64)>| {
         if let Some(am) = proj.assets.get(aid) {
-            let mut am_j = match am.to_json() {
-                JsonValue::Object(x) => x,
-                _ => JsonValue::obj(),
-            };
+            let mut am_j = JsonValue::obj();
             am_j.insert("role".into(), JsonValue::Str(role.to_string()));
-            am_j.insert("sha256".into(), JsonValue::Str(am.id.clone()));
+            am_j.insert("id".into(), JsonValue::Str(am.id.clone()));
+            am_j.insert("orig_name".into(), JsonValue::Str(am.orig_name.clone()));
             if let Some((f_idx, strength)) = extra {
-                let cond_t = ((f_idx as f64 * (5.0 / 3.0)) * 10000.0).round() / 10000.0;
                 am_j.insert("frame_idx".into(), JsonValue::Number(f_idx as f64));
-                am_j.insert("resolved_frame_idx".into(), JsonValue::Number(f_idx as f64));
-                am_j.insert("cond_t_offset".into(), JsonValue::Number(cond_t));
                 am_j.insert("strength".into(), JsonValue::Number(strength));
             }
-            am_j.insert(
-                "download_url".into(),
-                JsonValue::Str(format!("{}/api/projects/{}/assets/{}", base_url, proj.id, aid)),
-            );
             mat_arr.push(JsonValue::from_obj(am_j));
         }
     };
@@ -870,6 +1090,92 @@ fn enrich_take_json(base_url: &str, proj: &ProjectData, take: &TakeRecord) -> Js
     obj.insert("materials_detail".into(), JsonValue::Array(mat_arr));
 
     JsonValue::from_obj(obj)
+}
+
+fn compact_cut_summary_json(
+    proj: &ProjectData,
+    cut: &CutRecord,
+    selected_cut_id: Option<&str>,
+    fields_opt: Option<&[String]>,
+) -> JsonValue {
+    let done_count = proj
+        .takes
+        .iter()
+        .filter(|t| t.cut_id == cut.id && t.status == "done")
+        .count();
+    let is_selected = selected_cut_id == Some(cut.id.as_str());
+    let has_review_notes = !cut.review_notes.trim().is_empty();
+
+    if let Some(fields) = fields_opt {
+        let mut m = JsonValue::obj();
+        m.insert("id".into(), JsonValue::Str(cut.id.clone()));
+        for k in fields {
+            match k.as_str() {
+                "id" => {}
+                "active_take_id" => {
+                    m.insert(
+                        "active_take_id".into(),
+                        cut.active_take_id
+                            .clone()
+                            .map(JsonValue::Str)
+                            .unwrap_or(JsonValue::Null),
+                    );
+                }
+                "completed_take_count" => {
+                    m.insert("completed_take_count".into(), JsonValue::Number(done_count as f64));
+                }
+                "has_review_notes" => {
+                    m.insert("has_review_notes".into(), JsonValue::Bool(has_review_notes));
+                }
+                "selected" => {
+                    m.insert("selected".into(), JsonValue::Bool(is_selected));
+                }
+                "settings" => {
+                    m.insert("settings".into(), cut.settings.clone().unwrap_or(JsonValue::Null));
+                }
+                "link_source" => {
+                    m.insert(
+                        "link_source".into(),
+                        cut.link_source
+                            .as_ref()
+                            .map(CutLinkSource::to_json)
+                            .unwrap_or(JsonValue::Null),
+                    );
+                }
+                other => {
+                    if let Some(v) = cut_detail_value(cut, other) {
+                        m.insert(k.clone(), v);
+                    }
+                }
+            }
+        }
+        return JsonValue::from_obj(m);
+    }
+
+    let mut m = JsonValue::obj();
+    m.insert("id".into(), JsonValue::Str(cut.id.clone()));
+    m.insert("number".into(), JsonValue::Number(cut.number as f64));
+    m.insert("name".into(), JsonValue::Str(cut.name.clone()));
+    if !cut.scene_number.is_empty() {
+        m.insert("scene_number".into(), JsonValue::Str(cut.scene_number.clone()));
+    }
+    if !cut.scene_name.is_empty() {
+        m.insert("scene_name".into(), JsonValue::Str(cut.scene_name.clone()));
+    }
+    m.insert("adopted".into(), JsonValue::Bool(cut.adopted));
+    if let Some(ref aid) = cut.active_take_id {
+        m.insert("active_take_id".into(), JsonValue::Str(aid.clone()));
+    }
+    m.insert("completed_take_count".into(), JsonValue::Number(done_count as f64));
+    if has_review_notes {
+        m.insert("has_review_notes".into(), JsonValue::Bool(true));
+    }
+    m.insert("revision".into(), JsonValue::Number(cut.revision.max(1) as f64));
+    m.insert("updated_at".into(), JsonValue::Str(format_unix_iso(cut.updated_at)));
+    if is_selected {
+        m.insert("selected".into(), JsonValue::Bool(true));
+    }
+    JsonValue::from_obj(m)
 }
 
 // ---------------------------------------------------------------------------
@@ -1357,18 +1663,23 @@ fn tool_create_project(state: &AppState, sid: Option<&str>, args: &JsonValue) ->
             Err(e) => return tool_err(e),
         }
     };
+    let first_cut = proj.cuts.first().map(|c| c.id.clone());
     if select {
-        let first_cut = proj.cuts.first().map(|c| c.id.clone());
         state.mcp.update_session(sid, |s| {
             s.selected_project_id = Some(proj.id.clone());
-            s.selected_cut_id = first_cut;
+            s.selected_cut_id = first_cut.clone();
         });
     }
     let mut m = JsonValue::obj();
     m.insert("project".into(), proj.summary_json());
     m.insert(
         "cuts".into(),
-        JsonValue::Array(proj.cuts.iter().map(CutRecord::to_json).collect()),
+        JsonValue::Array(
+            proj.cuts
+                .iter()
+                .map(|c| compact_cut_summary_json(&proj, c, first_cut.as_deref(), None))
+                .collect(),
+        ),
     );
     tool_result(JsonValue::from_obj(m), false)
 }
@@ -1377,13 +1688,15 @@ fn tool_select_project(state: &AppState, sid: Option<&str>, args: &JsonValue) ->
     let Some(pid) = args.get_str("project_id").filter(|s| !s.trim().is_empty()) else {
         return tool_err("project_id is required");
     };
-    let proj = {
+    let include_cuts = args.get_bool("include_cuts").unwrap_or(true);
+    let mut proj = {
         let st = state.store.lock().unwrap();
         match st.load_project(pid) {
             Ok(p) => p,
             Err(e) => return tool_err(e),
         }
     };
+    proj.cuts.sort_by_key(|c| c.number);
     let active_cut_id = proj
         .last_selected_cut_id
         .clone()
@@ -1396,12 +1709,19 @@ fn tool_select_project(state: &AppState, sid: Option<&str>, args: &JsonValue) ->
     m.insert("project".into(), proj.summary_json());
     m.insert(
         "selected_cut_id".into(),
-        active_cut_id.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        active_cut_id.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
     );
-    m.insert(
-        "cuts".into(),
-        JsonValue::Array(proj.cuts.iter().map(CutRecord::to_json).collect()),
-    );
+    if include_cuts {
+        m.insert(
+            "cuts".into(),
+            JsonValue::Array(
+                proj.cuts
+                    .iter()
+                    .map(|c| compact_cut_summary_json(&proj, c, active_cut_id.as_deref(), None))
+                    .collect(),
+            ),
+        );
+    }
     tool_result(JsonValue::from_obj(m), false)
 }
 
@@ -1522,40 +1842,112 @@ fn tool_list_cuts(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Json
         Err(e) => return tool_err(e),
     };
     proj.cuts.sort_by_key(|c| c.number);
+
+    let filter_scene = args.get_str("scene_number").map(str::trim).filter(|s| !s.is_empty());
+    let filter_adopted = args.get_bool("adopted");
+    let start_cut = args.get_i64("start_cut").map(|n| n as i32);
+    let end_cut = args.get_i64("end_cut").map(|n| n as i32);
+    let cut_numbers: Option<HashSet<i32>> = args
+        .get("cut_numbers")
+        .and_then(JsonValue::as_array)
+        .map(|a| a.iter().filter_map(JsonValue::as_i64).map(|n| n as i32).collect());
+    let since_ts = if let Some(v) = args.get("since_updated_at").filter(|v| !v.is_null()) {
+        match crate::store::parse_timestamp_value(v) {
+            Some(ts) => Some(ts),
+            None => {
+                let mut em = JsonValue::obj();
+                em.insert("error".into(), JsonValue::Str("invalid_timestamp".to_string()));
+                em.insert("parameter".into(), JsonValue::Str("since_updated_at".to_string()));
+                em.insert(
+                    "message".into(),
+                    JsonValue::Str(
+                        "since_updated_at must be an ISO-8601 UTC string (e.g. 2026-12-12T12:00:00Z) or Unix seconds".to_string(),
+                    ),
+                );
+                return tool_result(JsonValue::from_obj(em), true);
+            }
+        }
+    } else {
+        None
+    };
+    let since_rev = if let Some(v) = args.get("since_revision").filter(|v| !v.is_null()) {
+        match v.as_u64() {
+            Some(r) => Some(r),
+            None => {
+                let mut em = JsonValue::obj();
+                em.insert("error".into(), JsonValue::Str("invalid_revision".to_string()));
+                em.insert("parameter".into(), JsonValue::Str("since_revision".to_string()));
+                em.insert(
+                    "message".into(),
+                    JsonValue::Str("since_revision must be a non-negative integer".to_string()),
+                );
+                return tool_result(JsonValue::from_obj(em), true);
+            }
+        }
+    } else {
+        None
+    };
+    let req_fields = extract_requested_fields(args);
+    if let Some(ref fields) = req_fields {
+        if let Err(err) = validate_requested_fields(fields, LIST_CUTS_FIELDS, None) {
+            return err;
+        }
+    }
+
     let mut arr = Vec::new();
     for c in &proj.cuts {
-        let mut obj = match c.to_json() {
-            JsonValue::Object(x) => x,
-            _ => JsonValue::obj(),
-        };
-        // Keep list_cuts compact; fetch long text fields via cut_details.
-        obj.remove("script");
-        obj.remove("dialogue");
-        obj.remove("sound_effects");
-        obj.remove("sfx_files");
-        obj.remove("revision_history");
-        obj.remove("review_notes");
-        obj.remove("comment");
-        let done_count = proj
-            .takes
-            .iter()
-            .filter(|t| t.cut_id == c.id && t.status == "done")
-            .count();
-        obj.insert("completed_take_count".into(), JsonValue::Number(done_count as f64));
-        obj.insert(
-            "selected".into(),
-            JsonValue::Bool(sess.selected_cut_id.as_deref() == Some(c.id.as_str())),
-        );
-        arr.push(JsonValue::from_obj(obj));
+        if let Some(sn) = filter_scene {
+            if c.scene_number.trim() != sn {
+                continue;
+            }
+        }
+        if let Some(ad) = filter_adopted {
+            if c.adopted != ad {
+                continue;
+            }
+        }
+        if let Some(lo) = start_cut {
+            if c.number < lo {
+                continue;
+            }
+        }
+        if let Some(hi) = end_cut {
+            if c.number > hi {
+                continue;
+            }
+        }
+        if let Some(ref nums) = cut_numbers {
+            if !nums.contains(&c.number) {
+                continue;
+            }
+        }
+        if let Some(since) = since_ts {
+            if c.updated_at <= since {
+                continue;
+            }
+        }
+        if let Some(sr) = since_rev {
+            if c.revision <= sr {
+                continue;
+            }
+        }
+        arr.push(compact_cut_summary_json(
+            &proj,
+            c,
+            sess.selected_cut_id.as_deref(),
+            req_fields.as_deref(),
+        ));
     }
     let mut m = JsonValue::obj();
     m.insert("project_id".into(), JsonValue::Str(pid));
+    m.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
     m.insert(
         "selected_cut_id".into(),
         sess.selected_cut_id
             .map(JsonValue::Str)
             .unwrap_or(JsonValue::Null),
     );
+    m.insert("count".into(), JsonValue::Number(arr.len() as f64));
     m.insert("cuts".into(), JsonValue::Array(arr));
     tool_result(JsonValue::from_obj(m), false)
 }
@@ -1581,7 +1973,17 @@ fn tool_create_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
             .unwrap_or_else(|| format!("Cut {}", number));
         let now = now_unix_secs();
         let mut cut = CutRecord::new(make_unique_id("cut"), number, name, now);
+        if let Some(sn) = args.get_str("scene_number") {
+            cut.scene_number = sn.trim().to_string();
+        }
+        if let Some(sname) = args.get_str("scene_name") {
+            cut.scene_name = sname.trim().to_string();
+        }
+        if let Some(ad) = args.get_bool("adopted") {
+            cut.adopted = ad;
+        }
         cut.settings = Some(JsonValue::from_obj(default_cut_settings_json(&proj)));
+        cut.revision = proj.touch_project(now);
         proj.cuts.push(cut.clone());
         proj.cuts.sort_by_key(|c| c.number);
         if select {
@@ -1624,12 +2026,12 @@ fn tool_select_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
     let _ = st.save_project(&proj);
     let sm = JsonValue::from_obj(cut_settings_map(&proj, &cut));
     let plan = preview_plan_for_settings(state, &st, &proj, &cut, &sm);
-    let base_url = base_http_url(state);
     let active_take = cut
         .active_take_id
         .as_deref()
         .and_then(|aid| proj.takes.iter().find(|t| t.id == aid))
-        .map(|t| enrich_take_json(&base_url, &proj, t));
+        .map(|t| summarize_take_json(&proj, t));
+    let cut_summary = compact_cut_summary_json(&proj, &cut, Some(&cut.id), None);
     drop(st);
 
     state.mcp.update_session(sid, |s| {
@@ -1638,7 +2040,7 @@ fn tool_select_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
     });
     let mut m = JsonValue::obj();
     m.insert("project_id".into(), JsonValue::Str(pid));
-    m.insert("cut".into(), cut.to_json());
+    m.insert("cut".into(), cut_summary);
     m.insert("settings".into(), sm);
     m.insert("resolved_plan".into(), plan.unwrap_or(JsonValue::Null));
     m.insert("active_take".into(), active_take.unwrap_or(JsonValue::Null));
@@ -1660,6 +2062,15 @@ fn tool_update_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
         Ok(i) => i,
         Err(e) => return tool_err(e),
     };
+    if let Err(conflict) = check_optimistic_concurrency(
+        args,
+        "cut",
+        &proj.cuts[idx].id,
+        proj.cuts[idx].revision,
+        proj.cuts[idx].updated_at,
+    ) {
+        return conflict;
+    }
     if let Some(n) = args.get_i64("number") {
         proj.cuts[idx].number = n as i32;
     }
@@ -1670,7 +2081,7 @@ fn tool_update_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
             name.trim().to_string()
         };
     }
-    proj.cuts[idx].updated_at = now_unix_secs();
+    proj.touch_cut(idx, now_unix_secs());
     let updated = proj.cuts[idx].clone();
     for t in &mut proj.takes {
         if t.cut_id == updated.id {
@@ -1684,7 +2095,7 @@ fn tool_update_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
     }
     let mut m = JsonValue::obj();
     m.insert("project_id".into(), JsonValue::Str(pid));
-    m.insert("cut".into(), updated.to_json());
+    m.insert("cut".into(), compact_cut_summary_json(&proj, &updated, sess.selected_cut_id.as_deref(), None));
     tool_result(JsonValue::from_obj(m), false)
 }
 
@@ -1745,6 +2156,7 @@ fn project_detail_value(proj: &ProjectData, key: &str) -> Option<JsonValue> {
         "default_width" => Some(JsonValue::Number(proj.default_width as f64)),
         "default_height" => Some(JsonValue::Number(proj.default_height as f64)),
         "default_fps" => Some(JsonValue::Number(proj.default_fps as f64)),
+        "revision" => Some(JsonValue::Number(proj.revision.max(1) as f64)),
         "created_at" => Some(JsonValue::Str(format_unix_iso(proj.created_at))),
         "updated_at" => Some(JsonValue::Str(format_unix_iso(proj.updated_at))),
         _ => None,
@@ -1765,6 +2177,7 @@ fn cut_detail_value(cut: &CutRecord, key: &str) -> Option<JsonValue> {
         "review_notes" => Some(JsonValue::Str(cut.review_notes.clone())),
         "comment" => Some(JsonValue::Str(cut.comment.clone())),
         "adopted" => Some(JsonValue::Bool(cut.adopted)),
+        "revision" => Some(JsonValue::Number(cut.revision.max(1) as f64)),
         "created_at" => Some(JsonValue::Str(format_unix_iso(cut.created_at))),
         "updated_at" => Some(JsonValue::Str(format_unix_iso(cut.updated_at))),
         _ => None,
@@ -1781,6 +2194,15 @@ fn tool_project_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
+    let req_fields = extract_requested_fields(args);
+    if let Some(ref fields) = req_fields {
+        if let Err(err) = validate_requested_fields(fields, PROJECT_DETAILS_FIELDS, None) {
+            return err;
+        }
+    }
+    if let Err(conflict) = check_optimistic_concurrency(args, "project", &proj.id, proj.revision, proj.updated_at) {
+        return conflict;
+    }
     let mut changed_keys: Vec<&'static str> = Vec::new();
     if let Some(name) = args.get_str("name") {
         let trimmed = name.trim();
@@ -1910,16 +2332,19 @@ fn tool_project_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -
         changed_keys.push("default_fps");
     }
     if !changed_keys.is_empty() {
+        proj.touch_project(now_unix_secs());
         if let Err(e) = st.save_project(&proj) {
             return tool_err(e);
         }
-        proj.updated_at = now_unix_secs();
     }
 
     let mut out = JsonValue::obj();
     out.insert("id".into(), JsonValue::Str(proj.id.clone()));
-    if let Some(req_fields) = extract_requested_fields(args) {
+    if let Some(req_fields) = req_fields {
         for k in req_fields {
+            if k == "id" {
+                continue;
+            }
             if let Some(v) = project_detail_value(&proj, &k) {
                 out.insert(k, v);
             }
@@ -1930,6 +2355,7 @@ fn tool_project_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -
                 out.insert(k.into(), v);
             }
         }
+        out.insert("revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
         out.insert("updated_at".into(), JsonValue::Str(format_unix_iso(proj.updated_at)));
     } else {
         for k in [
@@ -1945,6 +2371,7 @@ fn tool_project_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -
             "default_width",
             "default_height",
             "default_fps",
+            "revision",
             "created_at",
             "updated_at",
         ] {
@@ -2026,10 +2453,152 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
+
+    let req_fields = extract_requested_fields(args);
+    if let Some(ref fields) = req_fields {
+        let needs_list_cuts_hint = fields
+            .iter()
+            .any(|f| matches!(f.as_str(), "active_take_id" | "completed_take_count" | "has_review_notes" | "selected" | "settings" | "link_source"));
+        let hint = if needs_list_cuts_hint {
+            Some("active_take_id, completed_take_count, has_review_notes, selected, settings, and link_source are available via list_cuts(fields=[...]).")
+        } else {
+            None
+        };
+        if let Err(err) = validate_requested_fields(fields, CUT_DETAILS_FIELDS, hint) {
+            return err;
+        }
+    }
+
+    // Batch read mode: cut_numbers / cut_ids / filter_scene (strictly read-only)
+    let has_batch_selector = args.get("cut_numbers").and_then(JsonValue::as_array).is_some()
+        || args.get("cut_ids").and_then(JsonValue::as_array).is_some()
+        || args.get_str("filter_scene").filter(|s| !s.trim().is_empty()).is_some();
+    if has_batch_selector {
+        let write_keys = [
+            "number",
+            "name",
+            "scene_number",
+            "scene_name",
+            "script",
+            "dialogue",
+            "sound_effects",
+            "sfx_files",
+            "revision_history",
+            "append_revision",
+            "review_notes",
+            "append_review_note",
+            "comment",
+            "adopted",
+            "expected_updated_at",
+            "expected_revision",
+        ];
+        let present_writes: Vec<JsonValue> = write_keys
+            .iter()
+            .filter(|k| args.get(k).is_some_and(|v| !v.is_null()))
+            .map(|k| JsonValue::Str((*k).to_string()))
+            .collect();
+        if !present_writes.is_empty() {
+            let mut em = JsonValue::obj();
+            em.insert("error".into(), JsonValue::Str("batch_read_only".to_string()));
+            em.insert("write_fields".into(), JsonValue::Array(present_writes));
+            em.insert(
+                "message".into(),
+                JsonValue::Str(
+                    "cut_details batch selectors (cut_numbers, cut_ids, filter_scene) are read-only and cannot be combined with update fields. Use single-cut cut_id or cut_number to update."
+                        .to_string(),
+                ),
+            );
+            return tool_result(JsonValue::from_obj(em), true);
+        }
+        proj.cuts.sort_by_key(|c| c.number);
+        let nums: Option<HashSet<i32>> = args
+            .get("cut_numbers")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(JsonValue::as_i64).map(|n| n as i32).collect());
+        let ids: Option<HashSet<String>> = args
+            .get("cut_ids")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(JsonValue::as_str).map(String::from).collect());
+        let f_scene = args.get_str("filter_scene").map(str::trim).filter(|s| !s.is_empty());
+        let default_keys = [
+            "number",
+            "name",
+            "scene_number",
+            "scene_name",
+            "script",
+            "dialogue",
+            "sound_effects",
+            "sfx_files",
+            "revision_history",
+            "review_notes",
+            "comment",
+            "adopted",
+            "revision",
+            "created_at",
+            "updated_at",
+        ];
+        let mut arr = Vec::new();
+        for c in &proj.cuts {
+            if let Some(ref ns) = nums {
+                if !ns.contains(&c.number) {
+                    continue;
+                }
+            }
+            if let Some(ref iset) = ids {
+                if !iset.contains(&c.id) {
+                    continue;
+                }
+            }
+            if let Some(sn) = f_scene {
+                if c.scene_number.trim() != sn {
+                    continue;
+                }
+            }
+            let mut cm = JsonValue::obj();
+            cm.insert("id".into(), JsonValue::Str(c.id.clone()));
+            cm.insert("number".into(), JsonValue::Number(c.number as f64));
+            if let Some(ref fields) = req_fields {
+                for k in fields {
+                    if k == "id" || k == "number" {
+                        continue;
+                    }
+                    if let Some(v) = cut_detail_value(c, k) {
+                        cm.insert(k.clone(), v);
+                    }
+                }
+            } else {
+                for k in default_keys {
+                    if k == "number" {
+                        continue;
+                    }
+                    if let Some(v) = cut_detail_value(c, k) {
+                        cm.insert(k.into(), v);
+                    }
+                }
+            }
+            arr.push(JsonValue::from_obj(cm));
+        }
+        let mut out = JsonValue::obj();
+        out.insert("project_id".into(), JsonValue::Str(pid));
+        out.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
+        out.insert("count".into(), JsonValue::Number(arr.len() as f64));
+        out.insert("cuts".into(), JsonValue::Array(arr));
+        return tool_result(JsonValue::from_obj(out), false);
+    }
+
     let idx = match resolve_cut_index(&proj, &sess, args) {
         Ok(i) => i,
         Err(e) => return tool_err(e),
     };
+    if let Err(conflict) = check_optimistic_concurrency(
+        args,
+        "cut",
+        &proj.cuts[idx].id,
+        proj.cuts[idx].revision,
+        proj.cuts[idx].updated_at,
+    ) {
+        return conflict;
+    }
     let mut changed_keys: Vec<&'static str> = Vec::new();
     let now = now_unix_secs();
     if let Some(n) = args.get_i64("number") {
@@ -2109,7 +2678,7 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
     }
 
     let cut = if !changed_keys.is_empty() {
-        proj.cuts[idx].updated_at = now;
+        proj.touch_cut(idx, now);
         let updated = proj.cuts[idx].clone();
         if changed_keys.contains(&"number") || changed_keys.contains(&"name") {
             for t in &mut proj.takes {
@@ -2130,8 +2699,11 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
 
     let mut out = JsonValue::obj();
     out.insert("id".into(), JsonValue::Str(cut.id.clone()));
-    if let Some(req_fields) = extract_requested_fields(args) {
+    if let Some(req_fields) = req_fields {
         for k in req_fields {
+            if k == "id" {
+                continue;
+            }
             if let Some(v) = cut_detail_value(&cut, &k) {
                 out.insert(k, v);
             }
@@ -2142,6 +2714,7 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
                 out.insert(k.into(), v);
             }
         }
+        out.insert("revision".into(), JsonValue::Number(cut.revision.max(1) as f64));
         out.insert("updated_at".into(), JsonValue::Str(format_unix_iso(cut.updated_at)));
     } else {
         for k in [
@@ -2157,6 +2730,7 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
             "review_notes",
             "comment",
             "adopted",
+            "revision",
             "created_at",
             "updated_at",
         ] {
@@ -2230,6 +2804,7 @@ fn tool_delete_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
         if proj.last_selected_cut_id.as_deref() == Some(cid.as_str()) {
             proj.last_selected_cut_id = proj.cuts.first().map(|c| c.id.clone());
         }
+        proj.touch_project(now_unix_secs());
         if let Err(e) = st.save_project(&proj) {
             return tool_err(e);
         }
@@ -2301,6 +2876,15 @@ fn tool_configure_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
         Ok(i) => i,
         Err(e) => return tool_err(e),
     };
+    if let Err(conflict) = check_optimistic_concurrency(
+        args,
+        "cut",
+        &proj.cuts[idx].id,
+        proj.cuts[idx].revision,
+        proj.cuts[idx].updated_at,
+    ) {
+        return conflict;
+    }
     let mut sm = cut_settings_map(&proj, &proj.cuts[idx]);
 
     if let Some(w) = args.get_u64("width") {
@@ -2411,9 +2995,11 @@ fn tool_configure_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
         }
         sm.insert("manual_params".into(), JsonValue::from_obj(cur_mp));
     }
+    apply_top_level_model_lora_args(&mut sm, args);
 
     let settings_val = JsonValue::from_obj(sm);
     proj.cuts[idx].settings = Some(settings_val.clone());
+    proj.touch_cut(idx, now_unix_secs());
     let cut_clone = proj.cuts[idx].clone();
     if let Err(e) = st.save_project(&proj) {
         return tool_err(e);
@@ -2422,10 +3008,89 @@ fn tool_configure_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
 
     let mut m = JsonValue::obj();
     m.insert("project_id".into(), JsonValue::Str(pid));
-    m.insert("cut".into(), cut_clone.to_json());
+    m.insert("cut".into(), compact_cut_summary_json(&proj, &cut_clone, sess.selected_cut_id.as_deref(), None));
     m.insert("settings".into(), settings_val);
     m.insert("resolved_plan".into(), plan.unwrap_or(JsonValue::Null));
     tool_result(JsonValue::from_obj(m), false)
+}
+
+fn apply_top_level_model_lora_args(sm: &mut BTreeMap<String, JsonValue>, args: &JsonValue) {
+    let has_any = args.get("model").is_some()
+        || args.get("lora").is_some()
+        || args.get("lora_strength").is_some()
+        || args.get("lora_mode").is_some()
+        || args.get("extra_lora").is_some()
+        || args.get("extra_lora_strength").is_some()
+        || args.get("extra_lora_mode").is_some()
+        || args.get("extra_loras").is_some();
+    if !has_any {
+        return;
+    }
+    let mut cur_mp = match sm.get("manual_params") {
+        Some(JsonValue::Object(o)) => o.clone(),
+        _ => JsonValue::obj(),
+    };
+    if let Some(v) = args.get("model") {
+        if v.is_null() {
+            cur_mp.insert("model".into(), JsonValue::Str("auto".into()));
+        } else if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            cur_mp.insert(
+                "model".into(),
+                JsonValue::Str(if trimmed.is_empty() { "auto".into() } else { trimmed.to_string() }),
+            );
+        }
+    }
+    if let Some(v) = args.get("lora") {
+        if v.is_null() {
+            cur_mp.insert("lora".into(), JsonValue::Str("auto".into()));
+        } else if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            cur_mp.insert(
+                "lora".into(),
+                JsonValue::Str(if trimmed.is_empty() { "auto".into() } else { trimmed.to_string() }),
+            );
+        }
+    }
+    if let Some(st) = args.get_f64("lora_strength") {
+        if st.is_finite() {
+            cur_mp.insert("lora_strength".into(), JsonValue::Number(st.clamp(0.0, 3.0)));
+        }
+    }
+    if let Some(md) = args.get_str("lora_mode") {
+        if matches!(md, "comfy" | "bypass" | "merge") {
+            cur_mp.insert("lora_mode".into(), JsonValue::Str(md.to_string()));
+        }
+    }
+    if let Some(v) = args.get("extra_lora") {
+        if v.is_null() {
+            cur_mp.insert("extra_lora".into(), JsonValue::Str("none".into()));
+        } else if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            cur_mp.insert(
+                "extra_lora".into(),
+                JsonValue::Str(if trimmed.is_empty() { "none".into() } else { trimmed.to_string() }),
+            );
+        }
+    }
+    if let Some(st) = args.get_f64("extra_lora_strength") {
+        if st.is_finite() {
+            cur_mp.insert("extra_lora_strength".into(), JsonValue::Number(st.clamp(0.0, 3.0)));
+        }
+    }
+    if let Some(md) = args.get_str("extra_lora_mode") {
+        if matches!(md, "comfy" | "bypass" | "merge") {
+            cur_mp.insert("extra_lora_mode".into(), JsonValue::Str(md.to_string()));
+        }
+    }
+    if let Some(v) = args.get("extra_loras") {
+        if v.is_null() {
+            cur_mp.insert("extra_loras".into(), JsonValue::Array(Vec::new()));
+        } else if v.as_array().is_some() {
+            cur_mp.insert("extra_loras".into(), v.clone());
+        }
+    }
+    sm.insert("manual_params".into(), JsonValue::from_obj(cur_mp));
 }
 
 fn ingest_material_items(
@@ -2659,6 +3324,15 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
             Ok(i) => i,
             Err(e) => return tool_err(e),
         };
+        if let Err(conflict) = check_optimistic_concurrency(
+            args,
+            "cut",
+            &proj.cuts[cidx].id,
+            proj.cuts[cidx].revision,
+            proj.cuts[cidx].updated_at,
+        ) {
+            return conflict;
+        }
         let (asset, _) = match st.store_asset(&mut proj, "extracted_frame", &orig_name, &extracted.png_bytes) {
             Ok(a) => a,
             Err(e) => return tool_err(e),
@@ -2686,6 +3360,7 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         sm.insert("enhanced_negative_prompt".into(), JsonValue::Null);
         let settings_val = JsonValue::from_obj(sm);
         proj.cuts[cidx].settings = Some(settings_val.clone());
+        proj.touch_cut(cidx, now_unix_secs());
         let cut_clone = proj.cuts[cidx].clone();
         if let Err(e) = st.save_project(&proj) {
             return tool_err(e);
@@ -2695,6 +3370,8 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         m.insert("asset".into(), asset.to_json());
         m.insert("link_source".into(), link.to_json());
         m.insert("assets".into(), assets.to_json());
+        m.insert("revision".into(), JsonValue::Number(cut_clone.revision.max(1) as f64));
+        m.insert("updated_at".into(), JsonValue::Str(format_unix_iso(cut_clone.updated_at)));
         m.insert("resolved_plan".into(), plan.unwrap_or(JsonValue::Null));
         return tool_result(JsonValue::from_obj(m), false);
     }
@@ -2716,6 +3393,15 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         Ok(i) => i,
         Err(e) => return tool_err(e),
     };
+    if let Err(conflict) = check_optimistic_concurrency(
+        args,
+        "cut",
+        &proj.cuts[cidx].id,
+        proj.cuts[cidx].revision,
+        proj.cuts[cidx].updated_at,
+    ) {
+        return conflict;
+    }
     let mut sm = cut_settings_map(&proj, &proj.cuts[cidx]);
     let aligned_frames = compute_cut_aligned_frames(&sm);
     let last_frame_idx = aligned_frames.saturating_sub(1);
@@ -2886,6 +3572,7 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         sm.insert("enhanced_negative_prompt".into(), JsonValue::Null);
         let settings_val = JsonValue::from_obj(sm);
         proj.cuts[cidx].settings = Some(settings_val.clone());
+        proj.touch_cut(cidx, now_unix_secs());
         let cut_clone = proj.cuts[cidx].clone();
         if let Err(e) = st.save_project(&proj) {
             return tool_err(e);
@@ -2895,6 +3582,8 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
         let mut m = JsonValue::obj();
         m.insert("project_id".into(), JsonValue::Str(pid));
         m.insert("cut_id".into(), JsonValue::Str(cut_clone.id));
+        m.insert("revision".into(), JsonValue::Number(cut_clone.revision.max(1) as f64));
+        m.insert("updated_at".into(), JsonValue::Str(format_unix_iso(cut_clone.updated_at)));
         m.insert("aligned_frames".into(), JsonValue::Number(aligned_frames as f64));
         m.insert("assets".into(), assets.to_json());
         m.insert("active_assets".into(), active_assets.to_json());
@@ -3137,6 +3826,7 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
     sm.insert("enhanced_negative_prompt".into(), JsonValue::Null);
     let settings_val = JsonValue::from_obj(sm);
     proj.cuts[cidx].settings = Some(settings_val.clone());
+    proj.touch_cut(cidx, now_unix_secs());
     let cut_clone = proj.cuts[cidx].clone();
     if let Err(e) = st.save_project(&proj) {
         return tool_err(e);
@@ -3146,6 +3836,8 @@ fn tool_set_cut_materials(state: &AppState, sid: Option<&str>, args: &JsonValue)
     let mut m = JsonValue::obj();
     m.insert("project_id".into(), JsonValue::Str(pid));
     m.insert("cut_id".into(), JsonValue::Str(cut_clone.id));
+    m.insert("revision".into(), JsonValue::Number(cut_clone.revision.max(1) as f64));
+    m.insert("updated_at".into(), JsonValue::Str(format_unix_iso(cut_clone.updated_at)));
     m.insert("aligned_frames".into(), JsonValue::Number(aligned_frames as f64));
     m.insert("assets".into(), assets.to_json());
     m.insert("resolved_plan".into(), plan.unwrap_or(JsonValue::Null));
@@ -3225,6 +3917,7 @@ fn tool_generate_video_inner(
         if let Some(es) = args.get_str("enhance_style") {
             sm.insert("enhance_style".into(), JsonValue::Str(es.to_string()));
         }
+        apply_top_level_model_lora_args(&mut sm, args);
         JsonValue::from_obj(sm)
     };
 
@@ -3347,9 +4040,36 @@ fn tool_get_queue(state: &AppState, args: &JsonValue) -> JsonValue {
             m.insert("job".into(), job);
             m.insert("queue".into(), state.jobs.queue_snapshot_json());
             return tool_result(JsonValue::from_obj(m), false);
-        } else {
-            return tool_err(format!("Job not found: {}", jid));
         }
+        // Fallback after server restart: resolve persisted TakeRecord by job_id / take_id
+        let persisted = {
+            let st = state.store.lock().unwrap();
+            st.find_take_by_job_id(jid)
+        };
+        if let Some((proj_id, take, resolved_by)) = persisted {
+            let mut jm = JsonValue::obj();
+            jm.insert(
+                "job_id".into(),
+                take.job_id.clone().map(JsonValue::Str).unwrap_or(JsonValue::Null),
+            );
+            jm.insert("resolved_by".into(), JsonValue::Str(resolved_by.to_string()));
+            jm.insert("project_id".into(), JsonValue::Str(proj_id));
+            jm.insert("take_id".into(), JsonValue::Str(take.id.clone()));
+            jm.insert("cut_id".into(), JsonValue::Str(take.cut_id.clone()));
+            jm.insert("cut_number".into(), JsonValue::Number(take.cut_number as f64));
+            jm.insert("status".into(), JsonValue::Str(take.status.clone()));
+            jm.insert("created_at".into(), JsonValue::Str(format_unix_iso(take.created_at)));
+            jm.insert("elapsed_sec".into(), JsonValue::Number((take.elapsed_sec * 100.0).round() / 100.0));
+            if let Some(ref err) = take.error {
+                jm.insert("error".into(), JsonValue::Str(err.clone()));
+            }
+            jm.insert("recovered_after_restart".into(), JsonValue::Bool(true));
+            let mut m = JsonValue::obj();
+            m.insert("job".into(), JsonValue::from_obj(jm));
+            m.insert("queue".into(), state.jobs.queue_snapshot_json());
+            return tool_result(JsonValue::from_obj(m), false);
+        }
+        return tool_err(format!("Job not found: {}", jid));
     }
     let snap = state.jobs.queue_snapshot_json();
     if let Some(bus) = args.get_str("gpu_pci_bus").filter(|s| !s.trim().is_empty()) {
@@ -3418,14 +4138,27 @@ fn tool_list_takes(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
+    let filter_take_id = args.get_str("take_id").filter(|s| !s.trim().is_empty());
     let filter_cut_id = args.get_str("cut_id").filter(|s| !s.trim().is_empty());
     let filter_cut_num = args.get_i64("cut_number").map(|n| n as i32);
     let filter_status = args.get_str("status").filter(|s| !s.trim().is_empty());
+    let detail = args.get_str("detail").unwrap_or("summary");
+    let req_fields = extract_requested_fields(args);
+    if let Some(ref fields) = req_fields {
+        if let Err(err) = validate_requested_fields(fields, LIST_TAKES_FIELDS, None) {
+            return err;
+        }
+    }
     let limit = (args.get_u64("limit").unwrap_or(50) as usize).clamp(1, 200);
     let base_url = base_http_url(state);
 
     let mut arr = Vec::new();
     for t in proj.takes.iter().rev() {
+        if let Some(tid) = filter_take_id {
+            if t.id != tid {
+                continue;
+            }
+        }
         if let Some(cid) = filter_cut_id {
             if t.cut_id != cid {
                 continue;
@@ -3441,7 +4174,25 @@ fn tool_list_takes(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
                 continue;
             }
         }
-        arr.push(enrich_take_json(&base_url, &proj, t));
+        let item = if let Some(ref fields) = req_fields {
+            let full = enrich_take_json(&base_url, &proj, t);
+            let mut m = JsonValue::obj();
+            m.insert("id".into(), JsonValue::Str(t.id.clone()));
+            for k in fields {
+                if k == "id" {
+                    continue;
+                }
+                if let Some(v) = full.get(k) {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            JsonValue::from_obj(m)
+        } else if detail.eq_ignore_ascii_case("full") {
+            enrich_take_json(&base_url, &proj, t)
+        } else {
+            summarize_take_json(&proj, t)
+        };
+        arr.push(item);
         if arr.len() >= limit {
             break;
         }
@@ -3464,9 +4215,8 @@ fn tool_select_take(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
     };
     let adopt = args.get_bool("adopt").unwrap_or(true);
     let restore_settings = args.get_bool("restore_settings").unwrap_or(false);
-    let base_url = base_http_url(state);
 
-    let (cut_clone, take_json, settings_val, adopted) = {
+    let (cut_id, cut_summary, take_json, settings_val, adopted) = {
         let st = state.store.lock().unwrap();
         let mut proj = match st.load_project(&pid) {
             Ok(p) => p,
@@ -3482,45 +4232,62 @@ fn tool_select_take(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
         } else {
             return tool_err("Cut for this take no longer exists");
         };
+        if let Err(conflict) = check_optimistic_concurrency(
+            args,
+            "cut",
+            &proj.cuts[cidx].id,
+            proj.cuts[cidx].revision,
+            proj.cuts[cidx].updated_at,
+        ) {
+            return conflict;
+        }
+        let mut cut_mutated = false;
         let settings_val = if restore_settings {
             let sv = settings_from_take_json(&take);
             proj.cuts[cidx].settings = Some(sv.clone());
             proj.cuts[cidx].link_source = take.link_source.clone();
+            cut_mutated = true;
             Some(sv)
         } else {
             None
         };
         let adopted = if adopt && take.status == "done" {
-            proj.cuts[cidx].active_take_id = Some(take.id.clone());
+            if proj.cuts[cidx].active_take_id.as_deref() != Some(take.id.as_str()) {
+                proj.cuts[cidx].active_take_id = Some(take.id.clone());
+                cut_mutated = true;
+            }
             true
         } else {
             false
         };
+        if cut_mutated {
+            proj.touch_cut(cidx, now_unix_secs());
+        }
         proj.last_selected_cut_id = Some(proj.cuts[cidx].id.clone());
         let cut_clone = proj.cuts[cidx].clone();
         if let Err(e) = st.save_project(&proj) {
             return tool_err(e);
         }
-        let tj = enrich_take_json(&base_url, &proj, &take);
-        (cut_clone, tj, settings_val, adopted)
+        let tj = summarize_take_json(&proj, &take);
+        let cut_summary = compact_cut_summary_json(&proj, &cut_clone, Some(&cut_clone.id), None);
+        (cut_clone.id, cut_summary, tj, settings_val, adopted)
     };
 
     // Note: intentionally preserves selected GPU in session
     state.mcp.update_session(sid, |s| {
         s.selected_project_id = Some(pid.clone());
-        s.selected_cut_id = Some(cut_clone.id.clone());
+        s.selected_cut_id = Some(cut_id.clone());
     });
 
     let mut m = JsonValue::obj();
     m.insert("project_id".into(), JsonValue::Str(pid));
-    m.insert("cut".into(), cut_clone.to_json());
+    m.insert("cut".into(), cut_summary);
     m.insert("take".into(), take_json);
     m.insert("adopted".into(), JsonValue::Bool(adopted));
     m.insert("settings_restored".into(), JsonValue::Bool(restore_settings));
-    m.insert(
-        "restored_settings".into(),
-        settings_val.unwrap_or(JsonValue::Null),
-    );
+    if let Some(sv) = settings_val {
+        m.insert("restored_settings".into(), sv);
+    }
     tool_result(JsonValue::from_obj(m), false)
 }
 
@@ -3708,10 +4475,66 @@ fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
+    if action != "get" {
+        if let Err(conflict) =
+            check_optimistic_concurrency(args, "project", &proj.id, proj.revision, proj.updated_at)
+        {
+            return conflict;
+        }
+    }
 
     match action.as_str() {
         "get" => match media::build_sequence_edit_overview(&state.cfg, &st, &proj) {
-            Ok(v) => tool_result(v, false),
+            Ok(mut v) => {
+                let filter_cid = args.get_str("cut_id").map(str::trim).filter(|s| !s.is_empty());
+                let filter_cnum = args.get_i64("cut_number").map(|n| n as i32);
+                let filter_cnums: Option<HashSet<i32>> = args
+                    .get("cut_numbers")
+                    .and_then(JsonValue::as_array)
+                    .map(|a| a.iter().filter_map(JsonValue::as_i64).map(|n| n as i32).collect());
+                let is_filtered = filter_cid.is_some() || filter_cnum.is_some() || filter_cnums.is_some();
+                if let JsonValue::Object(ref mut obj) = v {
+                    obj.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
+                    if is_filtered {
+                        let filtered_cuts: Vec<JsonValue> = obj
+                            .get("cuts")
+                            .and_then(JsonValue::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter(|c| {
+                                        if let Some(cid) = filter_cid {
+                                            if c.get_str("cut_id") != Some(cid) {
+                                                return false;
+                                            }
+                                        }
+                                        if let Some(cn) = filter_cnum {
+                                            if c.get_i64("cut_number").map(|n| n as i32) != Some(cn) {
+                                                return false;
+                                            }
+                                        }
+                                        if let Some(ref nums) = filter_cnums {
+                                            let Some(cn) = c.get_i64("cut_number").map(|n| n as i32) else {
+                                                return false;
+                                            };
+                                            if !nums.contains(&cn) {
+                                                return false;
+                                            }
+                                        }
+                                        true
+                                    })
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if filtered_cuts.is_empty() && (filter_cid.is_some() || filter_cnum.is_some()) {
+                            return tool_err("Requested cut not found in sequence_edit");
+                        }
+                        obj.insert("filtered".into(), JsonValue::Bool(true));
+                        obj.insert("cuts".into(), JsonValue::Array(filtered_cuts));
+                    }
+                }
+                tool_result(v, false)
+            }
             Err(e) => tool_err(e),
         },
         "set_cut" => {
@@ -3722,6 +4545,7 @@ fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
             let cut_id = proj.cuts[cut_idx].id.clone();
             if args.get_bool("clear").unwrap_or(false) {
                 proj.sequence_edit.cut_edits.remove(&cut_id);
+                proj.touch_project(now_unix_secs());
                 if let Err(e) = st.save_project(&proj) {
                     return tool_err(e);
                 }
@@ -3729,6 +4553,7 @@ fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
                 m.insert("ok".into(), JsonValue::Bool(true));
                 m.insert("cut_id".into(), JsonValue::Str(cut_id));
                 m.insert("cut_edit".into(), JsonValue::Null);
+                m.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
                 return tool_result(JsonValue::from_obj(m), false);
             }
             let mut ce = proj
@@ -3781,6 +4606,7 @@ fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
                 proj.sequence_edit.cut_edits.insert(cut_id.clone(), ce);
                 j
             };
+            proj.touch_project(now_unix_secs());
             if let Err(e) = st.save_project(&proj) {
                 return tool_err(e);
             }
@@ -3788,6 +4614,7 @@ fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
             m.insert("ok".into(), JsonValue::Bool(true));
             m.insert("cut_id".into(), JsonValue::Str(cut_id));
             m.insert("cut_edit".into(), out_edit);
+            m.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
             tool_result(JsonValue::from_obj(m), false)
         }
         "add_insert" => {
@@ -3873,12 +4700,14 @@ fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
             };
             let clip_json = clip.to_json();
             proj.sequence_edit.inserts.push(clip);
+            proj.touch_project(now_unix_secs());
             if let Err(e) = st.save_project(&proj) {
                 return tool_err(e);
             }
             let mut m = JsonValue::obj();
             m.insert("ok".into(), JsonValue::Bool(true));
             m.insert("insert".into(), clip_json);
+            m.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
             tool_result(JsonValue::from_obj(m), false)
         }
         "update_insert" => {
@@ -3975,12 +4804,14 @@ fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
                 clip.fit_mode = crate::store::normalize_fit_mode(fm);
             }
             let clip_json = clip.to_json();
+            proj.touch_project(now_unix_secs());
             if let Err(e) = st.save_project(&proj) {
                 return tool_err(e);
             }
             let mut m = JsonValue::obj();
             m.insert("ok".into(), JsonValue::Bool(true));
             m.insert("insert".into(), clip_json);
+            m.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
             tool_result(JsonValue::from_obj(m), false)
         }
         "remove_insert" => {
@@ -3992,12 +4823,14 @@ fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> 
             if proj.sequence_edit.inserts.len() == before {
                 return tool_err(format!("insert_id not found: {}", ins_id));
             }
+            proj.touch_project(now_unix_secs());
             if let Err(e) = st.save_project(&proj) {
                 return tool_err(e);
             }
             let mut m = JsonValue::obj();
             m.insert("ok".into(), JsonValue::Bool(true));
             m.insert("removed_insert_id".into(), JsonValue::Str(ins_id.to_string()));
+            m.insert("project_revision".into(), JsonValue::Number(proj.revision.max(1) as f64));
             tool_result(JsonValue::from_obj(m), false)
         }
         _ => tool_err("action must be one of: get, set_cut, add_insert, update_insert, remove_insert"),
@@ -4208,6 +5041,20 @@ fn prop_str_array(desc: &str) -> JsonValue {
     JsonValue::from_obj(m)
 }
 
+fn prop_str_enum_array(values: &[&str], desc: &str) -> JsonValue {
+    let mut items = JsonValue::obj();
+    items.insert("type".into(), JsonValue::Str("string".into()));
+    items.insert(
+        "enum".into(),
+        JsonValue::Array(values.iter().map(|v| JsonValue::Str((*v).into())).collect()),
+    );
+    let mut m = JsonValue::obj();
+    m.insert("type".into(), JsonValue::Str("array".into()));
+    m.insert("items".into(), JsonValue::from_obj(items));
+    m.insert("description".into(), JsonValue::Str(desc.into()));
+    JsonValue::from_obj(m)
+}
+
 fn tool_def(
     name: &str,
     description: &str,
@@ -4349,8 +5196,11 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "select_project",
-            "Select an active project by ID and return its cuts.",
-            vec![("project_id", prop("string", "Project ID to select."))],
+            "Select an active project by ID and return its compact cut summaries.",
+            vec![
+                ("project_id", prop("string", "Project ID to select.")),
+                ("include_cuts", prop("boolean", "Include compact cut summaries (default true; set false to omit).")),
+            ],
             &["project_id"],
         ),
         tool_def(
@@ -4358,7 +5208,9 @@ pub fn tools_manifest() -> JsonValue {
             "Get or update project details (name, work_title, comment, script, script_history, previz_history, render size/FPS). Omit update fields to read; pass fields to fetch only selected keys.",
             vec![
                 ("project_id", prop("string", "Project ID (default: selected).")),
-                ("fields", prop_str_array("Keys to return: name, work_title, comment, script, script_history, previz_history, has_script, script_history_count, previz_history_count, render_width, render_height, render_fps, default_width, default_height, default_fps, created_at, updated_at.")),
+                ("fields", prop_str_enum_array(PROJECT_DETAILS_FIELDS, "Keys to return (rejects unknown keys).")),
+                ("expected_revision", prop("integer", "Preferred optimistic concurrency check; rejects with conflict if project revision changed.")),
+                ("expected_updated_at", prop("string", "Legacy timestamp concurrency check (ISO-8601 UTC or Unix seconds).")),
                 ("name", prop("string", "New project name.")),
                 ("work_title", prop("string", "Work title.")),
                 ("comment", prop("string", "Project comment (Markdown).")),
@@ -4407,8 +5259,26 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "list_cuts",
-            "List cuts in a project ordered by cut number.",
-            vec![("project_id", prop("string", "Project ID (defaults to selected project)."))],
+            "List compact cut summaries ordered by cut number (excludes settings/long text). Supports scene/adoption/range/revision-diff filtering and selective fields.",
+            vec![
+                ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("scene_number", prop("string", "Filter by exact stored scene_number (e.g. '01', without UI 'S' prefix).")),
+                ("adopted", prop("boolean", "Filter by adopted status.")),
+                ("start_cut", prop("integer", "Minimum cut number (inclusive).")),
+                ("end_cut", prop("integer", "Maximum cut number (inclusive).")),
+                ("cut_numbers", {
+                    let mut it = JsonValue::obj();
+                    it.insert("type".into(), JsonValue::Str("integer".into()));
+                    let mut a = JsonValue::obj();
+                    a.insert("type".into(), JsonValue::Str("array".into()));
+                    a.insert("items".into(), JsonValue::from_obj(it));
+                    a.insert("description".into(), JsonValue::Str("Filter to specific cut numbers.".into()));
+                    JsonValue::from_obj(a)
+                }),
+                ("since_revision", prop("integer", "Preferred diff cursor: return only cuts with revision > since_revision.")),
+                ("since_updated_at", prop("string", "Return only cuts updated after this ISO-8601 UTC string (invalid values return error).")),
+                ("fields", prop_str_enum_array(LIST_CUTS_FIELDS, "Keys to return per cut (rejects unknown keys).")),
+            ],
             &[],
         ),
         tool_def(
@@ -4418,6 +5288,9 @@ pub fn tools_manifest() -> JsonValue {
                 ("project_id", prop("string", "Project ID (defaults to selected project).")),
                 ("number", prop("integer", "Cut number (defaults to max + 1).")),
                 ("name", prop("string", "Cut display name.")),
+                ("scene_number", prop("string", "Optional stored scene_number (e.g. '01').")),
+                ("scene_name", prop("string", "Optional scene name.")),
+                ("adopted", prop("boolean", "Include in sequence renders (default true).")),
                 ("select", prop("boolean", "Select the newly created cut (default true).")),
             ],
             &[],
@@ -4434,11 +5307,13 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "update_cut",
-            "Update a cut's number and/or name.",
+            "Legacy compat: update a cut's number and/or name (prefer cut_details for new clients).",
             vec![
                 ("project_id", prop("string", "Project ID (defaults to selected project).")),
                 ("cut_id", prop("string", "Cut ID (defaults to selected cut).")),
                 ("cut_number", prop("integer", "Existing cut number if cut_id is omitted.")),
+                ("expected_revision", prop("integer", "Optimistic concurrency check; rejects with conflict if cut revision changed.")),
+                ("expected_updated_at", prop("string", "Legacy timestamp concurrency check.")),
                 ("number", prop("integer", "New cut number.")),
                 ("name", prop("string", "New cut name.")),
             ],
@@ -4446,20 +5321,48 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "cut_details",
-            "Get or update cut details. Omit update fields to read; pass fields to return only selected keys.",
+            "Get or update cut details. Single-cut mode reads/writes; batch selectors (cut_numbers/cut_ids/filter_scene) are strictly read-only. Pass fields to minimize payload.",
             vec![
                 ("project_id", prop("string", "Project ID (default: selected).")),
                 ("cut_id", prop("string", "Cut ID (default: selected).")),
                 ("cut_number", prop("integer", "Cut number (alternative to cut_id).")),
-                ("fields", prop_str_array("Keys to return: number, name, scene_number, scene_name, script, dialogue, sound_effects, sfx_files, revision_history, review_notes, comment, adopted, created_at, updated_at.")),
+                ("cut_numbers", {
+                    let mut it = JsonValue::obj();
+                    it.insert("type".into(), JsonValue::Str("integer".into()));
+                    let mut a = JsonValue::obj();
+                    a.insert("type".into(), JsonValue::Str("array".into()));
+                    a.insert("items".into(), JsonValue::from_obj(it));
+                    a.insert("description".into(), JsonValue::Str("Batch read-only: return details for these cut numbers.".into()));
+                    JsonValue::from_obj(a)
+                }),
+                ("cut_ids", prop_str_array("Batch read-only: return details for these cut IDs.")),
+                ("filter_scene", prop("string", "Batch read-only: exact stored scene_number (e.g. '01', without UI 'S' prefix).")),
+                ("fields", prop_str_enum_array(CUT_DETAILS_FIELDS, "Keys to return (rejects unknown keys; active_take_id/settings are in list_cuts).")),
+                ("expected_revision", prop("integer", "Preferred optimistic concurrency check; rejects with conflict if cut revision changed.")),
+                ("expected_updated_at", prop("string", "Legacy timestamp concurrency check (ISO-8601 UTC or Unix seconds).")),
                 ("number", prop("integer", "New cut number.")),
                 ("name", prop("string", "New cut name.")),
-                ("scene_number", prop("string", "Scene number.")),
+                ("scene_number", prop("string", "Stored scene number (e.g. '01').")),
                 ("scene_name", prop("string", "Scene name.")),
                 ("script", prop("string", "Script text.")),
                 ("dialogue", {
+                    let mut ip = JsonValue::obj();
+                    ip.insert("id".into(), prop("string", "Optional unique dialogue ID within this cut."));
+                    ip.insert("speaker".into(), prop("string", "Speaker name."));
+                    ip.insert("text".into(), prop("string", "Spoken line text."));
+                    ip.insert("acting".into(), prop("string", "Acting/stage direction."));
+                    ip.insert("timecode".into(), prop("string", "Optional script timecode label (e.g. '00:12+04')."));
+                    ip.insert("start_sec".into(), prop("number", "Cut-relative start time in seconds (>= 0, inclusive)."));
+                    ip.insert("end_sec".into(), prop("number", "Cut-relative end time in seconds (>= start_sec, inclusive)."));
+                    ip.insert("emotion_tags".into(), prop_str_array("Emotion tags."));
+                    ip.insert("style_tags".into(), prop_str_array("Style tags."));
+                    let mut item = JsonValue::obj();
+                    item.insert("type".into(), JsonValue::Str("object".into()));
+                    item.insert("properties".into(), JsonValue::from_obj(ip));
                     let mut m = JsonValue::obj();
-                    m.insert("description".into(), JsonValue::Str("Dialogue entries [{speaker, text, emotion_tags, style_tags}] or JSON/plain string.".into()));
+                    m.insert("type".into(), JsonValue::Str("array".into()));
+                    m.insert("items".into(), JsonValue::from_obj(item));
+                    m.insert("description".into(), JsonValue::Str("Structured dialogue array (unique id, 0 <= start_sec <= end_sec). Plain string also accepted.".into()));
                     JsonValue::from_obj(m)
                 }),
                 ("sound_effects", prop("string", "Sound effects and their prompts (Markdown).")),
@@ -4501,6 +5404,8 @@ pub fn tools_manifest() -> JsonValue {
                 ("project_id", prop("string", "Project ID (defaults to selected project).")),
                 ("cut_id", prop("string", "Cut ID (defaults to selected cut).")),
                 ("cut_number", prop("integer", "Cut number (alternative to cut_id).")),
+                ("expected_revision", prop("integer", "Preferred optimistic concurrency check; rejects with conflict if cut revision changed.")),
+                ("expected_updated_at", prop("string", "Legacy timestamp concurrency check.")),
                 ("width", prop("integer", "Video width in pixels (multiple of 32, 256..1920).")),
                 ("height", prop("integer", "Video height in pixels (multiple of 32, 256..1920).")),
                 ("duration_mode", prop_enum(&["frames", "seconds"], "Specify duration by frames or seconds.")),
@@ -4520,6 +5425,28 @@ pub fn tools_manifest() -> JsonValue {
                 ("audio_mode", prop_enum(&["auto", "dialogue", "lock", "silence"], "Audio generation/conditioning mode.")),
                 ("param_mode", prop_enum(&["auto", "manual"], "Automatic profile mode or manual detailed parameters.")),
                 ("priority", prop_enum(&["fastest", "speed", "balanced", "quality", "max_quality"], "Automatic profile when param_mode='auto'.")),
+                ("model", prop("string", "Model override in both auto and manual modes ('auto', 'ref2va', 'ref2va-w6a8', 'fl2va', 'fl2va-w6a8', or filename from list_presets.models.diffusion_files).")),
+                ("lora", prop("string", "Primary LoRA in both auto and manual modes ('auto', 'none', or filename from list_presets.models.lora_files).")),
+                ("lora_strength", prop("number", "Primary LoRA strength (default 1.0).")),
+                ("lora_mode", prop_enum(&["comfy", "bypass", "merge"], "Primary LoRA application mode (default comfy).")),
+                ("extra_lora", prop("string", "Additional LoRA stacked on top of auto/primary LoRA ('none' or filename from list_presets.models.lora_files).")),
+                ("extra_lora_strength", prop("number", "Additional LoRA strength (default 1.0).")),
+                ("extra_lora_mode", prop_enum(&["comfy", "bypass", "merge"], "Additional LoRA application mode (default comfy).")),
+                ("extra_loras", {
+                    let mut ip = JsonValue::obj();
+                    ip.insert("lora".into(), prop("string", "LoRA filename from list_presets.models.lora_files."));
+                    ip.insert("strength".into(), prop("number", "Strength (default 1.0)."));
+                    ip.insert("mode".into(), prop_enum(&["comfy", "bypass", "merge"], "Application mode (default comfy)."));
+                    let mut item = JsonValue::obj();
+                    item.insert("type".into(), JsonValue::Str("object".into()));
+                    item.insert("properties".into(), JsonValue::from_obj(ip));
+                    item.insert("required".into(), JsonValue::Array(vec![JsonValue::Str("lora".into())]));
+                    let mut m = JsonValue::obj();
+                    m.insert("type".into(), JsonValue::Str("array".into()));
+                    m.insert("items".into(), JsonValue::from_obj(item));
+                    m.insert("description".into(), JsonValue::Str("Optional list of additional stacked LoRAs.".into()));
+                    JsonValue::from_obj(m)
+                }),
                 ("seed_manual_from_auto", prop("boolean", "Initialize manual_params from the current auto profile before applying manual_params overrides.")),
                 ("manual_params", manual_params_schema),
             ],
@@ -4532,6 +5459,8 @@ pub fn tools_manifest() -> JsonValue {
                 ("project_id", prop("string", "Project ID (defaults to selected project).")),
                 ("cut_id", prop("string", "Cut ID (defaults to selected cut).")),
                 ("cut_number", prop("integer", "Cut number (alternative to cut_id).")),
+                ("expected_revision", prop("integer", "Preferred optimistic concurrency check; rejects with conflict if cut revision changed.")),
+                ("expected_updated_at", prop("string", "Legacy timestamp concurrency check.")),
                 ("slot", prop_enum(&["first_key", "last_key", "keys", "ref_images", "ref_videos", "audio"], "Target material slot.")),
                 ("action", prop_enum(&["set", "add", "clear", "enable", "disable", "extract_prev_cut_last", "extract_next_cut_first", "extract_from_take"], "Operation (default 'set'). 'enable'/'disable' toggles use in generation without removing.")),
                 ("file_path", prop("string", "Local file path to attach.")),
@@ -4604,6 +5533,9 @@ pub fn tools_manifest() -> JsonValue {
                 ("seed", prop("integer", "Override seed for this job.")),
                 ("cfg", prop("number", "Override CFG scale for this job.")),
                 ("priority", prop_enum(&["fastest", "speed", "balanced", "quality", "max_quality"], "Override auto priority for this job.")),
+                ("model", prop("string", "Override DiT model for this job ('auto' or filename/preset).")),
+                ("lora", prop("string", "Override primary LoRA for this job ('auto', 'none', or filename).")),
+                ("extra_lora", prop("string", "Optional extra LoRA stacked on top of primary/auto LoRA for this job.")),
                 ("prompt", prop("string", "Override prompt for this job.")),
                 ("negative_prompt", prop("string", "Override negative prompt for this job.")),
                 ("timeout_sec", prop("integer", "Max wait seconds when mode='sync' (default 1800).")),
@@ -4612,10 +5544,10 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "get_queue",
-            "Get per-GPU queue status (running jobs, waiting jobs, recent completion reports, and loaded models), or detailed logs for a specific job_id.",
+            "Get per-GPU queue status, or inspect a specific job_id (falls back to persisted takes after server restarts).",
             vec![
                 ("gpu_pci_bus", prop("string", "Filter results to a single GPU PCI bus ID.")),
-                ("job_id", prop("string", "Inspect detailed status and logs for a specific job ID.")),
+                ("job_id", prop("string", "Inspect detailed status for a specific job ID (or persisted take after restart).")),
             ],
             &[],
         ),
@@ -4631,22 +5563,27 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "list_takes",
-            "List generation history takes with full parameter settings, prompts, GPU info, material references, and download URLs.",
+            "List generation history takes. Returns compact summaries by default; pass detail='full' or fields for prompts/parameters/materials.",
             vec![
                 ("project_id", prop("string", "Project ID (defaults to selected project).")),
+                ("take_id", prop("string", "Filter to a specific take ID.")),
                 ("cut_id", prop("string", "Filter by cut ID.")),
                 ("cut_number", prop("integer", "Filter by cut number.")),
                 ("status", prop_enum(&["done", "running", "queued", "failed", "cancelled"], "Filter by take status.")),
+                ("detail", prop_enum(&["summary", "full"], "Response verbosity (default 'summary').")),
+                ("fields", prop_str_enum_array(LIST_TAKES_FIELDS, "Select specific keys per take (rejects unknown keys).")),
                 ("limit", prop("integer", "Maximum items to return (default 50, max 200).")),
             ],
             &[],
         ),
         tool_def(
             "select_take",
-            "Select or adopt a take from history on its cut (keeping current GPU selection). By default only adopts the take for sequence rendering without overwriting the cut's saved settings; set restore_settings=true to explicitly overwrite cut settings and materials with the take's historical values.",
+            "Select or adopt a take from history on its cut (keeping current GPU selection). Bumps cut revision when active_take_id or settings change.",
             vec![
                 ("project_id", prop("string", "Project ID (defaults to selected project).")),
                 ("take_id", prop("string", "Take ID to select.")),
+                ("expected_revision", prop("integer", "Optional optimistic concurrency check against the cut's revision.")),
+                ("expected_updated_at", prop("string", "Legacy timestamp concurrency check.")),
                 ("adopt", prop("boolean", "Adopt this take as the cut's active take for sequence rendering when status='done' (default true).")),
                 ("restore_settings", prop("boolean", "Overwrite the cut's saved generation settings and materials with this take's historical parameters (default false).")),
             ],
@@ -4680,9 +5617,20 @@ pub fn tools_manifest() -> JsonValue {
             "Inspect or edit sequence rendering plan: per-cut start/end trim and pad/crop fit_mode, plus external video inserts (opening, after_cut, ending).",
             vec![
                 ("project_id", prop("string", "Project ID (default: selected).")),
+                ("expected_revision", prop("integer", "Preferred optimistic concurrency check for mutations.")),
+                ("expected_updated_at", prop("string", "Legacy timestamp concurrency check for mutations.")),
                 ("action", prop_enum(&["get", "set_cut", "add_insert", "update_insert", "remove_insert"], "Operation (default: get).")),
-                ("cut_id", prop("string", "Target cut ID for set_cut.")),
-                ("cut_number", prop("integer", "Target cut number for set_cut.")),
+                ("cut_id", prop("string", "Target cut ID (filters cuts on get; target for set_cut).")),
+                ("cut_number", prop("integer", "Target cut number (filters cuts on get; target for set_cut).")),
+                ("cut_numbers", {
+                    let mut it = JsonValue::obj();
+                    it.insert("type".into(), JsonValue::Str("integer".into()));
+                    let mut a = JsonValue::obj();
+                    a.insert("type".into(), JsonValue::Str("array".into()));
+                    a.insert("items".into(), JsonValue::from_obj(it));
+                    a.insert("description".into(), JsonValue::Str("Filter to specific cut numbers on action='get'.".into()));
+                    JsonValue::from_obj(a)
+                }),
                 ("clear", prop("boolean", "For set_cut: reset trim and fit_mode to default.")),
                 ("insert_id", prop("string", "Insert clip ID for update_insert / remove_insert.")),
                 ("file_path", prop("string", "Local video file path to upload for add_insert / update_insert.")),
@@ -5026,5 +5974,128 @@ mod tests {
         assert!(md.contains("導入のテンポを改善"));
         assert!(md.contains("カメラ寄りを2秒短縮"));
         assert!(md.contains("キャラの手が崩れたため取り直し"));
+    }
+
+    #[test]
+    fn mcp_token_efficiency_no_dup_iso_parse_dialogue_and_conflict() {
+        // 1. tool_result must NOT duplicate payload into structuredContent
+        let mut payload = JsonValue::obj();
+        payload.insert("ok".into(), JsonValue::Bool(true));
+        let res = tool_result(JsonValue::from_obj(payload), false);
+        assert!(res.get("structuredContent").is_none());
+        assert!(res.get("content").is_some());
+
+        // 2. ISO-8601 UTC parse round-trip
+        let ts = 1_765_542_000u64;
+        let iso = format_unix_iso(ts);
+        assert_eq!(crate::store::parse_unix_iso(&iso), Some(ts));
+        assert_eq!(crate::store::parse_timestamp_value(&JsonValue::Str(iso.clone())), Some(ts));
+        assert_eq!(crate::store::parse_timestamp_value(&JsonValue::Number(ts as f64)), Some(ts));
+
+        // 3. Structured dialogue preserves id, acting, timecode, start_sec, end_sec
+        let dlg_in = json::parse_json(
+            r#"[{"id":"D001","speaker":"クエル","text":"おはよう","acting":"眠そうに目をこすりながら","timecode":"00:12+04","start_sec":12.167,"end_sec":14.5,"emotion_tags":["眠い"],"style_tags":["小声"]}]"#,
+        )
+        .unwrap();
+        let encoded = encode_dialogue_param(&dlg_in).unwrap();
+        let parsed = dialogue_json_value(&encoded);
+        let row = &parsed.as_array().unwrap()[0];
+        assert_eq!(row.get_str("id"), Some("D001"));
+        assert_eq!(row.get_str("acting"), Some("眠そうに目をこすりながら"));
+        assert_eq!(row.get_str("timecode"), Some("00:12+04"));
+        assert_eq!(row.get_f64("start_sec"), Some(12.167));
+        assert_eq!(row.get_f64("end_sec"), Some(14.5));
+
+        // 4. Optimistic concurrency check rejects mismatched expected_revision and expected_updated_at
+        let mut args_ok = JsonValue::obj();
+        args_ok.insert("expected_revision".into(), JsonValue::Number(5.0));
+        args_ok.insert("expected_updated_at".into(), JsonValue::Str(iso));
+        assert!(check_optimistic_concurrency(&JsonValue::from_obj(args_ok), "cut", "c1", 5, ts).is_ok());
+
+        let mut args_bad_rev = JsonValue::obj();
+        args_bad_rev.insert("expected_revision".into(), JsonValue::Number(4.0));
+        let err_rev = check_optimistic_concurrency(&JsonValue::from_obj(args_bad_rev), "cut", "c1", 5, ts).unwrap_err();
+        assert_eq!(err_rev.get_bool("isError"), Some(true));
+        let err_rev_txt = err_rev.get("content").unwrap().as_array().unwrap()[0].get_str("text").unwrap();
+        assert!(err_rev_txt.contains("\"conflict\""));
+        assert!(err_rev_txt.contains("\"current_revision\":5"));
+
+        let mut args_bad = JsonValue::obj();
+        args_bad.insert("expected_updated_at".into(), JsonValue::Number((ts - 1) as f64));
+        let err = check_optimistic_concurrency(&JsonValue::from_obj(args_bad), "cut", "c1", 5, ts).unwrap_err();
+        assert_eq!(err.get_bool("isError"), Some(true));
+        let err_txt = err.get("content").unwrap().as_array().unwrap()[0].get_str("text").unwrap();
+        assert!(err_txt.contains("\"conflict\""));
+
+        // 5. F08 dialogue validation: rejects duplicate id, negative start_sec, end_sec < start_sec
+        let dup_dlg = json::parse_json(r#"[{"id":"D1","speaker":"A","text":"hi"},{"id":"D1","speaker":"B","text":"yo"}]"#).unwrap();
+        assert!(encode_dialogue_param(&dup_dlg).is_err());
+        let rev_time_dlg = json::parse_json(r#"[{"id":"D1","speaker":"A","text":"hi","start_sec":8,"end_sec":3}]"#).unwrap();
+        assert!(encode_dialogue_param(&rev_time_dlg).is_err());
+        let neg_time_dlg = json::parse_json(r#"[{"speaker":"A","text":"hi","start_sec":-1}]"#).unwrap();
+        assert!(encode_dialogue_param(&neg_time_dlg).is_err());
+
+        // 6. F06 field validation rejects unknown fields with allowed_fields list
+        assert!(validate_requested_fields(&["number".into(), "revision".into()], CUT_DETAILS_FIELDS, None).is_ok());
+        let bad_f = validate_requested_fields(&["wrong_name".into()], LIST_CUTS_FIELDS, None).unwrap_err();
+        assert_eq!(bad_f.get_bool("isError"), Some(true));
+        let bad_f_txt = bad_f.get("content").unwrap().as_array().unwrap()[0].get_str("text").unwrap();
+        assert!(bad_f_txt.contains("\"unknown_fields\""));
+        assert!(bad_f_txt.contains("wrong_name"));
+    }
+
+    #[test]
+    fn auto_mode_honors_custom_model_and_stacked_extra_lora() {
+        let mut cfg = crate::config::AppConfig::load();
+        cfg.models_dir = Some(PathBuf::from("C:\\fake_models"));
+        let inv = ModelInventory {
+            models_dir: Some("C:\\fake_models".into()),
+            has_ref2va_int8: true,
+            has_ref2va_w6a8: false,
+            has_fl2va_int8: true,
+            has_fl2va_w6a8: false,
+            diffusion_files: vec!["Singularity_V2_int8_convrot.safetensors".into()],
+            lora_files: vec!["Motion_Repair_V2.safetensors".into()],
+            ref2v_turbo_4step: Some("C:\\fake_models\\loras\\minimax_h3_ref2v_turbo_4step.safetensors".into()),
+            ref2v_turbo_8step: None,
+            fl2v_turbo_4step: None,
+            fl2v_turbo_8step: None,
+        };
+        let tmp_dir = std::env::temp_dir().join(format!("h3_auto_model_test_{}", now_unix_secs()));
+        let store = ProjectStore::new(&tmp_dir).unwrap();
+        let proj = store.create_project("AutoModelTest", 1280, 704, 24).unwrap();
+        let mut mp = JsonValue::obj();
+        mp.insert("model".into(), JsonValue::Str("Singularity_V2_int8_convrot.safetensors".into()));
+        mp.insert("lora".into(), JsonValue::Str("auto".into()));
+        mp.insert("extra_lora".into(), JsonValue::Str("Motion_Repair_V2.safetensors".into()));
+        mp.insert("extra_lora_strength".into(), JsonValue::Number(0.8));
+        let mut take = build_take_from_body(&JsonValue::from_obj(JsonValue::obj()), &proj.cuts[0]);
+        take.param_mode = "auto".into();
+        take.priority = "balanced".into();
+        take.manual_params = JsonValue::from_obj(mp);
+
+        let plan = resolve_generation_plan(
+            &cfg,
+            &inv,
+            &proj,
+            &store,
+            &take,
+            Path::new("prompt.txt"),
+            Path::new("out"),
+            Path::new("cancel"),
+            false,
+        )
+        .unwrap();
+        assert!(plan.model.ends_with("Singularity_V2_int8_convrot.safetensors"));
+        let lora_args: Vec<&String> = plan
+            .args
+            .windows(2)
+            .filter(|w| w[0] == "--lora")
+            .map(|w| &w[1])
+            .collect();
+        assert_eq!(lora_args.len(), 2, "Expected auto Turbo LoRA + stacked extra_lora: {:?}", lora_args);
+        assert!(lora_args[0].contains("ref2v_turbo_4step"));
+        assert!(lora_args[1].contains("Motion_Repair_V2.safetensors:0.80"));
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

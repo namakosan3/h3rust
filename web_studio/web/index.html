@@ -367,6 +367,62 @@
           <button type="button" class="seg-btn" data-pmode="manual" data-i18n="pmode_manual">マニュアル詳細設定</button>
         </div>
 
+        <!-- Shared Model & LoRA Selection (Auto & Manual) -->
+        <div class="model-lora-shared-box">
+          <div class="grid-3">
+            <div class="field">
+              <label for="mModel" data-i18n="m_model">モデル</label>
+              <div class="input-with-btn">
+                <select id="mModel">
+                  <option value="auto" data-i18n="m_auto">自動選択</option>
+                  <option value="ref2va">ref2va (INT8)</option>
+                  <option value="ref2va-w6a8">ref2va-w6a8 (W6A8)</option>
+                  <option value="fl2va">fl2va (INT8)</option>
+                  <option value="fl2va-w6a8">fl2va-w6a8 (W6A8)</option>
+                </select>
+                <button type="button" id="btnRefreshModels" class="btn btn-xs" data-i18n-title="m_refresh_models_title" title="モデル・LoRAフォルダを再スキャン">↻</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="mLora" data-i18n="m_lora_main">メイン LoRA</label>
+              <select id="mLora">
+                <option value="auto" data-i18n="m_auto">自動選択</option>
+                <option value="none" data-i18n="m_none">なし</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="mLoraStrength" data-i18n="m_lora_strength">LoRA 強度 / 方式</label>
+              <div class="row-2">
+                <input id="mLoraStrength" type="number" step="0.1" value="1.0" />
+                <select id="mLoraMode">
+                  <option value="comfy">comfy</option>
+                  <option value="bypass">bypass</option>
+                  <option value="merge">merge</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div class="grid-3 extra-lora-row">
+            <div class="field span-2">
+              <label for="mExtraLora" data-i18n="m_extra_lora">追加 LoRA（Turbo 併用可）</label>
+              <select id="mExtraLora">
+                <option value="none" data-i18n="m_none">なし</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="mExtraLoraStrength" data-i18n="m_extra_lora_strength">追加 LoRA 強度 / 方式</label>
+              <div class="row-2">
+                <input id="mExtraLoraStrength" type="number" step="0.1" value="1.0" />
+                <select id="mExtraLoraMode">
+                  <option value="comfy">comfy</option>
+                  <option value="bypass">bypass</option>
+                  <option value="merge">merge</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div id="autoModePanel" class="mode-panel">
           <div class="priority-cards">
             <label class="prio-card">
@@ -408,36 +464,6 @@
         </div>
 
         <div id="manualModePanel" class="mode-panel hidden">
-          <div class="grid-3">
-            <div class="field">
-              <label for="mModel" data-i18n="m_model">モデル</label>
-              <select id="mModel">
-                <option value="auto" data-i18n="m_auto">自動選択</option>
-                <option value="ref2va">ref2va (INT8)</option>
-                <option value="ref2va-w6a8">ref2va-w6a8 (W6A8)</option>
-                <option value="fl2va">fl2va (INT8)</option>
-                <option value="fl2va-w6a8">fl2va-w6a8 (W6A8)</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="mLora">LoRA</label>
-              <select id="mLora">
-                <option value="auto" data-i18n="m_auto">自動選択</option>
-                <option value="none" data-i18n="m_none">なし</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="mLoraStrength" data-i18n="m_lora_strength">LoRA 強度 / 方式</label>
-              <div class="row-2">
-                <input id="mLoraStrength" type="number" step="0.1" value="1.0" />
-                <select id="mLoraMode">
-                  <option value="comfy">comfy</option>
-                  <option value="bypass">bypass</option>
-                  <option value="merge">merge</option>
-                </select>
-              </div>
-            </div>
-          </div>
           <div class="grid-3">
             <div class="field">
               <label for="mPreset" data-i18n="m_preset">ステップ / プリセット</label>

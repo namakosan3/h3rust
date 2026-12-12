@@ -642,6 +642,29 @@ input:focus, select:focus, textarea:focus {
   font-size: 11.5px;
 }
 
+.model-lora-shared-box {
+  background: rgba(18, 22, 32, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px 4px;
+  margin-bottom: 10px;
+}
+.model-lora-shared-box .input-with-btn select {
+  flex: 1;
+  min-width: 0;
+}
+.model-lora-shared-box .extra-lora-row {
+  margin-top: 2px;
+}
+.model-lora-shared-box .span-2 {
+  grid-column: span 2;
+}
+@media (max-width: 720px) {
+  .model-lora-shared-box .span-2 {
+    grid-column: auto;
+  }
+}
+
 .priority-cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 7px; }
 @media (max-width: 1180px) { .priority-cards { grid-template-columns: repeat(3, 1fr); } }
 @media (max-width: 720px) { .priority-cards { grid-template-columns: repeat(2, 1fr); } }
