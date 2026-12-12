@@ -35,7 +35,7 @@ Standard workflow:\n\
 1. Runtime: call list_gpus and configure_runtime to choose gpu_pci_bus, keep_model, and optional rdna4_fast_mode (AMD RDNA4 GPUs). \
 To add or manage remote Studio virtual queues, call list_virtual_queues, register_virtual_queue, or remove_virtual_queue. \
 To verify prompt enhancement availability, call get_enhancer_status.\n\
-2. Project & Cut: call list_projects / create_project / select_project, then list_cuts / create_cut / select_cut / update_cut / delete_cut.\n\
+2. Project & Cut: call list_projects / create_project / select_project / project_details (including script, script_history, previz_history, render size/FPS) / project_review_summary (unified review notes & revision histories), then list_cuts / create_cut / select_cut / update_cut / cut_details (including review_notes) / delete_cut.\n\
 3. Settings & Materials: call list_presets if needed, then configure_cut (resolution, duration, prompts, auto_enhance, auto/manual parameters) \
 and set_cut_materials (first_key including extract_prev_cut_last, last_key including extract_next_cut_first, keys for arbitrary 0-based frame_idx keyframes matching ComfyUI MiniMaxH3AddGuide, ref_images, ref_videos, audio).\n\
 4. Generation & Queue: call generate_video with mode='queue' (enqueues to the target GPU's FIFO queue) or mode='sync' (waits for completion with progress updates). \
@@ -45,7 +45,9 @@ When keep_model=true, the model stays loaded until you explicitly set keep_model
 A GPU cannot be unloaded while it has running or queued jobs; cancel that GPU's queue first.\n\
 6. History & Downloads: call list_takes to inspect parameters and outputs, select_take to adopt a take for sequence rendering (pass restore_settings=true only when you explicitly want to overwrite the cut's saved settings with the take's historical parameters; GPU selection is preserved), \
 delete_takes to remove non-protected takes, and download_media to save videos, keyframes, reference images/videos, audio, or sequence renders to a local path or get HTTP download URLs.\n\
-7. Sequence Rendering: call render_sequence with start_cut and end_cut to concatenate adopted cuts (missing cut numbers are skipped; linked cuts are auto-trimmed), \
+7. Sequence Editing & Rendering: configure project output size/FPS via project_details (also sets cut defaults), \
+edit per-cut start/end trims, pad/crop fit_mode, and external opening/interlude/ending videos via sequence_edit, \
+then call render_sequence with start_cut and end_cut to concatenate adopted cuts and enabled inserts into one video, \
 and list_renders / download_media / delete_render to manage results.";
 
 #[derive(Debug, Clone)]
@@ -438,6 +440,7 @@ fn dispatch_tool(state: &AppState, sid: Option<&str>, name: &str, args: &JsonVal
         "create_project" => tool_create_project(state, sid, args),
         "select_project" => tool_select_project(state, sid, args),
         "project_details" => tool_project_details(state, sid, args),
+        "project_review_summary" => tool_project_review_summary(state, sid, args),
         "backup_project" => tool_backup_project(state, sid, args),
         "delete_project" => tool_delete_project(state, sid, args),
         "list_cuts" => tool_list_cuts(state, sid, args),
@@ -457,6 +460,7 @@ fn dispatch_tool(state: &AppState, sid: Option<&str>, name: &str, args: &JsonVal
         "select_take" => tool_select_take(state, sid, args),
         "delete_takes" => tool_delete_takes(state, sid, args),
         "download_media" => tool_download_media(state, sid, args),
+        "sequence_edit" => tool_sequence_edit(state, sid, args),
         "render_sequence" => tool_render_sequence(state, sid, args),
         "list_renders" => tool_list_renders(state, sid, args),
         "delete_render" => tool_delete_render(state, sid, args),
@@ -1530,6 +1534,7 @@ fn tool_list_cuts(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Json
         obj.remove("sound_effects");
         obj.remove("sfx_files");
         obj.remove("revision_history");
+        obj.remove("review_notes");
         obj.remove("comment");
         let done_count = proj
             .takes
@@ -1699,10 +1704,47 @@ fn extract_requested_fields(args: &JsonValue) -> Option<Vec<String>> {
 }
 
 fn project_detail_value(proj: &ProjectData, key: &str) -> Option<JsonValue> {
+    let map_hist = |list: &[crate::store::HistoryEntry]| -> JsonValue {
+        JsonValue::Array(
+            list.iter()
+                .map(|e| {
+                    let mut em = JsonValue::obj();
+                    em.insert("id".into(), JsonValue::Str(e.id.clone()));
+                    em.insert("created_at".into(), JsonValue::Str(format_unix_iso(e.created_at)));
+                    em.insert("content".into(), JsonValue::Str(e.content.clone()));
+                    JsonValue::from_obj(em)
+                })
+                .collect(),
+        )
+    };
     match key {
         "name" => Some(JsonValue::Str(proj.name.clone())),
         "work_title" => Some(JsonValue::Str(proj.work_title.clone())),
         "comment" => Some(JsonValue::Str(proj.comment.clone())),
+        "script" => Some(JsonValue::Str(proj.script.clone())),
+        "script_history" => Some(map_hist(&proj.script_history)),
+        "previz_history" => Some(map_hist(&proj.previz_history)),
+        "has_script" => Some(JsonValue::Bool(!proj.script.trim().is_empty())),
+        "script_history_count" => Some(JsonValue::Number(proj.script_history.len() as f64)),
+        "previz_history_count" => Some(JsonValue::Number(proj.previz_history.len() as f64)),
+        "render_width" => Some(
+            proj.render_width
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        ),
+        "render_height" => Some(
+            proj.render_height
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        ),
+        "render_fps" => Some(
+            proj.render_fps
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        ),
+        "default_width" => Some(JsonValue::Number(proj.default_width as f64)),
+        "default_height" => Some(JsonValue::Number(proj.default_height as f64)),
+        "default_fps" => Some(JsonValue::Number(proj.default_fps as f64)),
         "created_at" => Some(JsonValue::Str(format_unix_iso(proj.created_at))),
         "updated_at" => Some(JsonValue::Str(format_unix_iso(proj.updated_at))),
         _ => None,
@@ -1720,6 +1762,7 @@ fn cut_detail_value(cut: &CutRecord, key: &str) -> Option<JsonValue> {
         "sound_effects" => Some(JsonValue::Str(cut.sound_effects.clone())),
         "sfx_files" => Some(JsonValue::Array(cut.sfx_files.iter().map(SfxFileEntry::to_json).collect())),
         "revision_history" => Some(JsonValue::Str(cut.revision_history.clone())),
+        "review_notes" => Some(JsonValue::Str(cut.review_notes.clone())),
         "comment" => Some(JsonValue::Str(cut.comment.clone())),
         "adopted" => Some(JsonValue::Bool(cut.adopted)),
         "created_at" => Some(JsonValue::Str(format_unix_iso(cut.created_at))),
@@ -1755,6 +1798,117 @@ fn tool_project_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -
         proj.comment = cm.to_string();
         changed_keys.push("comment");
     }
+    if let Some(sc) = args.get_str("script") {
+        proj.script = sc.to_string();
+        changed_keys.push("script");
+    }
+    let now_proj = now_unix_secs();
+    if let Some(sh_v) = args.get("script_history") {
+        proj.script_history = crate::store::HistoryEntry::parse_array(sh_v);
+        changed_keys.push("script_history");
+    }
+    if let Some(add_sh) = args.get_str("append_script_history") {
+        let trimmed = add_sh.trim();
+        if !trimmed.is_empty() {
+            proj.script_history
+                .push(crate::store::HistoryEntry::new(trimmed.to_string(), now_proj));
+            if !changed_keys.contains(&"script_history") {
+                changed_keys.push("script_history");
+            }
+        }
+    }
+    if let Some(rm_id) = args.get_str("remove_script_history_id") {
+        proj.script_history.retain(|e| e.id != rm_id);
+        if !changed_keys.contains(&"script_history") {
+            changed_keys.push("script_history");
+        }
+    }
+    if let Some(ph_v) = args.get("previz_history") {
+        proj.previz_history = crate::store::HistoryEntry::parse_array(ph_v);
+        changed_keys.push("previz_history");
+    }
+    if let Some(add_ph) = args.get_str("append_previz_history") {
+        let trimmed = add_ph.trim();
+        if !trimmed.is_empty() {
+            proj.previz_history
+                .push(crate::store::HistoryEntry::new(trimmed.to_string(), now_proj));
+            if !changed_keys.contains(&"previz_history") {
+                changed_keys.push("previz_history");
+            }
+        }
+    }
+    if let Some(rm_id) = args.get_str("remove_previz_history_id") {
+        proj.previz_history.retain(|e| e.id != rm_id);
+        if !changed_keys.contains(&"previz_history") {
+            changed_keys.push("previz_history");
+        }
+    }
+    let has_explicit_dw = args.get_u64("default_width").is_some();
+    let has_explicit_dh = args.get_u64("default_height").is_some();
+    let has_explicit_df = args.get_u64("default_fps").is_some();
+    if let Some(v) = args.get("render_width") {
+        if v.is_null() {
+            proj.render_width = None;
+            changed_keys.push("render_width");
+        } else if let Some(w) = v.as_u64() {
+            if w < 64 || w > 3840 {
+                return tool_err("render_width must be between 64 and 3840");
+            }
+            let rw = crate::store::normalize_render_dim(w as usize);
+            proj.render_width = Some(rw);
+            changed_keys.push("render_width");
+            if !has_explicit_dw {
+                proj.default_width = crate::store::align_cut_default_dim(rw);
+                changed_keys.push("default_width");
+            }
+        }
+    }
+    if let Some(v) = args.get("render_height") {
+        if v.is_null() {
+            proj.render_height = None;
+            changed_keys.push("render_height");
+        } else if let Some(h) = v.as_u64() {
+            if h < 64 || h > 3840 {
+                return tool_err("render_height must be between 64 and 3840");
+            }
+            let rh = crate::store::normalize_render_dim(h as usize);
+            proj.render_height = Some(rh);
+            changed_keys.push("render_height");
+            if !has_explicit_dh {
+                proj.default_height = crate::store::align_cut_default_dim(rh);
+                changed_keys.push("default_height");
+            }
+        }
+    }
+    if let Some(v) = args.get("render_fps") {
+        if v.is_null() {
+            proj.render_fps = None;
+            changed_keys.push("render_fps");
+        } else if let Some(f) = v.as_u64() {
+            if f < 1 || f > 120 {
+                return tool_err("render_fps must be between 1 and 120");
+            }
+            let rf = f as usize;
+            proj.render_fps = Some(rf);
+            changed_keys.push("render_fps");
+            if !has_explicit_df {
+                proj.default_fps = rf.clamp(8, 60);
+                changed_keys.push("default_fps");
+            }
+        }
+    }
+    if let Some(w) = args.get_u64("default_width") {
+        proj.default_width = crate::store::align_cut_default_dim(w as usize);
+        changed_keys.push("default_width");
+    }
+    if let Some(h) = args.get_u64("default_height") {
+        proj.default_height = crate::store::align_cut_default_dim(h as usize);
+        changed_keys.push("default_height");
+    }
+    if let Some(f) = args.get_u64("default_fps") {
+        proj.default_fps = (f as usize).clamp(8, 60);
+        changed_keys.push("default_fps");
+    }
     if !changed_keys.is_empty() {
         if let Err(e) = st.save_project(&proj) {
             return tool_err(e);
@@ -1778,13 +1932,87 @@ fn tool_project_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -
         }
         out.insert("updated_at".into(), JsonValue::Str(format_unix_iso(proj.updated_at)));
     } else {
-        for k in ["name", "work_title", "comment", "created_at", "updated_at"] {
+        for k in [
+            "name",
+            "work_title",
+            "comment",
+            "has_script",
+            "script_history_count",
+            "previz_history_count",
+            "render_width",
+            "render_height",
+            "render_fps",
+            "default_width",
+            "default_height",
+            "default_fps",
+            "created_at",
+            "updated_at",
+        ] {
             if let Some(v) = project_detail_value(&proj, k) {
                 out.insert(k.into(), v);
             }
         }
     }
     tool_result(JsonValue::from_obj(out), false)
+}
+
+fn tool_project_review_summary(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let st = state.store.lock().unwrap();
+    let proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let req_sections = args.get("sections").and_then(JsonValue::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(JsonValue::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+    });
+    let has_sec = |name: &str, default_val: bool| -> bool {
+        match &req_sections {
+            Some(list) => list.iter().any(|s| s == name),
+            None => default_val,
+        }
+    };
+    let include_script = has_sec("script", false);
+    let include_script_history = has_sec("script_history", true);
+    let include_previz_history = has_sec("previz_history", true);
+    let include_cuts = has_sec("cuts", true);
+    let only_with_entries = args.get_bool("only_with_entries").unwrap_or(true);
+    let cut_filter = args.get_str("cut_filter").unwrap_or("all");
+    let fmt = args.get_str("format").unwrap_or("json");
+
+    if fmt.eq_ignore_ascii_case("markdown") || fmt.eq_ignore_ascii_case("md") {
+        let md = crate::build_review_summary_markdown(
+            &proj,
+            include_script,
+            include_script_history,
+            include_previz_history,
+            include_cuts,
+            only_with_entries,
+            cut_filter,
+        );
+        let mut m = JsonValue::obj();
+        m.insert("project_id".into(), JsonValue::Str(proj.id.clone()));
+        m.insert("format".into(), JsonValue::Str("markdown".into()));
+        m.insert("markdown".into(), JsonValue::Str(md));
+        return tool_result(JsonValue::from_obj(m), false);
+    }
+
+    let jv = crate::build_review_summary_json(
+        &proj,
+        include_script,
+        include_script_history,
+        include_previz_history,
+        include_cuts,
+        only_with_entries,
+        cut_filter,
+    );
+    tool_result(jv, false)
 }
 
 fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
@@ -1858,6 +2086,19 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
             }
         }
     }
+    if let Some(rn) = args.get_str("review_notes") {
+        proj.cuts[idx].review_notes = rn.to_string();
+        changed_keys.push("review_notes");
+    }
+    if let Some(rn_add) = args.get_str("append_review_note") {
+        if !rn_add.trim().is_empty() {
+            proj.cuts[idx].review_notes =
+                append_revision_line(&proj.cuts[idx].review_notes, rn_add, now);
+            if !changed_keys.contains(&"review_notes") {
+                changed_keys.push("review_notes");
+            }
+        }
+    }
     if let Some(cm) = args.get_str("comment") {
         proj.cuts[idx].comment = cm.to_string();
         changed_keys.push("comment");
@@ -1913,6 +2154,7 @@ fn tool_cut_details(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Js
             "sound_effects",
             "sfx_files",
             "revision_history",
+            "review_notes",
             "comment",
             "adopted",
             "created_at",
@@ -1947,7 +2189,12 @@ fn tool_asset_prompt(state: &AppState, sid: Option<&str>, args: &JsonValue) -> J
         meta.prompt = p.to_string();
         updated = true;
     }
+    if let Some(np) = args.get_str("negative_prompt") {
+        meta.negative_prompt = np.to_string();
+        updated = true;
+    }
     let prompt_out = meta.prompt.clone();
+    let neg_out = meta.negative_prompt.clone();
     let aid_out = meta.id.clone();
     if updated {
         if let Err(e) = st.save_project(&proj) {
@@ -1957,6 +2204,7 @@ fn tool_asset_prompt(state: &AppState, sid: Option<&str>, args: &JsonValue) -> J
     let mut m = JsonValue::obj();
     m.insert("asset_id".into(), JsonValue::Str(aid_out));
     m.insert("prompt".into(), JsonValue::Str(prompt_out));
+    m.insert("negative_prompt".into(), JsonValue::Str(neg_out));
     tool_result(JsonValue::from_obj(m), false)
 }
 
@@ -1978,6 +2226,7 @@ fn tool_delete_cut(state: &AppState, sid: Option<&str>, args: &JsonValue) -> Jso
         };
         let cid = proj.cuts[idx].id.clone();
         proj.cuts.remove(idx);
+        proj.sequence_edit.cut_edits.remove(&cid);
         if proj.last_selected_cut_id.as_deref() == Some(cid.as_str()) {
             proj.last_selected_cut_id = proj.cuts.first().map(|c| c.id.clone());
         }
@@ -3447,6 +3696,314 @@ fn tool_download_media(state: &AppState, sid: Option<&str>, args: &JsonValue) ->
     tool_result(JsonValue::from_obj(m), false)
 }
 
+fn tool_sequence_edit(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
+    let pid = match resolve_project_id(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let action = args.get_str("action").unwrap_or("get").trim().to_ascii_lowercase();
+    let sess = state.mcp.get_session_clone(sid);
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(&pid) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+
+    match action.as_str() {
+        "get" => match media::build_sequence_edit_overview(&state.cfg, &st, &proj) {
+            Ok(v) => tool_result(v, false),
+            Err(e) => tool_err(e),
+        },
+        "set_cut" => {
+            let cut_idx = match resolve_cut_index(&proj, &sess, args) {
+                Ok(i) => i,
+                Err(e) => return tool_err(e),
+            };
+            let cut_id = proj.cuts[cut_idx].id.clone();
+            if args.get_bool("clear").unwrap_or(false) {
+                proj.sequence_edit.cut_edits.remove(&cut_id);
+                if let Err(e) = st.save_project(&proj) {
+                    return tool_err(e);
+                }
+                let mut m = JsonValue::obj();
+                m.insert("ok".into(), JsonValue::Bool(true));
+                m.insert("cut_id".into(), JsonValue::Str(cut_id));
+                m.insert("cut_edit".into(), JsonValue::Null);
+                return tool_result(JsonValue::from_obj(m), false);
+            }
+            let mut ce = proj
+                .sequence_edit
+                .cut_edits
+                .get(&cut_id)
+                .cloned()
+                .unwrap_or_else(|| crate::store::CutSequenceEdit {
+                    cut_id: cut_id.clone(),
+                    trim_start_sec: None,
+                    trim_end_sec: None,
+                    fit_mode: "pad".to_string(),
+                });
+            if let Some(v) = args.get("trim_start_sec") {
+                if v.is_null() {
+                    ce.trim_start_sec = None;
+                } else if let Some(sec) = v.as_f64() {
+                    if !sec.is_finite() || sec < 0.0 {
+                        return tool_err("trim_start_sec must be >= 0");
+                    }
+                    ce.trim_start_sec = Some(sec);
+                }
+            }
+            if let Some(v) = args.get("trim_end_sec") {
+                if v.is_null() {
+                    ce.trim_end_sec = None;
+                } else if let Some(sec) = v.as_f64() {
+                    if !sec.is_finite() || sec <= 0.05 {
+                        return tool_err("trim_end_sec must be > 0.05");
+                    }
+                    ce.trim_end_sec = Some(sec);
+                }
+            }
+            if let Some(fm) = args.get_str("fit_mode") {
+                if !fm.eq_ignore_ascii_case("pad") && !fm.eq_ignore_ascii_case("crop") {
+                    return tool_err("fit_mode must be 'pad' or 'crop'");
+                }
+                ce.fit_mode = crate::store::normalize_fit_mode(fm);
+            }
+            if let (Some(ts), Some(te)) = (ce.trim_start_sec, ce.trim_end_sec) {
+                if te <= ts + 0.05 {
+                    return tool_err("trim_end_sec must be greater than trim_start_sec + 0.05");
+                }
+            }
+            let out_edit = if ce.is_default() {
+                proj.sequence_edit.cut_edits.remove(&cut_id);
+                JsonValue::Null
+            } else {
+                let j = ce.to_json();
+                proj.sequence_edit.cut_edits.insert(cut_id.clone(), ce);
+                j
+            };
+            if let Err(e) = st.save_project(&proj) {
+                return tool_err(e);
+            }
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("cut_id".into(), JsonValue::Str(cut_id));
+            m.insert("cut_edit".into(), out_edit);
+            tool_result(JsonValue::from_obj(m), false)
+        }
+        "add_insert" => {
+            let ids = match ingest_material_items(&st, &mut proj, "seq_video", args) {
+                Ok(v) => v,
+                Err(e) => return tool_err(e),
+            };
+            let Some(asset_id) = ids.into_iter().next() else {
+                return tool_err("Provide file_path, asset_id, or data_base64 for the video clip");
+            };
+            let pos_raw = args.get_str("position").unwrap_or("opening");
+            let Some(position) = crate::store::normalize_insert_position(pos_raw) else {
+                return tool_err("position must be 'opening', 'after_cut', or 'ending'");
+            };
+            let (after_cut_id, after_cut_number) = if position == "after_cut" {
+                if let Some(cid) = args.get_str("after_cut_id").filter(|s| !s.trim().is_empty()) {
+                    let Some(c) = proj.cuts.iter().find(|c| c.id == cid) else {
+                        return tool_err(format!("after_cut_id not found: {}", cid));
+                    };
+                    (Some(c.id.clone()), Some(c.number))
+                } else if let Some(cn) = args.get_i64("after_cut_number") {
+                    let cn32 = cn as i32;
+                    let matched = proj.cuts.iter().find(|c| c.number == cn32).map(|c| c.id.clone());
+                    (matched, Some(cn32))
+                } else {
+                    return tool_err("after_cut_id or after_cut_number is required when position='after_cut'");
+                }
+            } else {
+                (None, None)
+            };
+            let trim_start_sec = args
+                .get("trim_start_sec")
+                .and_then(JsonValue::as_f64)
+                .filter(|x| x.is_finite() && *x >= 0.0);
+            let trim_end_sec = args
+                .get("trim_end_sec")
+                .and_then(JsonValue::as_f64)
+                .filter(|x| x.is_finite() && *x > 0.05);
+            if let (Some(ts), Some(te)) = (trim_start_sec, trim_end_sec) {
+                if te <= ts + 0.05 {
+                    return tool_err("trim_end_sec must be greater than trim_start_sec + 0.05");
+                }
+            }
+            let fit_mode = match args.get_str("fit_mode") {
+                Some(fm) if fm.eq_ignore_ascii_case("pad") || fm.eq_ignore_ascii_case("crop") => {
+                    crate::store::normalize_fit_mode(fm)
+                }
+                Some(_) => return tool_err("fit_mode must be 'pad' or 'crop'"),
+                None => "pad".to_string(),
+            };
+            let default_name = proj
+                .assets
+                .get(&asset_id)
+                .map(|a| a.orig_name.clone())
+                .unwrap_or_else(|| "insert.mp4".to_string());
+            let name = args
+                .get_str("name")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or(default_name);
+            let next_order = proj
+                .sequence_edit
+                .inserts
+                .iter()
+                .filter(|i| i.position == position)
+                .map(|i| i.order)
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or(0);
+            let clip = crate::store::SequenceInsertClip {
+                id: make_unique_id("ins"),
+                name,
+                asset_id,
+                position,
+                after_cut_id,
+                after_cut_number,
+                order: args.get_i64("order").map(|n| n as i32).unwrap_or(next_order),
+                enabled: args.get_bool("enabled").unwrap_or(true),
+                trim_start_sec,
+                trim_end_sec,
+                fit_mode,
+            };
+            let clip_json = clip.to_json();
+            proj.sequence_edit.inserts.push(clip);
+            if let Err(e) = st.save_project(&proj) {
+                return tool_err(e);
+            }
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("insert".into(), clip_json);
+            tool_result(JsonValue::from_obj(m), false)
+        }
+        "update_insert" => {
+            let Some(ins_id) = args.get_str("insert_id").filter(|s| !s.trim().is_empty()) else {
+                return tool_err("insert_id is required");
+            };
+            let new_asset_id = if args.get_str("asset_id").is_some()
+                || args.get_str("file_path").is_some()
+                || args.get_str("data_base64").is_some()
+            {
+                match ingest_material_items(&st, &mut proj, "seq_video", args) {
+                    Ok(v) => v.into_iter().next(),
+                    Err(e) => return tool_err(e),
+                }
+            } else {
+                None
+            };
+            let cuts_snapshot = proj.cuts.clone();
+            let Some(clip) = proj
+                .sequence_edit
+                .inserts
+                .iter_mut()
+                .find(|i| i.id == ins_id)
+            else {
+                return tool_err(format!("insert_id not found: {}", ins_id));
+            };
+            if let Some(aid) = new_asset_id {
+                clip.asset_id = aid;
+            }
+            if let Some(nm) = args.get_str("name") {
+                clip.name = nm.trim().to_string();
+            }
+            if let Some(pos_raw) = args.get_str("position") {
+                let Some(pos) = crate::store::normalize_insert_position(pos_raw) else {
+                    return tool_err("position must be 'opening', 'after_cut', or 'ending'");
+                };
+                clip.position = pos;
+                if clip.position != "after_cut" {
+                    clip.after_cut_id = None;
+                    clip.after_cut_number = None;
+                }
+            }
+            if clip.position == "after_cut" {
+                if let Some(cid) = args.get_str("after_cut_id").filter(|s| !s.trim().is_empty()) {
+                    let Some(c) = cuts_snapshot.iter().find(|c| c.id == cid) else {
+                        return tool_err(format!("after_cut_id not found: {}", cid));
+                    };
+                    clip.after_cut_id = Some(c.id.clone());
+                    clip.after_cut_number = Some(c.number);
+                } else if let Some(cn) = args.get_i64("after_cut_number") {
+                    let cn32 = cn as i32;
+                    clip.after_cut_number = Some(cn32);
+                    clip.after_cut_id = cuts_snapshot
+                        .iter()
+                        .find(|c| c.number == cn32)
+                        .map(|c| c.id.clone());
+                }
+            }
+            if let Some(ord) = args.get_i64("order") {
+                clip.order = ord as i32;
+            }
+            if let Some(en) = args.get_bool("enabled") {
+                clip.enabled = en;
+            }
+            if let Some(v) = args.get("trim_start_sec") {
+                if v.is_null() {
+                    clip.trim_start_sec = None;
+                } else if let Some(sec) = v.as_f64() {
+                    if !sec.is_finite() || sec < 0.0 {
+                        return tool_err("trim_start_sec must be >= 0");
+                    }
+                    clip.trim_start_sec = Some(sec);
+                }
+            }
+            if let Some(v) = args.get("trim_end_sec") {
+                if v.is_null() {
+                    clip.trim_end_sec = None;
+                } else if let Some(sec) = v.as_f64() {
+                    if !sec.is_finite() || sec <= 0.05 {
+                        return tool_err("trim_end_sec must be > 0.05");
+                    }
+                    clip.trim_end_sec = Some(sec);
+                }
+            }
+            if let (Some(ts), Some(te)) = (clip.trim_start_sec, clip.trim_end_sec) {
+                if te <= ts + 0.05 {
+                    return tool_err("trim_end_sec must be greater than trim_start_sec + 0.05");
+                }
+            }
+            if let Some(fm) = args.get_str("fit_mode") {
+                if !fm.eq_ignore_ascii_case("pad") && !fm.eq_ignore_ascii_case("crop") {
+                    return tool_err("fit_mode must be 'pad' or 'crop'");
+                }
+                clip.fit_mode = crate::store::normalize_fit_mode(fm);
+            }
+            let clip_json = clip.to_json();
+            if let Err(e) = st.save_project(&proj) {
+                return tool_err(e);
+            }
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("insert".into(), clip_json);
+            tool_result(JsonValue::from_obj(m), false)
+        }
+        "remove_insert" => {
+            let Some(ins_id) = args.get_str("insert_id").filter(|s| !s.trim().is_empty()) else {
+                return tool_err("insert_id is required");
+            };
+            let before = proj.sequence_edit.inserts.len();
+            proj.sequence_edit.inserts.retain(|i| i.id != ins_id);
+            if proj.sequence_edit.inserts.len() == before {
+                return tool_err(format!("insert_id not found: {}", ins_id));
+            }
+            if let Err(e) = st.save_project(&proj) {
+                return tool_err(e);
+            }
+            let mut m = JsonValue::obj();
+            m.insert("ok".into(), JsonValue::Bool(true));
+            m.insert("removed_insert_id".into(), JsonValue::Str(ins_id.to_string()));
+            tool_result(JsonValue::from_obj(m), false)
+        }
+        _ => tool_err("action must be one of: get, set_cut, add_insert, update_insert, remove_insert"),
+    }
+}
+
 fn tool_render_sequence(state: &AppState, sid: Option<&str>, args: &JsonValue) -> JsonValue {
     let pid = match resolve_project_id(state, sid, args) {
         Ok(p) => p,
@@ -3455,12 +4012,30 @@ fn tool_render_sequence(state: &AppState, sid: Option<&str>, args: &JsonValue) -
     let start_cut = args.get_i64("start_cut").unwrap_or(0) as i32;
     let end_cut = args.get_i64("end_cut").unwrap_or(9999) as i32;
     let name = args.get_str("name").unwrap_or("");
-    let mut out_overrides: HashMap<String, f64> = HashMap::new();
+    let mut opts = media::RenderSequenceOptions::default();
+    if let Some(inc) = args.get_bool("include_inserts") {
+        opts.include_inserts = inc;
+    }
+    if let Some(w) = args.get_u64("width") {
+        if w >= 64 {
+            opts.width_override = Some(w as usize);
+        }
+    }
+    if let Some(h) = args.get_u64("height") {
+        if h >= 64 {
+            opts.height_override = Some(h as usize);
+        }
+    }
+    if let Some(f) = args.get_u64("fps") {
+        if f >= 1 && f <= 120 {
+            opts.fps_override = Some(f as usize);
+        }
+    }
     if let Some(obj) = args.get("out_overrides").and_then(JsonValue::as_object) {
         for (k, v) in obj {
             if let Some(sec) = v.as_f64() {
                 if sec > 0.05 {
-                    out_overrides.insert(k.clone(), sec);
+                    opts.out_overrides.insert(k.clone(), sec);
                 }
             }
         }
@@ -3479,7 +4054,7 @@ fn tool_render_sequence(state: &AppState, sid: Option<&str>, args: &JsonValue) -
             start_cut,
             end_cut,
             name,
-            &out_overrides,
+            &opts,
         ) {
             Ok(r) => r,
             Err(e) => return tool_err(e),
@@ -3780,13 +4355,36 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "project_details",
-            "Get or update project details. Omit update fields to read; pass fields to return only selected keys.",
+            "Get or update project details (name, work_title, comment, script, script_history, previz_history, render size/FPS). Omit update fields to read; pass fields to fetch only selected keys.",
             vec![
                 ("project_id", prop("string", "Project ID (default: selected).")),
-                ("fields", prop_str_array("Keys to return: name, work_title, comment, created_at, updated_at.")),
+                ("fields", prop_str_array("Keys to return: name, work_title, comment, script, script_history, previz_history, has_script, script_history_count, previz_history_count, render_width, render_height, render_fps, default_width, default_height, default_fps, created_at, updated_at.")),
                 ("name", prop("string", "New project name.")),
                 ("work_title", prop("string", "Work title.")),
-                ("comment", prop("string", "Project comment.")),
+                ("comment", prop("string", "Project comment (Markdown).")),
+                ("script", prop("string", "Project script (Markdown).")),
+                ("append_script_history", prop("string", "Append one timestamped Markdown entry to script_history.")),
+                ("remove_script_history_id", prop("string", "Remove one script_history entry by id.")),
+                ("append_previz_history", prop("string", "Append one timestamped Markdown entry to previz_history.")),
+                ("remove_previz_history_id", prop("string", "Remove one previz_history entry by id.")),
+                ("render_width", prop("integer", "Sequence render width (64-3840, even; also updates cut default_width). Pass null to clear.")),
+                ("render_height", prop("integer", "Sequence render height (64-3840, even; also updates cut default_height). Pass null to clear.")),
+                ("render_fps", prop("integer", "Sequence render FPS (1-120; also updates cut default_fps). Pass null to clear.")),
+                ("default_width", prop("integer", "Cut default width override (256-1920, multiple of 32).")),
+                ("default_height", prop("integer", "Cut default height override (256-1920, multiple of 32).")),
+                ("default_fps", prop("integer", "Cut default FPS override (8-60).")),
+            ],
+            &[],
+        ),
+        tool_def(
+            "project_review_summary",
+            "Get a unified summary of project script/previz update histories and per-cut revision_history & review_notes (retake reasons) in JSON or Markdown.",
+            vec![
+                ("project_id", prop("string", "Project ID (default: selected).")),
+                ("sections", prop_str_array("Sections to include: script, script_history, previz_history, cuts (default: script_history, previz_history, cuts).")),
+                ("only_with_entries", prop("boolean", "Include only cuts that have revision_history or review_notes (default true).")),
+                ("cut_filter", prop_enum(&["all", "review_notes", "revision_history"], "Filter cuts by entry type (default all).")),
+                ("format", prop_enum(&["json", "markdown"], "Output format (default json).")),
             ],
             &[],
         ),
@@ -3853,7 +4451,7 @@ pub fn tools_manifest() -> JsonValue {
                 ("project_id", prop("string", "Project ID (default: selected).")),
                 ("cut_id", prop("string", "Cut ID (default: selected).")),
                 ("cut_number", prop("integer", "Cut number (alternative to cut_id).")),
-                ("fields", prop_str_array("Keys to return: number, name, scene_number, scene_name, script, dialogue, sound_effects, sfx_files, revision_history, comment, adopted, created_at, updated_at.")),
+                ("fields", prop_str_array("Keys to return: number, name, scene_number, scene_name, script, dialogue, sound_effects, sfx_files, revision_history, review_notes, comment, adopted, created_at, updated_at.")),
                 ("number", prop("integer", "New cut number.")),
                 ("name", prop("string", "New cut name.")),
                 ("scene_number", prop("string", "Scene number.")),
@@ -3873,6 +4471,8 @@ pub fn tools_manifest() -> JsonValue {
                 }),
                 ("revision_history", prop("string", "Replace revision history text.")),
                 ("append_revision", prop("string", "Append one timestamped line to revision_history.")),
+                ("review_notes", prop("string", "Replace review notes / retake reasons (Markdown).")),
+                ("append_review_note", prop("string", "Append one timestamped line to review_notes.")),
                 ("comment", prop("string", "Cut comment.")),
                 ("adopted", prop("boolean", "Include this cut in sequence renders (default true).")),
             ],
@@ -3979,11 +4579,12 @@ pub fn tools_manifest() -> JsonValue {
         ),
         tool_def(
             "asset_prompt",
-            "Get or set the generation prompt stored on a keyframe or reference image asset. Omit prompt to read.",
+            "Get or set prompt and negative_prompt stored on a keyframe, reference image, or SFX asset. Omit update fields to read.",
             vec![
                 ("project_id", prop("string", "Project ID (default: selected).")),
                 ("asset_id", prop("string", "Asset ID (SHA-256).")),
                 ("prompt", prop("string", "Generation prompt text (Markdown ok).")),
+                ("negative_prompt", prop("string", "Negative prompt text (Markdown ok).")),
             ],
             &["asset_id"],
         ),
@@ -4075,14 +4676,44 @@ pub fn tools_manifest() -> JsonValue {
             &["target"],
         ),
         tool_def(
+            "sequence_edit",
+            "Inspect or edit sequence rendering plan: per-cut start/end trim and pad/crop fit_mode, plus external video inserts (opening, after_cut, ending).",
+            vec![
+                ("project_id", prop("string", "Project ID (default: selected).")),
+                ("action", prop_enum(&["get", "set_cut", "add_insert", "update_insert", "remove_insert"], "Operation (default: get).")),
+                ("cut_id", prop("string", "Target cut ID for set_cut.")),
+                ("cut_number", prop("integer", "Target cut number for set_cut.")),
+                ("clear", prop("boolean", "For set_cut: reset trim and fit_mode to default.")),
+                ("insert_id", prop("string", "Insert clip ID for update_insert / remove_insert.")),
+                ("file_path", prop("string", "Local video file path to upload for add_insert / update_insert.")),
+                ("asset_id", prop("string", "Existing project video asset ID for add_insert / update_insert.")),
+                ("data_base64", prop("string", "Base64 video payload for add_insert / update_insert.")),
+                ("filename", prop("string", "Filename when using data_base64.")),
+                ("name", prop("string", "Display name for external video insert.")),
+                ("position", prop_enum(&["opening", "after_cut", "ending"], "Insert placement.")),
+                ("after_cut_id", prop("string", "Anchor cut ID when position='after_cut'.")),
+                ("after_cut_number", prop("integer", "Anchor cut number when position='after_cut'.")),
+                ("order", prop("integer", "Sort order among inserts at the same placement.")),
+                ("enabled", prop("boolean", "Include insert in sequence rendering (default true).")),
+                ("trim_start_sec", prop("number", "Clip start trim in seconds (null to clear).")),
+                ("trim_end_sec", prop("number", "Clip end trim in seconds (null to clear).")),
+                ("fit_mode", prop_enum(&["pad", "crop"], "Aspect-ratio fit mode (default pad).")),
+            ],
+            &[],
+        ),
+        tool_def(
             "render_sequence",
-            "Concatenate adopted cuts (adopted=true) using each cut's active take from start_cut through end_cut into one continuous video (missing cut numbers are skipped; linked cuts are auto-trimmed at their join point).",
+            "Concatenate adopted cuts (adopted=true) and enabled external inserts from start_cut through end_cut using project render size/FPS, saved trims, and pad/crop settings.",
             vec![
                 ("project_id", prop("string", "Project ID (defaults to selected project).")),
                 ("start_cut", prop("integer", "Starting cut number (inclusive).")),
                 ("end_cut", prop("integer", "Ending cut number (inclusive).")),
                 ("name", prop("string", "Output sequence name (optional).")),
-                ("out_overrides", prop("object", "Optional map of cut_id -> trim duration in seconds.")),
+                ("include_inserts", prop("boolean", "Include enabled external inserts (default true).")),
+                ("width", prop("integer", "Optional output width override.")),
+                ("height", prop("integer", "Optional output height override.")),
+                ("fps", prop("integer", "Optional output FPS override.")),
+                ("out_overrides", prop("object", "Optional map of cut_id -> trim end seconds.")),
                 ("save_to", prop("string", "Optional local path or directory to copy the rendered MP4 into.")),
             ],
             &["start_cut", "end_cut"],
@@ -4271,6 +4902,7 @@ mod tests {
                 size: 42,
                 created_at: 1_700_000_000,
                 prompt: "wooden door creak".into(),
+                negative_prompt: "noise".into(),
             },
         );
         p_new.cuts[0].sfx_files.push(SfxFileEntry {
@@ -4283,10 +4915,116 @@ mod tests {
         assert_eq!(round.work_title, "EP01");
         assert_eq!(round.assets["h1"].prompt, "anime girl");
         assert_eq!(round.assets["sfx1"].prompt, "wooden door creak");
+        assert_eq!(round.assets["sfx1"].negative_prompt, "noise");
         assert_eq!(round.cuts[0].sfx_files.len(), 1);
         assert_eq!(round.cuts[0].sfx_files[0].asset, "sfx1");
         assert!(!round.cuts[0].adopted);
         let kept = crate::collect_cut_referenced_asset_ids(&round);
         assert!(kept.contains("sfx1"));
+    }
+
+    #[test]
+    fn sequence_edit_roundtrip_legacy_compat_and_filters() {
+        // Legacy project.json without render_* or sequence_edit parses cleanly
+        let legacy = json::parse_json(
+            r#"{"id":"proj_leg","name":"Leg","created_at":1,"updated_at":2,"assets":{},"cuts":[{"id":"c0","number":0,"name":"Cut 0","created_at":1}]}"#,
+        )
+        .unwrap();
+        let mut proj = ProjectData::from_json(&legacy).unwrap();
+        assert_eq!(proj.render_width, None);
+        assert_eq!(proj.render_height, None);
+        assert_eq!(proj.render_fps, None);
+        assert!(proj.sequence_edit.cut_edits.is_empty());
+        assert!(proj.sequence_edit.inserts.is_empty());
+
+        // Populate render size/FPS, cut trim/crop, and opening/ending inserts
+        proj.render_width = Some(1920);
+        proj.render_height = Some(1080);
+        proj.render_fps = Some(30);
+        proj.sequence_edit.cut_edits.insert(
+            "c0".into(),
+            crate::store::CutSequenceEdit {
+                cut_id: "c0".into(),
+                trim_start_sec: Some(0.5),
+                trim_end_sec: Some(4.2),
+                fit_mode: "crop".into(),
+            },
+        );
+        proj.sequence_edit.inserts.push(crate::store::SequenceInsertClip {
+            id: "ins_op".into(),
+            name: "OP".into(),
+            asset_id: "op_hash_1".into(),
+            position: "opening".into(),
+            after_cut_id: None,
+            after_cut_number: None,
+            order: 0,
+            enabled: true,
+            trim_start_sec: Some(1.0),
+            trim_end_sec: Some(5.0),
+            fit_mode: "pad".into(),
+        });
+
+        let round = ProjectData::from_json(&proj.to_json()).unwrap();
+        assert_eq!(round.render_width, Some(1920));
+        assert_eq!(round.render_height, Some(1080));
+        assert_eq!(round.render_fps, Some(30));
+        let ce = round.sequence_edit.cut_edits.get("c0").unwrap();
+        assert_eq!(ce.trim_start_sec, Some(0.5));
+        assert_eq!(ce.trim_end_sec, Some(4.2));
+        assert_eq!(ce.fit_mode, "crop");
+        assert_eq!(round.sequence_edit.inserts.len(), 1);
+        assert_eq!(round.sequence_edit.inserts[0].asset_id, "op_hash_1");
+        assert_eq!(round.sequence_edit.inserts[0].position, "opening");
+
+        // Backup asset filter must protect external sequence inserts
+        let kept = crate::collect_cut_referenced_asset_ids(&round);
+        assert!(kept.contains("op_hash_1"));
+
+        // FFmpeg video filter generation for pad vs crop
+        let f_pad = media::build_segment_video_filter(0, 0.5, 4.2, true, "pad", 1920, 1080, 30);
+        assert!(f_pad.contains("trim=start=0.5000:end=4.2000,setpts=PTS-STARTPTS,"));
+        assert!(f_pad.contains("force_original_aspect_ratio=decrease,pad=1920:1080"));
+        assert!(f_pad.contains("setsar=1,fps=30,format=yuv420p[v0]"));
+
+        let f_crop = media::build_segment_video_filter(1, 0.0, 5.0, false, "crop", 1280, 720, 24);
+        assert!(!f_crop.contains("trim="));
+        assert!(f_crop.contains("force_original_aspect_ratio=increase,crop=1280:720"));
+        assert!(f_crop.contains("setsar=1,fps=24,format=yuv420p[v1]"));
+    }
+
+    #[test]
+    fn review_notes_and_project_histories_roundtrip_and_summary() {
+        let legacy = json::parse_json(
+            r#"{"id":"p_old","name":"Old","created_at":1,"updated_at":2,"assets":{},"cuts":[{"id":"c0","number":0,"name":"Cut 0","created_at":1}]}"#,
+        )
+        .unwrap();
+        let mut proj = ProjectData::from_json(&legacy).unwrap();
+        assert_eq!(proj.script, "");
+        assert!(proj.script_history.is_empty());
+        assert!(proj.previz_history.is_empty());
+        assert_eq!(proj.cuts[0].review_notes, "");
+
+        proj.script = "# 第1話 脚本\n\n朝のキッチン。".into();
+        proj.script_history
+            .push(crate::store::HistoryEntry::new("導入のテンポを改善".into(), 1700000100));
+        proj.previz_history
+            .push(crate::store::HistoryEntry::new("カメラ寄りを2秒短縮".into(), 1700000200));
+        proj.cuts[0].revision_history = "- [2026-12-12 10:00:00Z] 構図修正".into();
+        proj.cuts[0].review_notes = "- [2026-12-12 10:05:00Z] キャラの手が崩れたため取り直し".into();
+
+        let round = ProjectData::from_json(&proj.to_json()).unwrap();
+        assert_eq!(round.script, proj.script);
+        assert_eq!(round.script_history.len(), 1);
+        assert_eq!(round.previz_history.len(), 1);
+        assert_eq!(round.cuts[0].review_notes, proj.cuts[0].review_notes);
+
+        let summary_json = crate::build_review_summary_json(&round, false, true, true, true, true, "all");
+        assert!(summary_json.get("script").is_none());
+        assert_eq!(summary_json.get("cuts").and_then(JsonValue::as_array).unwrap().len(), 1);
+        let md = crate::build_review_summary_markdown(&round, true, true, true, true, true, "all");
+        assert!(md.contains("プロジェクト脚本"));
+        assert!(md.contains("導入のテンポを改善"));
+        assert!(md.contains("カメラ寄りを2秒短縮"));
+        assert!(md.contains("キャラの手が崩れたため取り直し"));
     }
 }

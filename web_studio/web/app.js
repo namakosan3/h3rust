@@ -655,7 +655,13 @@ function renderGpuSelect(gpus) {
   for (const g of gpus) {
     const opt = document.createElement("option");
     opt.value = g.pci_bus;
-    if (g.is_remote) {
+    const isOffline = g.online === false;
+    if (isOffline) {
+      opt.disabled = true;
+      opt.textContent = t("gpu_remote_offline_fmt", {
+        node: g.remote_node_name || g.remote_node_id || g.name || "Remote",
+      });
+    } else if (g.is_remote) {
       opt.textContent = t("gpu_remote_opt_fmt", {
         node: g.remote_node_name || g.remote_node_id || "Remote",
         bus: g.remote_pci_bus || g.pci_bus,
@@ -672,14 +678,18 @@ function renderGpuSelect(gpus) {
       });
     }
     sel.appendChild(opt);
-    if (!defaultBus && !g.is_remote && (g.util_pct === 0 || g.util_pct === null) && g.free_gib >= 14.0) {
+    if (!defaultBus && !isOffline && !g.is_remote && (g.util_pct === 0 || g.util_pct === null) && g.free_gib >= 14.0) {
       defaultBus = g.pci_bus;
     }
   }
-  if (prev && [...sel.options].some((o) => o.value === prev)) {
+  const prevOpt = prev ? [...sel.options].find((o) => o.value === prev && !o.disabled) : null;
+  if (prevOpt) {
     sel.value = prev;
   } else if (defaultBus) {
     sel.value = defaultBus;
+  } else {
+    const firstOnline = [...sel.options].find((o) => !o.disabled);
+    if (firstOnline) sel.value = firstOnline.value;
   }
   syncRdna4FastForSelectedGpu();
 }
@@ -784,6 +794,9 @@ function renderCuts() {
       : "";
     const sceneText = [c.scene_number ? `S${c.scene_number}` : "", c.scene_name || ""].filter(Boolean).join(" ");
     const sceneBadge = sceneText ? `<span class="scene-badge">${escapeHtml(sceneText)}</span>` : "";
+    const reviewBadge = (c.review_notes || "").trim()
+      ? `<span class="review-badge" title="指摘事項（取り直し理由）あり">⚠ 指摘</span>`
+      : "";
     div.innerHTML = `
       <div class="cut-item-top">
         <div class="cut-title-wrap">
@@ -792,7 +805,7 @@ function renderCuts() {
             <span>${escapeHtml(t("cut_adopt_label"))}</span>
           </label>
           <span class="cut-num-badge">#${c.number}</span>
-          <strong>${escapeHtml(c.name || "Cut " + c.number)}</strong>${sceneBadge}
+          <strong>${escapeHtml(c.name || "Cut " + c.number)}</strong>${sceneBadge}${reviewBadge}
         </div>
         <div class="cut-actions">
           <button class="btn btn-xs" data-act="details">${escapeHtml(t("cut_details_btn"))}</button>
@@ -1314,7 +1327,38 @@ function selectCut(c, opts = {}) {
   }
 }
 
+function updateSeqRenderMetaBar() {
+  const bar = $("seqRenderMetaBar");
+  if (!bar) return;
+  if (!state.project) {
+    bar.textContent = "";
+    return;
+  }
+  const p = state.project;
+  const rw = p.render_width;
+  const rh = p.render_height;
+  const rf = p.render_fps;
+  const parts = [];
+  if (rw && rh) {
+    parts.push(`出力: ${rw}×${rh} / ${rf || p.default_fps || 24}fps`);
+  } else {
+    parts.push(`出力: 先頭クリップ準拠 (既定 ${p.default_width || 1280}×${p.default_height || 704} / ${p.default_fps || 24}fps)`);
+  }
+  const se = p.sequence_edit || {};
+  const enabledInserts = (se.inserts || []).filter((i) => i.enabled !== false).length;
+  const totalInserts = (se.inserts || []).length;
+  const cutEditsCount = se.cut_edits ? Object.keys(se.cut_edits).length : 0;
+  if (totalInserts > 0) {
+    parts.push(`外部動画: ${enabledInserts}/${totalInserts}件`);
+  }
+  if (cutEditsCount > 0) {
+    parts.push(`トリム/フィット編集: ${cutEditsCount}カット`);
+  }
+  bar.textContent = parts.join(" ｜ ");
+}
+
 function renderRenders() {
+  updateSeqRenderMetaBar();
   const list = $("rendersList");
   list.innerHTML = "";
   if (!state.project) return;
@@ -1326,6 +1370,7 @@ function renderRenders() {
   for (const r of renders) {
     const url = `/api/projects/${state.project.id}/renders/${encodeURIComponent(r.file_name)}`;
     const segCount = Array.isArray(r.segments) ? r.segments.length : 0;
+    const hasInsertSeg = Array.isArray(r.segments) && r.segments.some((s) => s && s.kind === "insert");
     const createdStr = r.created_at
       ? (() => {
           const d = new Date(r.created_at * 1000);
@@ -1338,8 +1383,11 @@ function renderRenders() {
     if (r.name !== defaultRangeName && r.start_cut !== undefined && r.end_cut !== undefined) {
       metaParts.push(defaultRangeName);
     }
+    if (r.width && r.height) {
+      metaParts.push(`${r.width}×${r.height}${r.fps ? ` / ${r.fps}fps` : ""}`);
+    }
     if (segCount > 0) {
-      metaParts.push(`${segCount}カット`);
+      metaParts.push(hasInsertSeg ? `${segCount}クリップ` : `${segCount}カット`);
     }
     if (createdStr) {
       metaParts.push(createdStr);
@@ -2120,7 +2168,7 @@ function renderMaterialSlots() {
       const ext = meta ? (meta.ext || "").toLowerCase() : "";
       const isImg = isImageExt(ext);
       const url = `/api/projects/${state.project.id}/assets/${aid}`;
-      const hasPrompt = !!(meta && meta.prompt && meta.prompt.trim());
+      const hasPrompt = !!(meta && ((meta.prompt && meta.prompt.trim()) || (meta.negative_prompt && meta.negative_prompt.trim())));
       const showPromptBtn = isImg && (slotKey === "first_key" || slotKey === "last_key" || slotKey === "ref_images");
       const chip = document.createElement("div");
       chip.className = "mat-chip" + (isDisabled ? " mat-chip-disabled" : "");
@@ -2326,7 +2374,7 @@ function renderMaterialSlots() {
         const meta = state.project.assets[entry.asset];
         const ext = meta ? (meta.ext || "wav").toLowerCase() : "wav";
         const url = `/api/projects/${state.project.id}/assets/${entry.asset}`;
-        const hasPrompt = !!(meta && meta.prompt && meta.prompt.trim());
+        const hasPrompt = !!(meta && ((meta.prompt && meta.prompt.trim()) || (meta.negative_prompt && meta.negative_prompt.trim())));
         const dispName = entry.name || (meta ? meta.orig_name : entry.asset.slice(0, 8));
         const chip = document.createElement("div");
         chip.className = "mat-chip";
@@ -3633,19 +3681,169 @@ function bindEvents() {
     return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
+  function alignCutDefaultDimJs(v) {
+    return Math.max(256, Math.min(1920, Math.floor((v + 16) / 32) * 32));
+  }
+  function updatePdRenderHint() {
+    const hintEl = $("pdRenderCutDefaultHint");
+    if (!hintEl) return;
+    const rw = Math.max(64, Math.min(3840, Math.floor((parseInt($("pdRenderWidth").value, 10) || 1280) / 2) * 2));
+    const rh = Math.max(64, Math.min(3840, Math.floor((parseInt($("pdRenderHeight").value, 10) || 704) / 2) * 2));
+    const rf = Math.max(1, Math.min(120, parseInt($("pdRenderFps").value, 10) || 24));
+    const cw = alignCutDefaultDimJs(rw);
+    const ch = alignCutDefaultDimJs(rh);
+    const cf = Math.max(8, Math.min(60, rf));
+    if (cw === rw && ch === rh && cf === rf) {
+      hintEl.textContent = `連続レンダリング出力・新規カット既定ともに ${rw}×${rh} / ${rf}fps が適用されます。`;
+    } else {
+      hintEl.textContent = `連続レンダリング出力: ${rw}×${rh} / ${rf}fps（新規カット既定: ${cw}×${ch} / ${cf}fps・H3 32倍数補正）`;
+    }
+  }
+  function syncPdPresetFromInputs() {
+    const rw = parseInt($("pdRenderWidth").value, 10) || 1280;
+    const rh = parseInt($("pdRenderHeight").value, 10) || 704;
+    const key = `${rw}x${rh}`;
+    const sel = $("pdResPreset");
+    sel.value = [...sel.options].some((o) => o.value === key) ? key : "custom";
+    updatePdRenderHint();
+  }
+  $("pdResPreset").addEventListener("change", () => {
+    const v = $("pdResPreset").value;
+    if (v && v !== "custom" && v.includes("x")) {
+      const [w, h] = v.split("x").map((n) => parseInt(n, 10));
+      if (w && h) {
+        $("pdRenderWidth").value = w;
+        $("pdRenderHeight").value = h;
+      }
+    }
+    updatePdRenderHint();
+  });
+  $("pdRenderWidth").addEventListener("input", syncPdPresetFromInputs);
+  $("pdRenderHeight").addEventListener("input", syncPdPresetFromInputs);
+  $("pdRenderFps").addEventListener("input", updatePdRenderHint);
+
+  function setPdTab(tab) {
+    document.querySelectorAll(".pd-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.pdTab === tab);
+    });
+    $("pdTabBasic").classList.toggle("hidden", tab !== "basic");
+    $("pdTabScript").classList.toggle("hidden", tab !== "script");
+  }
+  document.querySelectorAll(".pd-tab").forEach((b) => {
+    b.addEventListener("click", () => setPdTab(b.dataset.pdTab));
+  });
+
+  function renderProjectHistoryList(containerId, entries, removeFieldKey, label) {
+    const wrap = $(containerId);
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    const arr = Array.isArray(entries) ? entries : [];
+    if (!arr.length) {
+      wrap.innerHTML = `<div class="hint" style="margin:2px 0">まだ更新歴はありません。</div>`;
+      return;
+    }
+    // Display newest first with 1-based revision index
+    for (let i = arr.length - 1; i >= 0; i--) {
+      const e = arr[i];
+      const card = document.createElement("div");
+      card.className = "hist-entry-card";
+      const bodyHtml = renderMarkdown(e.content || "");
+      card.innerHTML = `
+        <div class="hist-entry-head">
+          <span><strong>#${i + 1}</strong> · ${escapeHtml(fmtUnixLocal(e.created_at))}</span>
+          <button type="button" class="btn btn-xs btn-danger" data-act="del" title="削除">🗑</button>
+        </div>
+        <div class="hist-entry-body md-preview" style="border:none;background:transparent;padding:0;min-height:0">${bodyHtml || escapeHtml(e.content || "")}</div>
+      `;
+      card.querySelector('[data-act="del"]').addEventListener("click", async () => {
+        if (!state.project) return;
+        try {
+          const updated = await api(`/api/projects/${state.project.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ [removeFieldKey]: e.id }),
+          });
+          state.project.script_history = updated.script_history || [];
+          state.project.previz_history = updated.previz_history || [];
+          state.project.updated_at = updated.updated_at;
+          renderProjectHistoryLists();
+          showToast(`${label}を削除しました`);
+        } catch (err) {
+          showToast(`削除失敗: ${err.message}`, 4500);
+        }
+      });
+      wrap.appendChild(card);
+    }
+  }
+
+  function renderProjectHistoryLists() {
+    if (!state.project) return;
+    renderProjectHistoryList("pdScriptHistList", state.project.script_history, "remove_script_history_id", "脚本更新歴");
+    renderProjectHistoryList("pdPrevizHistList", state.project.previz_history, "remove_previz_history_id", "プリビズ更新歴");
+  }
+
+  async function appendProjectHistoryEntry(fieldKey, inputId, prefix, label) {
+    if (!state.project) return;
+    const text = $(inputId).value.trim();
+    if (!text) return showToast(`${label}の更新内容を入力してください`);
+    try {
+      const updated = await api(`/api/projects/${state.project.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ [fieldKey]: text }),
+      });
+      state.project.script_history = updated.script_history || [];
+      state.project.previz_history = updated.previz_history || [];
+      state.project.updated_at = updated.updated_at;
+      $("pdUpdatedAt").textContent = fmtUnixLocal(updated.updated_at);
+      $(inputId).value = "";
+      setMdFieldMode(prefix, "raw");
+      renderProjectHistoryLists();
+      showToast(`${label}を追加しました`);
+    } catch (err) {
+      showToast(`追加失敗: ${err.message}`, 4500);
+    }
+  }
+  $("btnAddScriptHistory").addEventListener("click", () => {
+    appendProjectHistoryEntry("append_script_history", "pdScriptHistNewInput", "pdScriptHistNew", "脚本更新歴");
+  });
+  $("btnAddPrevizHistory").addEventListener("click", () => {
+    appendProjectHistoryEntry("append_previz_history", "pdPrevizHistNewInput", "pdPrevizHistNew", "プリビズ更新歴");
+  });
+
   function closeProjectDetailsModal() {
     $("projectDetailsModal").classList.add("hidden");
   }
-  function openProjectDetailsModal() {
+  function openProjectDetailsModal(initialTab = "basic") {
     if (!state.project) return showToast("プロジェクトが選択されていません");
     $("pdNameInput").value = state.project.name || "";
     $("pdWorkTitleInput").value = state.project.work_title || "";
     $("pdCommentInput").value = state.project.comment || "";
+    $("pdScriptInput").value = state.project.script || "";
+    $("pdScriptHistNewInput").value = "";
+    $("pdPrevizHistNewInput").value = "";
+    setMdFieldMode("pdComment", "raw");
+    setMdFieldMode("pdScript", "raw");
+    setMdFieldMode("pdScriptHistNew", "raw");
+    setMdFieldMode("pdPrevizHistNew", "raw");
+    renderProjectHistoryLists();
+    const rw = state.project.render_width || state.project.default_width || 1280;
+    const rh = state.project.render_height || state.project.default_height || 704;
+    const rf = state.project.render_fps || state.project.default_fps || 24;
+    $("pdRenderWidth").value = rw;
+    $("pdRenderHeight").value = rh;
+    $("pdRenderFps").value = rf;
+    syncPdPresetFromInputs();
     $("pdCreatedAt").textContent = fmtUnixLocal(state.project.created_at);
     $("pdUpdatedAt").textContent = fmtUnixLocal(state.project.updated_at);
+    setPdTab(initialTab);
     $("projectDetailsModal").classList.remove("hidden");
   }
-  $("btnProjectDetails").addEventListener("click", openProjectDetailsModal);
+  $("btnProjectDetails").addEventListener("click", () => openProjectDetailsModal("basic"));
+  $("btnPdOpenReviewSummary").addEventListener("click", () => {
+    closeProjectDetailsModal();
+    openReviewSummaryModal();
+  });
   $("btnCloseProjectDetails").addEventListener("click", closeProjectDetailsModal);
   $("btnCancelProjectDetails").addEventListener("click", closeProjectDetailsModal);
   $("projectDetailsModal").addEventListener("click", (e) => {
@@ -3655,20 +3853,49 @@ function bindEvents() {
     if (!state.project) return;
     const name = $("pdNameInput").value.trim();
     if (!name) return showToast("プロジェクト名を入力してください");
+    const rwRaw = parseInt($("pdRenderWidth").value, 10);
+    const rhRaw = parseInt($("pdRenderHeight").value, 10);
+    const rfRaw = parseInt($("pdRenderFps").value, 10);
+    if (!rwRaw || rwRaw < 64 || rwRaw > 3840 || !rhRaw || rhRaw < 64 || rhRaw > 3840) {
+      return showToast("出力幅・高さは 64〜3840 の範囲で指定してください");
+    }
+    if (!rfRaw || rfRaw < 1 || rfRaw > 120) {
+      return showToast("出力 FPS は 1〜120 の範囲で指定してください");
+    }
+    const payload = {
+      name,
+      work_title: $("pdWorkTitleInput").value.trim(),
+      comment: $("pdCommentInput").value,
+      script: $("pdScriptInput").value,
+      render_width: rwRaw,
+      render_height: rhRaw,
+      render_fps: rfRaw,
+    };
+    const pendingSh = $("pdScriptHistNewInput").value.trim();
+    if (pendingSh) payload.append_script_history = pendingSh;
+    const pendingPh = $("pdPrevizHistNewInput").value.trim();
+    if (pendingPh) payload.append_previz_history = pendingPh;
     try {
       const updated = await api(`/api/projects/${state.project.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name,
-          work_title: $("pdWorkTitleInput").value.trim(),
-          comment: $("pdCommentInput").value,
-        }),
+        body: JSON.stringify(payload),
       });
       state.project.name = updated.name;
       state.project.work_title = updated.work_title;
       state.project.comment = updated.comment;
+      state.project.script = updated.script || "";
+      state.project.script_history = updated.script_history || [];
+      state.project.previz_history = updated.previz_history || [];
+      state.project.render_width = updated.render_width;
+      state.project.render_height = updated.render_height;
+      state.project.render_fps = updated.render_fps;
+      state.project.default_width = updated.default_width;
+      state.project.default_height = updated.default_height;
+      state.project.default_fps = updated.default_fps;
       state.project.updated_at = updated.updated_at;
+      updateSeqRenderMetaBar();
+      if (typeof updateSeqEditHeaderMeta === "function") updateSeqEditHeaderMeta();
       await loadProjects(state.project.id);
       closeProjectDetailsModal();
       showToast("プロジェクト詳細を保存しました");
@@ -4001,6 +4228,45 @@ function bindEvents() {
     $("cdDialogueInput").value = JSON.stringify(dialogueEntries, null, 2);
   });
 
+  function formatNowLocalStamp() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+  function quickAppendMdLine(appendInputId, targetPrefix) {
+    const inp = $(appendInputId);
+    const ta = $(`${targetPrefix}Input`);
+    if (!inp || !ta) return false;
+    const text = inp.value.trim();
+    if (!text) return false;
+    const line = `- [${formatNowLocalStamp()}] ${text}`;
+    ta.value = ta.value.trim() ? `${ta.value.replace(/\s+$/, "")}\n${line}` : line;
+    inp.value = "";
+    const pv = $(`${targetPrefix}Preview`);
+    if (pv && !pv.classList.contains("hidden")) {
+      setMdFieldMode(targetPrefix, "preview");
+    }
+    return true;
+  }
+  $("btnCdReviewAppend").addEventListener("click", () => {
+    quickAppendMdLine("cdReviewAppendInput", "cdReviewNotes");
+  });
+  $("cdReviewAppendInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      quickAppendMdLine("cdReviewAppendInput", "cdReviewNotes");
+    }
+  });
+  $("btnCdRevisionAppend").addEventListener("click", () => {
+    quickAppendMdLine("cdRevisionAppendInput", "cdRevision");
+  });
+  $("cdRevisionAppendInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      quickAppendMdLine("cdRevisionAppendInput", "cdRevision");
+    }
+  });
+
   let editingCutDetailsId = null;
   function closeCutDetailsModal() {
     editingCutDetailsId = null;
@@ -4021,11 +4287,15 @@ function bindEvents() {
       : "";
     renderDialogueForm();
     setDialogueMode("form");
+    $("cdReviewNotesInput").value = c.review_notes || "";
+    $("cdReviewAppendInput").value = "";
     $("cdRevisionInput").value = c.revision_history || "";
+    $("cdRevisionAppendInput").value = "";
     $("cdCommentInput").value = c.comment || "";
     $("cdCreatedAt").textContent = fmtUnixLocal(c.created_at);
     $("cdUpdatedAt").textContent = fmtUnixLocal(c.updated_at || c.created_at);
     setMdFieldMode("cdScript", "raw");
+    setMdFieldMode("cdReviewNotes", "raw");
     setMdFieldMode("cdRevision", "raw");
     setMdFieldMode("cdComment", "raw");
     $("cutDetailsModal").classList.remove("hidden");
@@ -4040,6 +4310,9 @@ function bindEvents() {
     const newNum = parseInt($("cdNumberInput").value, 10);
     if (Number.isNaN(newNum)) return showToast("Cut # must be a number");
     const newName = $("cdNameInput").value.trim() || `Cut ${newNum}`;
+    // Auto-append any pending text typed in the quick-append boxes before saving
+    quickAppendMdLine("cdReviewAppendInput", "cdReviewNotes");
+    quickAppendMdLine("cdRevisionAppendInput", "cdRevision");
     let dialoguePayload = "";
     if (dialogueMode === "json") {
       const raw = $("cdDialogueInput").value.trim();
@@ -4066,6 +4339,7 @@ function bindEvents() {
           scene_name: $("cdSceneNameInput").value.trim(),
           script: $("cdScriptInput").value,
           dialogue: dialoguePayload,
+          review_notes: $("cdReviewNotesInput").value,
           revision_history: $("cdRevisionInput").value,
           comment: $("cdCommentInput").value,
         }),
@@ -4079,9 +4353,189 @@ function bindEvents() {
       }
       updateAdjacentKeyframeButtons();
       closeCutDetailsModal();
+      if (!$("reviewSummaryModal").classList.contains("hidden")) {
+        await refreshReviewSummaryData();
+      }
       showToast(`カット詳細を保存しました (#${newNum})`);
     } catch (e) {
       showToast(`保存失敗: ${e.message}`, 5000);
+    }
+  });
+
+  // Unified Project History & Review Notes Summary Modal
+  const reviewSummaryState = {
+    data: null,
+    filter: "all", // all | review_notes | revision_history | with_any
+    search: "",
+    showScript: false,
+  };
+
+  function renderReviewSummaryBody() {
+    const d = reviewSummaryState.data;
+    const statsEl = $("rsStatsBar");
+    const bodyEl = $("rsUnifiedBody");
+    if (!d) return;
+    const st = d.stats || {};
+    statsEl.innerHTML = `
+      <span class="badge">脚本更新: ${st.script_history_count ?? 0}件</span>
+      <span class="badge">プリビズ更新: ${st.previz_history_count ?? 0}件</span>
+      <span class="badge">全カット: ${st.total_cuts ?? 0}</span>
+      <span class="badge" style="border-color:rgba(245,158,11,.5);color:#fbbf24">指摘事項あり: ${st.cuts_with_review_notes ?? 0}カット</span>
+      <span class="badge">修正歴あり: ${st.cuts_with_revisions ?? 0}カット</span>
+    `;
+    const q = reviewSummaryState.search.trim().toLowerCase();
+    const matchText = (txt) => !q || String(txt || "").toLowerCase().includes(q);
+
+    bodyEl.innerHTML = "";
+
+    // Optional Project Script section
+    if (reviewSummaryState.showScript) {
+      const sec = document.createElement("div");
+      sec.className = "rs-section";
+      const hasScript = (d.script || "").trim().length > 0;
+      sec.innerHTML = `
+        <h3>📜 プロジェクト脚本</h3>
+        <div class="md-preview">${hasScript ? renderMarkdown(d.script) : '<span class="md-empty">（未記入）</span>'}</div>
+      `;
+      bodyEl.appendChild(sec);
+    }
+
+    // Helper for Project Script History & Previz History sections
+    const renderHistSec = (title, list) => {
+      const sec = document.createElement("div");
+      sec.className = "rs-section";
+      const filtered = (list || []).filter((e) => matchText(e.content) || matchText(e.created_at_iso));
+      let inner = `<h3>${escapeHtml(title)} (${filtered.length}件)</h3>`;
+      if (!filtered.length) {
+        inner += `<div class="hint" style="margin:0">記録はありません。</div>`;
+      } else {
+        for (let i = filtered.length - 1; i >= 0; i--) {
+          const e = filtered[i];
+          inner += `
+            <div class="hist-entry-card">
+              <div class="hist-entry-head"><span><strong>#${i + 1}</strong> · ${escapeHtml(fmtUnixLocal(e.created_at))}</span></div>
+              <div class="hist-entry-body md-preview" style="border:none;background:transparent;padding:0;min-height:0">${renderMarkdown(e.content || "")}</div>
+            </div>
+          `;
+        }
+      }
+      sec.innerHTML = inner;
+      bodyEl.appendChild(sec);
+    };
+
+    renderHistSec("📝 脚本更新歴", d.script_history);
+    renderHistSec("🎬 プリビズ更新歴", d.previz_history);
+
+    // Unified Per-Cut Revision History & Review Notes
+    const cutSec = document.createElement("div");
+    cutSec.className = "rs-section";
+    const cuts = (d.cuts || []).filter((c) => {
+      const hasRn = (c.review_notes || "").trim().length > 0;
+      const hasRev = (c.revision_history || "").trim().length > 0;
+      if (reviewSummaryState.filter === "review_notes" && !hasRn) return false;
+      if (reviewSummaryState.filter === "revision_history" && !hasRev) return false;
+      if (reviewSummaryState.filter === "with_any" && !hasRn && !hasRev) return false;
+      if (q) {
+        const hay = `${c.number} ${c.name} ${c.scene_number} ${c.scene_name} ${c.review_notes} ${c.revision_history}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    const h3 = document.createElement("h3");
+    h3.textContent = `✂ カット別 修正内容歴・指摘事項歴 (${cuts.length}件)`;
+    cutSec.appendChild(h3);
+
+    if (!cuts.length) {
+      const empty = document.createElement("div");
+      empty.className = "hint";
+      empty.style.margin = "0";
+      empty.textContent = "条件に一致するカットはありません。";
+      cutSec.appendChild(empty);
+    } else {
+      for (const c of cuts) {
+        const hasRn = (c.review_notes || "").trim().length > 0;
+        const hasRev = (c.revision_history || "").trim().length > 0;
+        const card = document.createElement("div");
+        card.className = "rs-cut-card";
+        const sceneTxt = [c.scene_number ? `Scene ${c.scene_number}` : "", c.scene_name || ""].filter(Boolean).join(" ");
+        card.innerHTML = `
+          <div class="rs-cut-card-head">
+            <div>
+              <strong>Cut ${c.number} — ${escapeHtml(c.name || "")}</strong>
+              ${sceneTxt ? `<span class="scene-badge">${escapeHtml(sceneTxt)}</span>` : ""}
+              ${c.adopted ? "" : `<span class="badge badge-muted">不採用</span>`}
+              ${hasRn ? `<span class="review-badge">⚠ 指摘あり</span>` : ""}
+            </div>
+            <button type="button" class="btn btn-xs" data-act="edit-cut">📝 カット詳細を編集</button>
+          </div>
+          ${hasRn ? `<div class="rs-subblock rs-subblock-review"><div class="rs-subblock-label">⚠ 指摘事項（取り直し理由・リテイク記録）</div><div class="md-preview" style="border:none;background:transparent;padding:0;min-height:0">${renderMarkdown(c.review_notes)}</div></div>` : ""}
+          ${hasRev ? `<div class="rs-subblock rs-subblock-rev"><div class="rs-subblock-label">📝 修正内容歴</div><div class="md-preview" style="border:none;background:transparent;padding:0;min-height:0">${renderMarkdown(c.revision_history)}</div></div>` : ""}
+          ${!hasRn && !hasRev ? `<div class="hint" style="margin:0">（指摘事項・修正内容歴の記録なし）</div>` : ""}
+        `;
+        card.querySelector('[data-act="edit-cut"]').addEventListener("click", () => {
+          const fullCut = (state.project?.cuts || []).find((x) => x.id === c.cut_id);
+          if (fullCut) openCutDetailsModal(fullCut);
+        });
+        cutSec.appendChild(card);
+      }
+    }
+    bodyEl.appendChild(cutSec);
+  }
+
+  async function refreshReviewSummaryData() {
+    if (!state.project) return;
+    const pid = state.project.id;
+    const data = await api(`/api/projects/${pid}/review-summary?include_script=1`);
+    reviewSummaryState.data = data;
+    $("btnRsDownloadMd").href = `/api/projects/${pid}/review-summary?format=markdown&download=1&include_script=1`;
+    $("btnRsDownloadJson").href = `/api/projects/${pid}/review-summary?format=json&download=1&include_script=1`;
+    renderReviewSummaryBody();
+  }
+
+  async function openReviewSummaryModal() {
+    if (!state.project) return showToast("プロジェクトが選択されていません");
+    try {
+      await refreshReviewSummaryData();
+      $("reviewSummaryModal").classList.remove("hidden");
+    } catch (e) {
+      showToast(`履歴まとめの読込失敗: ${e.message}`, 5000);
+    }
+  }
+  function closeReviewSummaryModal() {
+    $("reviewSummaryModal").classList.add("hidden");
+  }
+  $("btnReviewSummary").addEventListener("click", openReviewSummaryModal);
+  $("btnCloseReviewSummary").addEventListener("click", closeReviewSummaryModal);
+  $("btnCloseReviewSummaryFoot").addEventListener("click", closeReviewSummaryModal);
+  $("reviewSummaryModal").addEventListener("click", (e) => {
+    if (e.target === $("reviewSummaryModal")) closeReviewSummaryModal();
+  });
+  document.querySelectorAll("[data-rs-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      reviewSummaryState.filter = btn.dataset.rsFilter;
+      document.querySelectorAll("[data-rs-filter]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      renderReviewSummaryBody();
+    });
+  });
+  $("rsShowScriptCheck").addEventListener("change", (e) => {
+    reviewSummaryState.showScript = e.target.checked;
+    renderReviewSummaryBody();
+  });
+  $("rsSearchInput").addEventListener("input", (e) => {
+    reviewSummaryState.search = e.target.value;
+    renderReviewSummaryBody();
+  });
+  $("btnRsCopyMd").addEventListener("click", async () => {
+    if (!state.project) return;
+    try {
+      const resp = await fetch(`/api/projects/${state.project.id}/review-summary?format=markdown&include_script=1`);
+      const md = await resp.text();
+      await navigator.clipboard.writeText(md);
+      showToast("Markdown をクリップボードにコピーしました");
+    } catch (e) {
+      showToast(`コピー失敗: ${e.message}`, 4500);
     }
   });
 
@@ -4107,37 +4561,43 @@ function bindEvents() {
       </div>
     `;
     $("apPromptInput").value = meta.prompt || "";
+    $("apNegPromptInput").value = meta.negative_prompt || "";
     setMdFieldMode("apPrompt", "raw");
+    setMdFieldMode("apNegPrompt", "raw");
     $("assetPromptModal").classList.remove("hidden");
   };
-  async function loadPromptFileToInput(file) {
+  async function loadPromptFileToInput(file, targetPrefix = "apPrompt") {
     if (!file) return;
     try {
       const text = await file.text();
-      $("apPromptInput").value = text;
-      setMdFieldMode("apPrompt", "raw");
+      $(`${targetPrefix}Input`).value = text;
+      setMdFieldMode(targetPrefix, "raw");
       showToast(`プロンプトファイルを読み込みました: ${file.name}`);
     } catch (err) {
       showToast(`読み込み失敗: ${err.message}`, 4000);
     }
   }
-  $("apFileInput").addEventListener("change", async (e) => {
-    const file = e.target.files && e.target.files[0];
-    e.target.value = "";
-    await loadPromptFileToInput(file);
-  });
-  const apDropZone = $("apDropZone");
-  apDropZone.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    apDropZone.classList.add("drag-over");
-  });
-  apDropZone.addEventListener("dragleave", () => apDropZone.classList.remove("drag-over"));
-  apDropZone.addEventListener("drop", async (e) => {
-    e.preventDefault();
-    apDropZone.classList.remove("drag-over");
-    const file = e.dataTransfer.files && e.dataTransfer.files[0];
-    await loadPromptFileToInput(file);
-  });
+  function bindPromptDropZone(dropId, fileId, targetPrefix) {
+    $(fileId).addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = "";
+      await loadPromptFileToInput(file, targetPrefix);
+    });
+    const dz = $(dropId);
+    dz.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dz.classList.add("drag-over");
+    });
+    dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
+    dz.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      dz.classList.remove("drag-over");
+      const file = e.dataTransfer.files && e.dataTransfer.files[0];
+      await loadPromptFileToInput(file, targetPrefix);
+    });
+  }
+  bindPromptDropZone("apDropZone", "apFileInput", "apPrompt");
+  bindPromptDropZone("apNegDropZone", "apNegFileInput", "apNegPrompt");
   $("btnCloseAssetPrompt").addEventListener("click", closeAssetPromptModal);
   $("btnCancelAssetPrompt").addEventListener("click", closeAssetPromptModal);
   $("assetPromptModal").addEventListener("click", (e) => {
@@ -4146,14 +4606,16 @@ function bindEvents() {
   $("btnSaveAssetPrompt").addEventListener("click", async () => {
     if (!state.project || !editingAssetPromptId) return;
     const promptText = $("apPromptInput").value;
+    const negPromptText = $("apNegPromptInput").value;
     try {
       await api(`/api/projects/${state.project.id}/assets/${editingAssetPromptId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: promptText }),
+        body: JSON.stringify({ prompt: promptText, negative_prompt: negPromptText }),
       });
       if (state.project.assets[editingAssetPromptId]) {
         state.project.assets[editingAssetPromptId].prompt = promptText;
+        state.project.assets[editingAssetPromptId].negative_prompt = negPromptText;
       }
       renderMaterialSlots();
       closeAssetPromptModal();
@@ -4683,7 +5145,11 @@ function bindEvents() {
     $("enhancerModal").classList.remove("hidden");
   };
   const closeEnh = () => $("enhancerModal").classList.add("hidden");
-  $("btnEnhancerSettings").addEventListener("click", openEnhModal);
+  $("btnEnhancerSettings").addEventListener("click", () => {
+    $("settingsPopover").classList.add("hidden");
+    $("btnSettingsGear").setAttribute("aria-expanded", "false");
+    openEnhModal();
+  });
   $("enhancerStatus").addEventListener("click", openEnhModal);
 
   const renderVqList = (nodes) => {
@@ -4805,7 +5271,13 @@ function bindEvents() {
   const closeVqModal = () => $("virtualQueueModal").classList.add("hidden");
   if ($("vqNoAuthCheck")) $("vqNoAuthCheck").addEventListener("change", syncVqTokenInputs);
   if ($("vqSrvNoAuthCheck")) $("vqSrvNoAuthCheck").addEventListener("change", syncVqTokenInputs);
-  if ($("btnVirtualQueues")) $("btnVirtualQueues").addEventListener("click", openVqModal);
+  if ($("btnVirtualQueues")) {
+    $("btnVirtualQueues").addEventListener("click", () => {
+      $("settingsPopover").classList.add("hidden");
+      $("btnSettingsGear").setAttribute("aria-expanded", "false");
+      openVqModal();
+    });
+  }
   if ($("btnCloseVqModal")) $("btnCloseVqModal").addEventListener("click", closeVqModal);
   if ($("virtualQueueModal")) {
     $("virtualQueueModal").addEventListener("click", (e) => {
@@ -5223,8 +5695,1212 @@ function bindEvents() {
     showToast(`${res.deleted} 件の履歴を削除しました`);
   });
 
-  // Sequence rendering
-  $("btnRenderSeq").addEventListener("click", async () => {
+  // Sequence Cut Edit Modal (NLE Continuous Program Monitor + Visual Timeline)
+  const seqEditState = {
+    overview: null,
+    cutEdits: {}, // cut_id -> { cut_id, trim_start_sec, trim_end_sec, fit_mode }
+    inserts: [],  // SequenceInsertClip[] + probed metadata
+    activeTarget: null, // { type: "cut", cut_id } | { type: "insert", id }
+    timeline: [], // resolved playable sequence clips in exact render order
+    totalDur: 0,
+    pxPerSec: 55,
+    playing: false,
+    activeSlot: 0, // 0 -> seqNleVidA, 1 -> seqNleVidB
+    currentIdx: -1,
+    currentGlobalSec: 0,
+    standaloneClip: null, // used when previewing a clip outside render range / disabled
+    stopAtGlobalSec: null,
+    rafId: null,
+    scrubbing: false,
+    trimDrag: null,
+  };
+
+  const nleVids = [$("seqNleVidA"), $("seqNleVidB")];
+  function getActiveNleVid() {
+    return nleVids[seqEditState.activeSlot];
+  }
+  function getStandbyNleVid() {
+    return nleVids[1 - seqEditState.activeSlot];
+  }
+
+  function parseOptionalSec(raw) {
+    const s = String(raw == null ? "" : raw).trim();
+    if (!s) return null;
+    const n = parseFloat(s);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+  }
+
+  function fmtTimecode(sec) {
+    const s = Math.max(0, Number.isFinite(sec) ? sec : 0);
+    const m = Math.floor(s / 60);
+    const rem = s - m * 60;
+    return `${String(m).padStart(2, "0")}:${rem < 10 ? "0" : ""}${rem.toFixed(2)}`;
+  }
+
+  function setNleVolume(vol) {
+    const v = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1));
+    nleVids.forEach((el) => {
+      if (el) el.volume = v;
+    });
+  }
+
+  function buildNleTimeline() {
+    const items = [];
+    if (!seqEditState.overview) {
+      seqEditState.timeline = [];
+      seqEditState.totalDur = 0;
+      return items;
+    }
+    const lo = Math.min(parseInt($("renderStartCut").value, 10) || 0, parseInt($("renderEndCut").value, 10) || 0);
+    const hi = Math.max(parseInt($("renderStartCut").value, 10) || 0, parseInt($("renderEndCut").value, 10) || 0);
+    const cuts = seqEditState.overview.cuts || [];
+    const existingCutIds = new Set(cuts.map((c) => c.cut_id));
+    const enabledInserts = seqEditState.inserts
+      .map((ins, idx) => ({ ins, idx }))
+      .filter(({ ins }) => ins.enabled !== false && ins.video_url);
+
+    const pushInsert = (ins) => {
+      const srcDur = Math.max(0.1, ins.duration_sec || 0);
+      if (!ins.duration_sec || srcDur <= 0.05) return;
+      const st = Math.max(0, Math.min(srcDur - 0.05, ins.trim_start_sec != null ? ins.trim_start_sec : 0));
+      const rawEnd = ins.trim_end_sec != null ? ins.trim_end_sec : srcDur;
+      const en = Math.max(st + 0.05, Math.min(srcDur, rawEnd));
+      const posLabel = ins.position === "opening" ? "OP" : ins.position === "ending" ? "ED" : "間";
+      const disp = ins.name || ins.orig_name || ins.asset_id.slice(0, 8);
+      items.push({
+        key: `ins:${ins.id}`,
+        type: "insert",
+        id: ins.id,
+        label: `[${posLabel}] ${disp}`,
+        shortLabel: `${posLabel}: ${disp}`,
+        videoUrl: ins.video_url,
+        srcDur,
+        trimStart: st,
+        trimEnd: en,
+        usedDur: Math.max(0.05, en - st),
+        fitMode: ins.fit_mode === "crop" ? "crop" : "pad",
+        isTrimmed: st > 0.005 || en < srcDur - 0.005,
+        autoTrimEnd: null,
+      });
+    };
+
+    // 1. Opening inserts
+    enabledInserts
+      .filter(({ ins }) => ins.position === "opening")
+      .sort((a, b) => (a.ins.order ?? 0) - (b.ins.order ?? 0) || a.idx - b.idx)
+      .forEach(({ ins }) => pushInsert(ins));
+
+    // 2. Cuts in range interleaved with after_cut inserts
+    const selectedCuts = cuts
+      .filter((c) => c.adopted && c.has_video && c.video_url && c.cut_number >= lo && c.cut_number <= hi)
+      .sort((a, b) => a.cut_number - b.cut_number);
+    for (const c of selectedCuts) {
+      const ce = seqEditState.cutEdits[c.cut_id] || {};
+      const srcDur = Math.max(0.1, c.duration_sec || 0);
+      const st = Math.max(0, Math.min(srcDur - 0.05, ce.trim_start_sec != null ? ce.trim_start_sec : 0));
+      const rawEnd = ce.trim_end_sec != null ? ce.trim_end_sec : (c.auto_trim_end_sec != null ? c.auto_trim_end_sec : srcDur);
+      const en = Math.max(st + 0.05, Math.min(srcDur, rawEnd));
+      items.push({
+        key: `cut:${c.cut_id}`,
+        type: "cut",
+        id: c.cut_id,
+        cutNumber: c.cut_number,
+        label: `Cut ${c.cut_number}${c.cut_name ? ` — ${c.cut_name}` : ""}`,
+        shortLabel: `Cut ${c.cut_number}${c.cut_name ? ` ${c.cut_name}` : ""}`,
+        videoUrl: c.video_url,
+        srcDur,
+        trimStart: st,
+        trimEnd: en,
+        usedDur: Math.max(0.05, en - st),
+        fitMode: ce.fit_mode === "crop" ? "crop" : "pad",
+        isTrimmed: st > 0.005 || en < srcDur - 0.005,
+        autoTrimEnd: c.auto_trim_end_sec ?? null,
+      });
+
+      enabledInserts
+        .filter(({ ins }) => {
+          if (ins.position !== "after_cut") return false;
+          if (ins.after_cut_id && existingCutIds.has(ins.after_cut_id)) {
+            return ins.after_cut_id === c.cut_id;
+          }
+          return ins.after_cut_number === c.cut_number;
+        })
+        .sort((a, b) => (a.ins.order ?? 0) - (b.ins.order ?? 0) || a.idx - b.idx)
+        .forEach(({ ins }) => pushInsert(ins));
+    }
+
+    // 3. Ending inserts
+    enabledInserts
+      .filter(({ ins }) => ins.position === "ending")
+      .sort((a, b) => (a.ins.order ?? 0) - (b.ins.order ?? 0) || a.idx - b.idx)
+      .forEach(({ ins }) => pushInsert(ins));
+
+    let cursor = 0;
+    for (const it of items) {
+      it.globalStart = cursor;
+      it.globalEnd = cursor + it.usedDur;
+      cursor = it.globalEnd;
+    }
+    seqEditState.timeline = items;
+    seqEditState.totalDur = cursor;
+    return items;
+  }
+
+  function updateSeqEditHeaderMeta() {
+    const btn = $("btnSeqEditOpenProjDetails");
+    if (btn && state.project) {
+      const rw = state.project.render_width || state.project.default_width || 1280;
+      const rh = state.project.render_height || state.project.default_height || 704;
+      const rf = state.project.render_fps || state.project.default_fps || 24;
+      btn.textContent = `🎞 出力: ${rw}×${rh} / ${rf}fps`;
+    }
+    buildNleTimeline();
+    const durBadge = $("seqEditTotalDur");
+    if (durBadge) {
+      durBadge.textContent = `合計予想尺: ${seqEditState.totalDur.toFixed(2)}s (${seqEditState.timeline.length}クリップ)`;
+    }
+  }
+
+  function updateNlePlayBtn() {
+    const btn = $("btnNlePlayPause");
+    if (!btn) return;
+    btn.textContent = seqEditState.playing ? "⏸ 一時停止" : t("se_nle_play");
+  }
+
+  function pauseNlePlayback() {
+    seqEditState.playing = false;
+    seqEditState.stopAtGlobalSec = null;
+    if (seqEditState.rafId) {
+      cancelAnimationFrame(seqEditState.rafId);
+      seqEditState.rafId = null;
+    }
+    nleVids.forEach((v) => {
+      if (v) v.pause();
+    });
+    updateNlePlayBtn();
+  }
+
+  function updateNlePlayheadVisual(autoScroll = false) {
+    const ph = $("seqNlePlayhead");
+    const scroller = $("seqNleTrackScroll");
+    if (!ph) return;
+    const x = Math.max(0, seqEditState.currentGlobalSec * seqEditState.pxPerSec);
+    ph.style.left = `${x}px`;
+    if (autoScroll && scroller) {
+      const vw = scroller.clientWidth;
+      if (x < scroller.scrollLeft + 24) {
+        scroller.scrollLeft = Math.max(0, x - 40);
+      } else if (x > scroller.scrollLeft + vw - 40) {
+        scroller.scrollLeft = Math.max(0, x - vw + 80);
+      }
+    }
+  }
+
+  function updateNleTimecodeUI(clip, localSec) {
+    const gt = $("seqNleGlobalTime");
+    const ct = $("seqPreviewTime");
+    const ov = $("seqNleOverlayLabel");
+    if (gt) {
+      gt.textContent = `${fmtTimecode(seqEditState.currentGlobalSec)} / ${fmtTimecode(seqEditState.totalDur)}`;
+    }
+    if (clip) {
+      const ls = Number.isFinite(localSec) ? localSec : clip.trimStart;
+      if (ct) {
+        ct.textContent = `クリップ内 ${ls.toFixed(2)}s / ${clip.srcDur.toFixed(2)}s (${clip.trimStart.toFixed(2)}〜${clip.trimEnd.toFixed(2)}s)`;
+      }
+      if (ov) {
+        ov.textContent = `${clip.label} [${clip.fitMode === "crop" ? "Crop" : "Pad"}]`;
+      }
+    } else {
+      if (ct) ct.textContent = "クリップ内 0.00s / 0.00s";
+      if (ov) ov.textContent = "—";
+    }
+  }
+
+  function loadVideoAtTime(vid, url, localSec, fitMode, playAfter) {
+    vid.classList.toggle("fit-crop", fitMode === "crop");
+    const targetSec = Math.max(0, Number.isFinite(localSec) ? localSec : 0);
+    const sameUrl = vid.dataset.loadedUrl === url;
+    const applySeek = () => {
+      try {
+        if (Math.abs((vid.currentTime || 0) - targetSec) > 0.025) {
+          vid.currentTime = targetSec;
+        }
+      } catch {}
+      if (playAfter) {
+        vid.play().catch(() => {});
+      }
+    };
+    if (sameUrl && vid.readyState >= 1) {
+      applySeek();
+    } else {
+      vid.dataset.loadedUrl = url;
+      const onLoaded = () => {
+        vid.removeEventListener("loadedmetadata", onLoaded);
+        applySeek();
+      };
+      vid.addEventListener("loadedmetadata", onLoaded);
+      if (!sameUrl) {
+        vid.src = url;
+        vid.load();
+      }
+    }
+  }
+
+  function preloadStandbyClip(nextIdx) {
+    const standby = getStandbyNleVid();
+    if (!standby) return;
+    if (nextIdx < 0 || nextIdx >= seqEditState.timeline.length) return;
+    const next = seqEditState.timeline[nextIdx];
+    if (standby.dataset.loadedUrl === next.videoUrl) {
+      standby.classList.toggle("fit-crop", next.fitMode === "crop");
+      if (standby.readyState >= 1 && Math.abs((standby.currentTime || 0) - next.trimStart) > 0.08) {
+        try { standby.currentTime = next.trimStart; } catch {}
+      }
+      return;
+    }
+    standby.pause();
+    loadVideoAtTime(standby, next.videoUrl, next.trimStart, next.fitMode, false);
+  }
+
+  function setActiveTargetFromClip(clip) {
+    if (!clip) {
+      seqEditState.activeTarget = null;
+      $("btnSeqMarkStart").disabled = true;
+      $("btnSeqMarkEnd").disabled = true;
+      $("btnSeqClearTrim").disabled = true;
+      return;
+    }
+    seqEditState.activeTarget =
+      clip.type === "cut" ? { type: "cut", cut_id: clip.id } : { type: "insert", id: clip.id };
+    $("btnSeqMarkStart").disabled = false;
+    $("btnSeqMarkEnd").disabled = false;
+    $("btnSeqClearTrim").disabled = false;
+  }
+
+  function highlightActiveClipUI() {
+    const t = seqEditState.activeTarget;
+    const activeKey = t ? (t.type === "cut" ? `cut:${t.cut_id}` : `ins:${t.id}`) : null;
+    document.querySelectorAll("#seqNleTrack .nle-clip").forEach((el) => {
+      el.classList.toggle("is-selected", el.dataset.key === activeKey);
+    });
+    document.querySelectorAll("#seqInsertsList .seq-row").forEach((el) => {
+      el.classList.toggle("seq-row-active", t && t.type === "insert" && el.dataset.insId === t.id);
+    });
+    document.querySelectorAll("#seqCutsList .seq-row").forEach((el) => {
+      el.classList.toggle("seq-row-active", t && t.type === "cut" && el.dataset.cutId === t.cut_id);
+    });
+  }
+
+  function seekNleGlobal(gSec, opts = {}) {
+    const tl = seqEditState.timeline;
+    const emptyEl = $("seqNleEmptyOverlay");
+    if (!tl.length) {
+      if (emptyEl) emptyEl.classList.remove("hidden");
+      seqEditState.currentIdx = -1;
+      seqEditState.currentGlobalSec = 0;
+      setActiveTargetFromClip(null);
+      updateNleTimecodeUI(null, 0);
+      updateNlePlayheadVisual(false);
+      return;
+    }
+    if (emptyEl) emptyEl.classList.add("hidden");
+    seqEditState.standaloneClip = null;
+
+    const clamped = Math.max(0, Math.min(seqEditState.totalDur, Number.isFinite(gSec) ? gSec : 0));
+    let idx = tl.length - 1;
+    for (let i = 0; i < tl.length; i++) {
+      if (clamped < tl[i].globalEnd - 0.0005 || i === tl.length - 1) {
+        idx = i;
+        break;
+      }
+    }
+    const clip = tl[idx];
+    const localSec = Math.min(clip.trimEnd, Math.max(clip.trimStart, clip.trimStart + (clamped - clip.globalStart)));
+    seqEditState.currentIdx = idx;
+    seqEditState.currentGlobalSec = clamped;
+    setActiveTargetFromClip(clip);
+
+    const shouldPlay = opts.autoPlay === true || (opts.keepPlaying && seqEditState.playing);
+    if (!shouldPlay && !opts.keepPlaying) {
+      pauseNlePlayback();
+    }
+    const activeVid = getActiveNleVid();
+    const standbyVid = getStandbyNleVid();
+    if (standbyVid) standbyVid.pause();
+    loadVideoAtTime(activeVid, clip.videoUrl, localSec, clip.fitMode, shouldPlay);
+    preloadStandbyClip(idx + 1);
+    updateNleTimecodeUI(clip, localSec);
+    updateNlePlayheadVisual(!!opts.autoScroll);
+    highlightActiveClipUI();
+
+    if (shouldPlay) {
+      seqEditState.playing = true;
+      updateNlePlayBtn();
+      startNleTicker();
+    }
+  }
+
+  function startNleTicker() {
+    if (seqEditState.rafId) cancelAnimationFrame(seqEditState.rafId);
+    const tick = () => {
+      if (!seqEditState.playing) {
+        seqEditState.rafId = null;
+        return;
+      }
+      const vid = getActiveNleVid();
+      // Standalone mode (when previewing a disabled insert or out-of-range cut)
+      if (seqEditState.standaloneClip) {
+        const sc = seqEditState.standaloneClip;
+        const cur = Number.isFinite(vid.currentTime) ? vid.currentTime : sc.trimStart;
+        updateNleTimecodeUI(sc, cur);
+        if (cur >= sc.trimEnd - 0.03 || vid.ended) {
+          pauseNlePlayback();
+          return;
+        }
+        seqEditState.rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      const tl = seqEditState.timeline;
+      const idx = seqEditState.currentIdx;
+      if (idx < 0 || idx >= tl.length) {
+        pauseNlePlayback();
+        return;
+      }
+      const clip = tl[idx];
+      const curLocal = Number.isFinite(vid.currentTime) ? vid.currentTime : clip.trimStart;
+      const gNow = Math.min(clip.globalEnd, clip.globalStart + Math.max(0, curLocal - clip.trimStart));
+      seqEditState.currentGlobalSec = gNow;
+      updateNleTimecodeUI(clip, curLocal);
+      updateNlePlayheadVisual(true);
+
+      if (seqEditState.stopAtGlobalSec != null && gNow >= seqEditState.stopAtGlobalSec) {
+        pauseNlePlayback();
+        return;
+      }
+
+      if (curLocal >= clip.trimEnd - 0.035 || vid.ended) {
+        const nextIdx = idx + 1;
+        if (nextIdx < tl.length) {
+          const next = tl[nextIdx];
+          const standby = getStandbyNleVid();
+          const oldActive = vid;
+          seqEditState.activeSlot = 1 - seqEditState.activeSlot;
+          seqEditState.currentIdx = nextIdx;
+          seqEditState.currentGlobalSec = next.globalStart;
+          setActiveTargetFromClip(next);
+
+          oldActive.pause();
+          oldActive.classList.remove("is-active");
+          standby.classList.add("is-active");
+          loadVideoAtTime(standby, next.videoUrl, next.trimStart, next.fitMode, true);
+          preloadStandbyClip(nextIdx + 1);
+          updateNleTimecodeUI(next, next.trimStart);
+          updateNlePlayheadVisual(true);
+          highlightActiveClipUI();
+        } else {
+          seqEditState.currentGlobalSec = seqEditState.totalDur;
+          updateNlePlayheadVisual(false);
+          pauseNlePlayback();
+          return;
+        }
+      }
+      seqEditState.rafId = requestAnimationFrame(tick);
+    };
+    seqEditState.rafId = requestAnimationFrame(tick);
+  }
+
+  function renderNleTimeline() {
+    updateSeqEditHeaderMeta();
+    const ruler = $("seqNleRuler");
+    const track = $("seqNleTrack");
+    const canvas = $("seqNleCanvas");
+    if (!ruler || !track || !canvas) return;
+
+    const tl = seqEditState.timeline;
+    const px = seqEditState.pxPerSec;
+    const totalW = Math.max(($("seqNleTrackScroll")?.clientWidth || 720) - 2, Math.ceil(seqEditState.totalDur * px) + 40);
+    canvas.style.width = `${totalW}px`;
+
+    // Time ruler ticks adapted to zoom level
+    ruler.innerHTML = "";
+    const step = px >= 80 ? 1 : px >= 40 ? 2 : 5;
+    const maxSec = Math.max(step, Math.ceil(seqEditState.totalDur) + step);
+    for (let s = 0; s <= maxSec; s += step) {
+      const tick = document.createElement("div");
+      tick.className = "nle-tick";
+      tick.style.left = `${s * px}px`;
+      const mm = Math.floor(s / 60);
+      const ss = s % 60;
+      tick.textContent = `${mm}:${String(ss).padStart(2, "0")}`;
+      ruler.appendChild(tick);
+    }
+
+    // Visual clip blocks with left/right trim drag handles
+    track.innerHTML = "";
+    const activeT = seqEditState.activeTarget;
+    const activeKey = activeT ? (activeT.type === "cut" ? `cut:${activeT.cut_id}` : `ins:${activeT.id}`) : null;
+    for (const it of tl) {
+      const el = document.createElement("div");
+      el.className = `nle-clip${it.type === "insert" ? " is-insert" : ""}${it.key === activeKey ? " is-selected" : ""}`;
+      el.dataset.key = it.key;
+      const leftPx = it.globalStart * px;
+      const widthPx = Math.max(24, it.usedDur * px);
+      el.style.left = `${leftPx}px`;
+      el.style.width = `${widthPx}px`;
+      el.title = `${it.label} (${it.trimStart.toFixed(2)}s 〜 ${it.trimEnd.toFixed(2)}s / 元 ${it.srcDur.toFixed(2)}s)`;
+
+      const hL = document.createElement("div");
+      hL.className = "nle-handle nle-handle-l";
+      hL.title = "ドラッグで開始点をトリム";
+      const hR = document.createElement("div");
+      hR.className = "nle-handle nle-handle-r";
+      hR.title = "ドラッグで終了点をトリム";
+
+      const body = document.createElement("div");
+      body.className = "nle-clip-body";
+      body.innerHTML = `
+        <div class="nle-clip-name">${escapeHtml(it.shortLabel)}</div>
+        <div class="nle-clip-meta">${it.usedDur.toFixed(2)}s${it.isTrimmed ? " ✂" : ""} · ${it.fitMode === "crop" ? "Crop" : "Pad"}</div>
+      `;
+
+      const startTrimDrag = (side, e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        pauseNlePlayback();
+        seqEditState.trimDrag = {
+          side,
+          item: it,
+          startX: e.clientX,
+          origStart: it.trimStart,
+          origEnd: it.trimEnd,
+          handleEl: side === "left" ? hL : hR,
+        };
+        (side === "left" ? hL : hR).classList.add("is-dragging");
+        setActiveTargetFromClip(it);
+        highlightActiveClipUI();
+        const tip = $("seqNleOverlayTrimTip");
+        if (tip) {
+          tip.textContent = side === "left" ? `開始: ${it.trimStart.toFixed(2)}s` : `終了: ${it.trimEnd.toFixed(2)}s`;
+          tip.classList.remove("hidden");
+        }
+      };
+      hL.addEventListener("pointerdown", (e) => startTrimDrag("left", e));
+      hR.addEventListener("pointerdown", (e) => startTrimDrag("right", e));
+
+      el.appendChild(hL);
+      el.appendChild(body);
+      el.appendChild(hR);
+      track.appendChild(el);
+    }
+
+    const emptyEl = $("seqNleEmptyOverlay");
+    if (emptyEl) emptyEl.classList.toggle("hidden", tl.length > 0 || !!seqEditState.standaloneClip);
+    updateNlePlayheadVisual(false);
+  }
+
+  function applyTrimValueToSource(item, newStart, newEnd) {
+    const rStart = Math.round(newStart * 100) / 100;
+    const rEnd = Math.round(newEnd * 100) / 100;
+    if (item.type === "cut") {
+      const ce = seqEditState.cutEdits[item.id] || {
+        cut_id: item.id,
+        trim_start_sec: null,
+        trim_end_sec: null,
+        fit_mode: item.fitMode || "pad",
+      };
+      ce.trim_start_sec = rStart <= 0.01 ? null : rStart;
+      const defaultEnd = item.autoTrimEnd != null ? item.autoTrimEnd : item.srcDur;
+      ce.trim_end_sec = Math.abs(rEnd - defaultEnd) <= 0.02 ? null : rEnd;
+      if (ce.trim_start_sec == null && ce.trim_end_sec == null && (ce.fit_mode || "pad") === "pad") {
+        delete seqEditState.cutEdits[item.id];
+      } else {
+        seqEditState.cutEdits[item.id] = ce;
+      }
+    } else {
+      const ins = seqEditState.inserts.find((x) => x.id === item.id);
+      if (ins) {
+        ins.trim_start_sec = rStart <= 0.01 ? null : rStart;
+        ins.trim_end_sec = Math.abs(rEnd - item.srcDur) <= 0.02 ? null : rEnd;
+      }
+    }
+  }
+
+  function resetSeqPreviewPlayer() {
+    pauseNlePlayback();
+    nleVids.forEach((v) => {
+      if (!v) return;
+      v.removeAttribute("src");
+      v.dataset.loadedUrl = "";
+      v.load();
+    });
+    seqEditState.activeTarget = null;
+    seqEditState.standaloneClip = null;
+    seqEditState.currentIdx = -1;
+    seqEditState.currentGlobalSec = 0;
+    updateNleTimecodeUI(null, 0);
+    $("btnSeqMarkStart").disabled = true;
+    $("btnSeqMarkEnd").disabled = true;
+    $("btnSeqClearTrim").disabled = true;
+  }
+
+  function selectSeqPreviewTarget(target, autoPlay = true) {
+    buildNleTimeline();
+    const key = target.type === "cut" ? `cut:${target.cut_id}` : `ins:${target.id}`;
+    const tlItem = seqEditState.timeline.find((x) => x.key === key);
+    if (tlItem) {
+      seekNleGlobal(tlItem.globalStart, { autoPlay, autoScroll: true });
+      return;
+    }
+    // Fallback for out-of-range cut or disabled insert: play standalone so user can still inspect/trim it
+    let clip = null;
+    if (target.type === "cut") {
+      const c = (seqEditState.overview?.cuts || []).find((x) => x.cut_id === target.cut_id);
+      if (!c || !c.video_url) return showToast("このカットには生成済み動画がありません");
+      const ce = seqEditState.cutEdits[c.cut_id] || {};
+      const srcDur = Math.max(0.1, c.duration_sec || 0);
+      clip = {
+        key,
+        type: "cut",
+        id: c.cut_id,
+        label: `Cut ${c.cut_number}${c.cut_name ? ` — ${c.cut_name}` : ""} (単体プレビュー)`,
+        videoUrl: c.video_url,
+        srcDur,
+        trimStart: ce.trim_start_sec ?? 0,
+        trimEnd: ce.trim_end_sec ?? c.auto_trim_end_sec ?? srcDur,
+        fitMode: ce.fit_mode === "crop" ? "crop" : "pad",
+      };
+    } else {
+      const ins = seqEditState.inserts.find((x) => x.id === target.id);
+      if (!ins || !ins.video_url) return showToast("外部動画ファイルが見つかりません");
+      const srcDur = Math.max(0.1, ins.duration_sec || 1);
+      clip = {
+        key,
+        type: "insert",
+        id: ins.id,
+        label: `外部動画: ${ins.name || ins.orig_name} (単体プレビュー)`,
+        videoUrl: ins.video_url,
+        srcDur,
+        trimStart: ins.trim_start_sec ?? 0,
+        trimEnd: ins.trim_end_sec ?? srcDur,
+        fitMode: ins.fit_mode === "crop" ? "crop" : "pad",
+      };
+    }
+    pauseNlePlayback();
+    seqEditState.standaloneClip = clip;
+    setActiveTargetFromClip(clip);
+    const emptyEl = $("seqNleEmptyOverlay");
+    if (emptyEl) emptyEl.classList.add("hidden");
+    loadVideoAtTime(getActiveNleVid(), clip.videoUrl, clip.trimStart, clip.fitMode, autoPlay);
+    updateNleTimecodeUI(clip, clip.trimStart);
+    highlightActiveClipUI();
+    if (autoPlay) {
+      seqEditState.playing = true;
+      updateNlePlayBtn();
+      startNleTicker();
+    }
+  }
+
+  function renderSeqEditLists() {
+    renderSeqInsertsList();
+    renderSeqCutsList();
+    renderNleTimeline();
+    highlightActiveClipUI();
+  }
+
+  function renderSeqInsertsList() {
+    const wrap = $("seqInsertsList");
+    wrap.innerHTML = "";
+    if (!seqEditState.inserts.length) {
+      wrap.innerHTML = `<div class="hint" style="margin:2px 0">外部動画はまだ登録されていません（オープニング・アイキャッチ・エンディング等を追加できます）。</div>`;
+      return;
+    }
+    const cuts = seqEditState.overview?.cuts || [];
+    for (const ins of seqEditState.inserts) {
+      const row = document.createElement("div");
+      const isAct = seqEditState.activeTarget && seqEditState.activeTarget.type === "insert" && seqEditState.activeTarget.id === ins.id;
+      row.className = `seq-row${isAct ? " seq-row-active" : ""}${ins.enabled ? "" : " seq-row-muted"}`;
+      row.dataset.insId = ins.id;
+
+      const durText = ins.duration_sec ? `${ins.duration_sec}s` : "読込中/不明";
+      const dimText = ins.width && ins.height ? `${ins.width}×${ins.height}` : "";
+      const cutOptsHtml = cuts
+        .map((c) => {
+          const sel = ins.after_cut_id === c.cut_id || (!ins.after_cut_id && ins.after_cut_number === c.cut_number) ? "selected" : "";
+          return `<option value="${escapeHtml(c.cut_id)}" ${sel}>Cut ${c.cut_number}${c.cut_name ? `: ${escapeHtml(c.cut_name)}` : ""}</option>`;
+        })
+        .join("");
+
+      row.innerHTML = `
+        <label class="seq-field-inline" title="連続レンダリングに含める">
+          <input type="checkbox" data-f="enabled" ${ins.enabled ? "checked" : ""} />
+        </label>
+        <div class="seq-field-inline">
+          <input type="text" data-f="name" value="${escapeHtml(ins.name || "")}" placeholder="名称 (例: オープニング)" />
+        </div>
+        <div class="seq-field-inline">
+          <select data-f="position">
+            <option value="opening" ${ins.position === "opening" ? "selected" : ""}>オープニング（最初）</option>
+            <option value="after_cut" ${ins.position === "after_cut" ? "selected" : ""}>カットの後（間）</option>
+            <option value="ending" ${ins.position === "ending" ? "selected" : ""}>エンディング（終わり）</option>
+          </select>
+        </div>
+        <div class="seq-field-inline ${ins.position === "after_cut" ? "" : "hidden"}" data-wrap="after_cut">
+          <select data-f="after_cut_id">${cutOptsHtml}</select>
+        </div>
+        <label class="seq-field-inline">順
+          <input type="number" data-f="order" value="${ins.order ?? 0}" step="1" style="width:48px" />
+        </label>
+        <label class="seq-field-inline">開始(s)
+          <input type="number" data-f="trim_start_sec" value="${ins.trim_start_sec ?? ""}" min="0" step="0.05" placeholder="0.00" />
+        </label>
+        <label class="seq-field-inline">終了(s)
+          <input type="number" data-f="trim_end_sec" value="${ins.trim_end_sec ?? ""}" min="0" step="0.05" placeholder="${ins.duration_sec ?? "フル"}" />
+        </label>
+        <div class="seq-field-inline">
+          <select data-f="fit_mode" title="画面比率が異なる場合の合わせ方">
+            <option value="pad" ${(ins.fit_mode || "pad") === "pad" ? "selected" : ""}>Pad (黒帯)</option>
+            <option value="crop" ${ins.fit_mode === "crop" ? "selected" : ""}>Crop (切抜)</option>
+          </select>
+        </div>
+        <span class="seq-row-sub">${escapeHtml([durText, dimText].filter(Boolean).join(" / "))}</span>
+        <div class="inline-controls" style="margin-left:auto">
+          <button type="button" class="btn btn-xs btn-accent" data-act="preview" title="ここから連続再生">▶</button>
+          <button type="button" class="btn btn-xs btn-danger" data-act="delete" title="削除">🗑</button>
+        </div>
+      `;
+
+      row.querySelector('[data-f="enabled"]').addEventListener("change", (e) => {
+        ins.enabled = e.target.checked;
+        row.classList.toggle("seq-row-muted", !ins.enabled);
+        renderNleTimeline();
+      });
+      row.querySelector('[data-f="name"]').addEventListener("input", (e) => {
+        ins.name = e.target.value;
+        renderNleTimeline();
+      });
+      row.querySelector('[data-f="position"]').addEventListener("change", (e) => {
+        ins.position = e.target.value;
+        if (ins.position === "after_cut" && !ins.after_cut_id && cuts.length) {
+          ins.after_cut_id = cuts[0].cut_id;
+          ins.after_cut_number = cuts[0].cut_number;
+        }
+        renderSeqEditLists();
+      });
+      row.querySelector('[data-f="after_cut_id"]').addEventListener("change", (e) => {
+        ins.after_cut_id = e.target.value;
+        const found = cuts.find((c) => c.cut_id === ins.after_cut_id);
+        ins.after_cut_number = found ? found.cut_number : null;
+        renderNleTimeline();
+      });
+      row.querySelector('[data-f="order"]').addEventListener("input", (e) => {
+        ins.order = parseInt(e.target.value, 10) || 0;
+        renderNleTimeline();
+      });
+      row.querySelector('[data-f="trim_start_sec"]').addEventListener("input", (e) => {
+        ins.trim_start_sec = parseOptionalSec(e.target.value);
+        renderNleTimeline();
+      });
+      row.querySelector('[data-f="trim_end_sec"]').addEventListener("input", (e) => {
+        ins.trim_end_sec = parseOptionalSec(e.target.value);
+        renderNleTimeline();
+      });
+      row.querySelector('[data-f="fit_mode"]').addEventListener("change", (e) => {
+        ins.fit_mode = e.target.value === "crop" ? "crop" : "pad";
+        renderNleTimeline();
+      });
+      row.querySelector('[data-act="preview"]').addEventListener("click", () => {
+        selectSeqPreviewTarget({ type: "insert", id: ins.id }, true);
+      });
+      row.querySelector('[data-act="delete"]').addEventListener("click", () => {
+        seqEditState.inserts = seqEditState.inserts.filter((x) => x.id !== ins.id);
+        if (seqEditState.activeTarget && seqEditState.activeTarget.type === "insert" && seqEditState.activeTarget.id === ins.id) {
+          resetSeqPreviewPlayer();
+        }
+        renderSeqEditLists();
+      });
+      wrap.appendChild(row);
+    }
+  }
+
+  function renderSeqCutsList() {
+    const wrap = $("seqCutsList");
+    wrap.innerHTML = "";
+    const cuts = seqEditState.overview?.cuts || [];
+    if (!cuts.length) {
+      wrap.innerHTML = `<div class="hint">カットがありません。</div>`;
+      return;
+    }
+    const lo = Math.min(parseInt($("renderStartCut").value, 10) || 0, parseInt($("renderEndCut").value, 10) || 0);
+    const hi = Math.max(parseInt($("renderStartCut").value, 10) || 0, parseInt($("renderEndCut").value, 10) || 0);
+    for (const c of cuts) {
+      const ce = seqEditState.cutEdits[c.cut_id] || {
+        cut_id: c.cut_id,
+        trim_start_sec: null,
+        trim_end_sec: null,
+        fit_mode: "pad",
+      };
+      const inRange = c.cut_number >= lo && c.cut_number <= hi;
+      const isAct = seqEditState.activeTarget && seqEditState.activeTarget.type === "cut" && seqEditState.activeTarget.cut_id === c.cut_id;
+      const row = document.createElement("div");
+      row.className = `seq-row${isAct ? " seq-row-active" : ""}${!c.adopted || !c.has_video || !inRange ? " seq-row-muted" : ""}`;
+      row.dataset.cutId = c.cut_id;
+
+      const badges = [];
+      if (!c.adopted) badges.push("採用OFF");
+      if (!inRange) badges.push("範囲外");
+      if (!c.has_video) badges.push("未生成");
+      if (c.duration_sec != null) badges.push(`尺 ${c.duration_sec}s`);
+      if (c.width && c.height) badges.push(`${c.width}×${c.height}`);
+      if (c.auto_trim_end_sec != null) badges.push(`自動連結終了 ${c.auto_trim_end_sec}s`);
+
+      const endPh = c.auto_trim_end_sec != null ? `自動:${c.auto_trim_end_sec}` : (c.duration_sec != null ? `${c.duration_sec}` : "フル");
+      row.innerHTML = `
+        <div class="seq-row-title">
+          <strong>Cut ${c.cut_number}${c.cut_name ? ` — ${escapeHtml(c.cut_name)}` : ""}</strong>
+          <span class="seq-row-sub">${escapeHtml(badges.join(" / "))}</span>
+        </div>
+        <label class="seq-field-inline">開始(s)
+          <input type="number" data-f="trim_start_sec" value="${ce.trim_start_sec ?? ""}" min="0" step="0.05" placeholder="0.00" />
+        </label>
+        <label class="seq-field-inline">終了(s)
+          <input type="number" data-f="trim_end_sec" value="${ce.trim_end_sec ?? ""}" min="0" step="0.05" placeholder="${escapeHtml(endPh)}" />
+        </label>
+        <div class="seq-field-inline">
+          <select data-f="fit_mode" title="画面比率が異なる場合の合わせ方">
+            <option value="pad" ${(ce.fit_mode || "pad") === "pad" ? "selected" : ""}>Pad (黒帯)</option>
+            <option value="crop" ${ce.fit_mode === "crop" ? "selected" : ""}>Crop (切抜)</option>
+          </select>
+        </div>
+        <div class="inline-controls">
+          <button type="button" class="btn btn-xs btn-accent" data-act="preview" ${c.has_video ? "" : "disabled"} title="ここから連続再生">▶</button>
+          <button type="button" class="btn btn-xs" data-act="reset" title="このカットの編集をリセット">↺</button>
+        </div>
+      `;
+
+      const commitEdit = () => {
+        if (ce.trim_start_sec == null && ce.trim_end_sec == null && (ce.fit_mode || "pad") === "pad") {
+          delete seqEditState.cutEdits[c.cut_id];
+        } else {
+          seqEditState.cutEdits[c.cut_id] = { ...ce };
+        }
+        renderNleTimeline();
+      };
+      row.querySelector('[data-f="trim_start_sec"]').addEventListener("input", (e) => {
+        ce.trim_start_sec = parseOptionalSec(e.target.value);
+        commitEdit();
+      });
+      row.querySelector('[data-f="trim_end_sec"]').addEventListener("input", (e) => {
+        ce.trim_end_sec = parseOptionalSec(e.target.value);
+        commitEdit();
+      });
+      row.querySelector('[data-f="fit_mode"]').addEventListener("change", (e) => {
+        ce.fit_mode = e.target.value === "crop" ? "crop" : "pad";
+        commitEdit();
+      });
+      row.querySelector('[data-act="preview"]').addEventListener("click", () => {
+        selectSeqPreviewTarget({ type: "cut", cut_id: c.cut_id }, true);
+      });
+      row.querySelector('[data-act="reset"]').addEventListener("click", () => {
+        delete seqEditState.cutEdits[c.cut_id];
+        renderSeqEditLists();
+      });
+      wrap.appendChild(row);
+    }
+  }
+
+  async function uploadExternalSeqVideos(fileList) {
+    if (!state.project || !fileList || !fileList.length) return;
+    const defaultPos = $("seqInsertDefaultPos").value || "opening";
+    const cuts = seqEditState.overview?.cuts || [];
+    for (const file of [...fileList]) {
+      try {
+        showToast(`外部動画をアップロード中: ${file.name}...`);
+        const res = await api(`/api/projects/${state.project.id}/assets`, {
+          method: "POST",
+          headers: {
+            "X-Filename": encodeURIComponent(file.name),
+            "X-Kind": "seq_video",
+            "Content-Type": file.type || "application/octet-stream",
+          },
+          body: file,
+        });
+        const asset = res.asset;
+        const baseName = file.name.replace(/\.[^.]+$/, "");
+        const maxOrder = seqEditState.inserts
+          .filter((i) => i.position === defaultPos)
+          .reduce((m, i) => Math.max(m, i.order ?? 0), -1);
+        const newIns = {
+          id: `ins_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          name: baseName,
+          asset_id: asset.id,
+          orig_name: asset.orig_name,
+          position: defaultPos,
+          after_cut_id: defaultPos === "after_cut" && cuts.length ? cuts[0].cut_id : null,
+          after_cut_number: defaultPos === "after_cut" && cuts.length ? cuts[0].cut_number : null,
+          order: maxOrder + 1,
+          enabled: true,
+          trim_start_sec: null,
+          trim_end_sec: null,
+          fit_mode: "pad",
+          exists: true,
+          video_url: `/api/projects/${state.project.id}/assets/${asset.id}`,
+          duration_sec: null,
+          width: null,
+          height: null,
+        };
+        seqEditState.inserts.push(newIns);
+        renderSeqEditLists();
+        // Probe metadata asynchronously via browser video element for immediate timeline placement
+        const probeVid = document.createElement("video");
+        probeVid.preload = "metadata";
+        probeVid.src = newIns.video_url;
+        probeVid.onloadedmetadata = () => {
+          if (Number.isFinite(probeVid.duration)) {
+            newIns.duration_sec = Math.round(probeVid.duration * 100) / 100;
+          }
+          if (probeVid.videoWidth && probeVid.videoHeight) {
+            newIns.width = probeVid.videoWidth;
+            newIns.height = probeVid.videoHeight;
+          }
+          renderSeqEditLists();
+          if (seqEditState.currentIdx < 0 && seqEditState.timeline.length) {
+            seekNleGlobal(0, { autoPlay: false });
+          }
+        };
+        showToast(`外部動画「${baseName}」を追加しました`);
+      } catch (e) {
+        showToast(`アップロード失敗 (${file.name}): ${e.message}`, 5000);
+      }
+    }
+  }
+
+  function fitNleZoomToViewport() {
+    const scroller = $("seqNleTrackScroll");
+    if (!scroller || seqEditState.totalDur <= 0.1) return;
+    const vw = Math.max(320, scroller.clientWidth - 48);
+    const ideal = Math.max(20, Math.min(150, Math.floor(vw / seqEditState.totalDur)));
+    seqEditState.pxPerSec = ideal;
+    $("seqNleZoom").value = ideal;
+    renderNleTimeline();
+  }
+
+  function closeSeqEditModal() {
+    resetSeqPreviewPlayer();
+    $("seqEditModal").classList.add("hidden");
+  }
+
+  async function openSeqEditModal() {
+    if (!state.project) return showToast("プロジェクトが選択されていません");
+    try {
+      const ov = await api(`/api/projects/${state.project.id}/sequence-edit`);
+      seqEditState.overview = ov;
+      seqEditState.cutEdits = {};
+      for (const c of ov.cuts || []) {
+        if (c.trim_start_sec != null || c.trim_end_sec != null || (c.fit_mode && c.fit_mode !== "pad")) {
+          seqEditState.cutEdits[c.cut_id] = {
+            cut_id: c.cut_id,
+            trim_start_sec: c.trim_start_sec,
+            trim_end_sec: c.trim_end_sec,
+            fit_mode: c.fit_mode || "pad",
+          };
+        }
+      }
+      seqEditState.inserts = (ov.inserts || []).map((x) => ({ ...x }));
+      resetSeqPreviewPlayer();
+      setNleVolume(parseFloat($("seqNleVolume").value) || 1);
+      $("seqEditModal").classList.remove("hidden");
+      renderSeqEditLists();
+      fitNleZoomToViewport();
+      if (seqEditState.timeline.length > 0) {
+        seekNleGlobal(0, { autoPlay: false });
+      }
+    } catch (e) {
+      showToast(`カット編集の読込失敗: ${e.message}`, 5000);
+    }
+  }
+
+  async function saveSeqEditConfig() {
+    if (!state.project) return false;
+    const payload = {
+      cut_edits: seqEditState.cutEdits,
+      inserts: seqEditState.inserts.map((ins) => ({
+        id: ins.id,
+        name: ins.name || "",
+        asset_id: ins.asset_id,
+        position: ins.position || "opening",
+        after_cut_id: ins.position === "after_cut" ? ins.after_cut_id : null,
+        after_cut_number: ins.position === "after_cut" ? ins.after_cut_number : null,
+        order: ins.order ?? 0,
+        enabled: ins.enabled !== false,
+        trim_start_sec: ins.trim_start_sec,
+        trim_end_sec: ins.trim_end_sec,
+        fit_mode: ins.fit_mode || "pad",
+      })),
+    };
+    const updated = await api(`/api/projects/${state.project.id}/sequence-edit`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    seqEditState.overview = updated;
+    await loadProject(state.project.id, { preserveForm: true });
+    showToast("カット編集を保存しました");
+    return true;
+  }
+
+  $("btnOpenSeqEdit").addEventListener("click", openSeqEditModal);
+  $("btnCloseSeqEdit").addEventListener("click", closeSeqEditModal);
+  $("btnCancelSeqEdit").addEventListener("click", closeSeqEditModal);
+  $("seqEditModal").addEventListener("click", (e) => {
+    if (e.target === $("seqEditModal")) closeSeqEditModal();
+  });
+  $("btnSeqEditOpenProjDetails").addEventListener("click", () => {
+    openProjectDetailsModal();
+  });
+
+  // NLE Transport Controls
+  function toggleNlePlayPause() {
+    if (seqEditState.playing) {
+      pauseNlePlayback();
+      return;
+    }
+    if (seqEditState.standaloneClip) {
+      seqEditState.playing = true;
+      updateNlePlayBtn();
+      getActiveNleVid().play().catch(() => {});
+      startNleTicker();
+      return;
+    }
+    if (!seqEditState.timeline.length) return;
+    const startSec = seqEditState.currentGlobalSec >= seqEditState.totalDur - 0.05 ? 0 : seqEditState.currentGlobalSec;
+    seekNleGlobal(startSec, { autoPlay: true, autoScroll: true });
+  }
+  $("btnNlePlayPause").addEventListener("click", toggleNlePlayPause);
+  $("btnNleToStart").addEventListener("click", () => {
+    if (!seqEditState.timeline.length) return;
+    seekNleGlobal(0, { autoPlay: false, autoScroll: true });
+  });
+  $("btnNlePrevClip").addEventListener("click", () => {
+    const tl = seqEditState.timeline;
+    if (!tl.length) return;
+    const idx = Math.max(0, seqEditState.currentIdx);
+    const curClip = tl[idx];
+    const targetIdx = seqEditState.currentGlobalSec > curClip.globalStart + 0.35 ? idx : Math.max(0, idx - 1);
+    seekNleGlobal(tl[targetIdx].globalStart, { keepPlaying: true, autoScroll: true });
+  });
+  $("btnNleNextClip").addEventListener("click", () => {
+    const tl = seqEditState.timeline;
+    if (!tl.length) return;
+    const nextIdx = Math.min(tl.length - 1, Math.max(0, seqEditState.currentIdx) + 1);
+    seekNleGlobal(tl[nextIdx].globalStart, { keepPlaying: true, autoScroll: true });
+  });
+  function stepNleSeconds(deltaSec) {
+    pauseNlePlayback();
+    if (seqEditState.standaloneClip) {
+      const sc = seqEditState.standaloneClip;
+      const vid = getActiveNleVid();
+      const next = Math.max(0, Math.min(sc.srcDur, (vid.currentTime || 0) + deltaSec));
+      vid.currentTime = next;
+      updateNleTimecodeUI(sc, next);
+      return;
+    }
+    if (!seqEditState.timeline.length) return;
+    seekNleGlobal(seqEditState.currentGlobalSec + deltaSec, { autoPlay: false, autoScroll: true });
+  }
+  $("btnNleStepBack").addEventListener("click", () => stepNleSeconds(-1 / 24));
+  $("btnNleStepFwd").addEventListener("click", () => stepNleSeconds(1 / 24));
+  $("btnNleJoinPreview").addEventListener("click", () => {
+    const tl = seqEditState.timeline;
+    if (!tl.length) return;
+    const idx = Math.max(0, seqEditState.currentIdx);
+    const clip = tl[idx];
+    const boundary = clip.globalEnd;
+    const startFrom = Math.max(0, boundary - 2.0);
+    const stopAt = Math.min(seqEditState.totalDur, boundary + 2.0);
+    seqEditState.stopAtGlobalSec = stopAt < seqEditState.totalDur - 0.05 ? stopAt : null;
+    seekNleGlobal(startFrom, { autoPlay: true, autoScroll: true });
+  });
+  $("seqNleVolume").addEventListener("input", (e) => {
+    setNleVolume(parseFloat(e.target.value));
+  });
+  $("seqNleZoom").addEventListener("input", (e) => {
+    seqEditState.pxPerSec = parseInt(e.target.value, 10) || 55;
+    renderNleTimeline();
+  });
+  $("btnNleZoomFit").addEventListener("click", fitNleZoomToViewport);
+
+  // Timeline Scrubbing & Trim Handle Dragging
+  const nleCanvas = $("seqNleCanvas");
+  function clientXToGlobalSec(clientX) {
+    const rect = nleCanvas.getBoundingClientRect();
+    const x = Math.max(0, clientX - rect.left);
+    return Math.max(0, Math.min(seqEditState.totalDur, x / seqEditState.pxPerSec));
+  }
+  nleCanvas.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".nle-handle") || !seqEditState.timeline.length) return;
+    e.preventDefault();
+    seqEditState.scrubbing = true;
+    const wasPlaying = seqEditState.playing;
+    pauseNlePlayback();
+    seqEditState._resumeAfterScrub = wasPlaying;
+    seekNleGlobal(clientXToGlobalSec(e.clientX), { autoPlay: false });
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (seqEditState.scrubbing) {
+      seekNleGlobal(clientXToGlobalSec(e.clientX), { autoPlay: false });
+      return;
+    }
+    const td = seqEditState.trimDrag;
+    if (!td) return;
+    const deltaSec = (e.clientX - td.startX) / seqEditState.pxPerSec;
+    const tip = $("seqNleOverlayTrimTip");
+    if (td.side === "left") {
+      const newStart = Math.max(0, Math.min(td.origEnd - 0.1, td.origStart + deltaSec));
+      applyTrimValueToSource(td.item, newStart, td.origEnd);
+      if (tip) tip.textContent = `開始: ${newStart.toFixed(2)}s`;
+      loadVideoAtTime(getActiveNleVid(), td.item.videoUrl, newStart, td.item.fitMode, false);
+      renderNleTimeline();
+      updateNleTimecodeUI({ ...td.item, trimStart: newStart, trimEnd: td.origEnd }, newStart);
+    } else {
+      const newEnd = Math.max(td.origStart + 0.1, Math.min(td.item.srcDur, td.origEnd + deltaSec));
+      applyTrimValueToSource(td.item, td.origStart, newEnd);
+      if (tip) tip.textContent = `終了: ${newEnd.toFixed(2)}s`;
+      loadVideoAtTime(getActiveNleVid(), td.item.videoUrl, newEnd, td.item.fitMode, false);
+      renderNleTimeline();
+      updateNleTimecodeUI({ ...td.item, trimStart: td.origStart, trimEnd: newEnd }, newEnd);
+    }
+  });
+  window.addEventListener("pointerup", () => {
+    if (seqEditState.scrubbing) {
+      seqEditState.scrubbing = false;
+      if (seqEditState._resumeAfterScrub) {
+        seqEditState._resumeAfterScrub = false;
+        seekNleGlobal(seqEditState.currentGlobalSec, { autoPlay: true, autoScroll: true });
+      }
+    }
+    if (seqEditState.trimDrag) {
+      const td = seqEditState.trimDrag;
+      if (td.handleEl) td.handleEl.classList.remove("is-dragging");
+      seqEditState.trimDrag = null;
+      const tip = $("seqNleOverlayTrimTip");
+      if (tip) tip.classList.add("hidden");
+      renderSeqEditLists();
+      const updatedItem = seqEditState.timeline.find((x) => x.key === td.item.key);
+      if (updatedItem) {
+        seekNleGlobal(td.side === "left" ? updatedItem.globalStart : Math.max(updatedItem.globalStart, updatedItem.globalEnd - 0.05), { autoPlay: false });
+      }
+    }
+  });
+
+  // Keyboard Shortcuts while Cut Edit Modal is active
+  window.addEventListener("keydown", (e) => {
+    if ($("seqEditModal").classList.contains("hidden")) return;
+    if (!$("projectDetailsModal").classList.contains("hidden")) return;
+    const tag = (e.target && e.target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (e.code === "Space") {
+      e.preventDefault();
+      toggleNlePlayPause();
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      stepNleSeconds(e.shiftKey ? -0.5 : -1 / 24);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      stepNleSeconds(e.shiftKey ? 0.5 : 1 / 24);
+    } else if (e.key === "i" || e.key === "I") {
+      e.preventDefault();
+      $("btnSeqMarkStart").click();
+    } else if (e.key === "o" || e.key === "O") {
+      e.preventDefault();
+      $("btnSeqMarkEnd").click();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      $("btnNleToStart").click();
+    }
+  });
+
+  function mutateActiveSeqTrim(fn) {
+    const t = seqEditState.activeTarget;
+    if (!t) return;
+    if (t.type === "cut") {
+      const ce = seqEditState.cutEdits[t.cut_id] || {
+        cut_id: t.cut_id,
+        trim_start_sec: null,
+        trim_end_sec: null,
+        fit_mode: "pad",
+      };
+      fn(ce);
+      if (ce.trim_start_sec == null && ce.trim_end_sec == null && (ce.fit_mode || "pad") === "pad") {
+        delete seqEditState.cutEdits[t.cut_id];
+      } else {
+        seqEditState.cutEdits[t.cut_id] = ce;
+      }
+    } else {
+      const ins = seqEditState.inserts.find((x) => x.id === t.id);
+      if (!ins) return;
+      fn(ins);
+    }
+    renderSeqEditLists();
+  }
+
+  $("btnSeqMarkStart").addEventListener("click", () => {
+    const sec = Math.round((getActiveNleVid().currentTime || 0) * 100) / 100;
+    mutateActiveSeqTrim((obj) => {
+      obj.trim_start_sec = sec;
+    });
+    const cur = seqEditState.timeline[seqEditState.currentIdx];
+    if (cur) seekNleGlobal(cur.globalStart, { autoPlay: false });
+  });
+  $("btnSeqMarkEnd").addEventListener("click", () => {
+    const sec = Math.round((getActiveNleVid().currentTime || 0) * 100) / 100;
+    mutateActiveSeqTrim((obj) => {
+      obj.trim_end_sec = sec;
+    });
+    const cur = seqEditState.timeline[seqEditState.currentIdx];
+    if (cur) seekNleGlobal(Math.max(cur.globalStart, cur.globalEnd - 0.05), { autoPlay: false });
+  });
+  $("btnSeqClearTrim").addEventListener("click", () => {
+    mutateActiveSeqTrim((obj) => {
+      obj.trim_start_sec = null;
+      obj.trim_end_sec = null;
+    });
+  });
+
+  $("seqInsertFileInput").addEventListener("change", async (e) => {
+    const files = e.target.files;
+    if (files && files.length) {
+      await uploadExternalSeqVideos(files);
+      e.target.value = "";
+    }
+  });
+  const seqDrop = $("seqInsertDropZone");
+  seqDrop.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    seqDrop.classList.add("drag-over");
+  });
+  seqDrop.addEventListener("dragleave", (e) => {
+    if (!seqDrop.contains(e.relatedTarget)) seqDrop.classList.remove("drag-over");
+  });
+  seqDrop.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    seqDrop.classList.remove("drag-over");
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      await uploadExternalSeqVideos(e.dataTransfer.files);
+    }
+  });
+
+  $("btnSaveSeqEdit").addEventListener("click", async () => {
+    try {
+      await saveSeqEditConfig();
+      closeSeqEditModal();
+    } catch (e) {
+      showToast(`保存失敗: ${e.message}`, 5000);
+    }
+  });
+
+  async function runSequenceRender() {
     if (!state.project) return;
     const start_cut = parseInt($("renderStartCut").value, 10) || 0;
     const end_cut = parseInt($("renderEndCut").value, 10) || 0;
@@ -5247,7 +6923,20 @@ function bindEvents() {
     } finally {
       $("btnRenderSeq").disabled = false;
     }
+  }
+
+  $("btnSaveAndRenderSeq").addEventListener("click", async () => {
+    try {
+      await saveSeqEditConfig();
+      closeSeqEditModal();
+      await runSequenceRender();
+    } catch (e) {
+      showToast(`保存失敗: ${e.message}`, 5000);
+    }
   });
+
+  // Sequence rendering
+  $("btnRenderSeq").addEventListener("click", runSequenceRender);
 }
 
 async function init() {

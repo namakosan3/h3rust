@@ -54,6 +54,7 @@
 | フィールド | 型 | 既定値 | 説明 |
 |---|---|---|---|
 | `prompt` | `String` | `""` | キーフレーム／参照画像／効果音の生成プロンプト（空時は JSON 省略、同一 SHA-256 素材間で自動共有） |
+| `negative_prompt` | `String` | `""` | 素材のネガティブプロンプト（空時は JSON 省略、同一 SHA-256 素材間で自動共有） |
 
 ---
 
@@ -92,7 +93,7 @@
 | `PATCH /api/projects/:pid` | `name`, `work_title`, `comment`, `default_width`, `default_height`, `default_fps`, `last_selected_cut_id` の部分更新に対応。更新後の詳細と `created_at` / `updated_at` を返却。 |
 | `POST /api/projects/:pid/cuts` | `scene_number`, `scene_name`, `script`, `dialogue`（配列または文字列）, `sound_effects`, `sfx_files`, `revision_history`, `comment`, `adopted`（既定 `true`）の指定に対応。 |
 | `PATCH /api/projects/:pid/cuts/:cid` | 上記全フィールドおよび `append_revision`（タイムスタンプ付き 1 行追記）に対応し、`cut.updated_at` を自動更新。 |
-| `PATCH /api/projects/:pid/assets/:aid` | キーフレーム／参照画像／効果音などの素材に紐づく `prompt`（生成プロンプト）を更新・保存。 |
+| `PATCH /api/projects/:pid/assets/:aid` | キーフレーム／参照画像／効果音などの素材に紐づく `prompt` / `negative_prompt` を更新・保存。 |
 
 ---
 
@@ -116,9 +117,9 @@
   ```
 
 ### 6-3. 新規ツール：`asset_prompt`
-キーフレーム／参照画像／効果音などの素材（`asset_id`）に紐づく生成プロンプトを取得／更新します（`prompt` 省略で取得）。
-- パラメーター: `project_id`（任意）, `asset_id`（必須）, `prompt`（任意）
-- 返却例: `{"asset_id":"abc123...","prompt":"..."}`
+キーフレーム／参照画像／効果音などの素材（`asset_id`）に紐づく `prompt` / `negative_prompt` を取得／更新します（更新フィールド省略で取得）。
+- パラメーター: `project_id`（任意）, `asset_id`（必須）, `prompt`（任意）, `negative_prompt`（任意）
+- 返却例: `{"asset_id":"abc123...","negative_prompt":"...","prompt":"..."}`
 
 ### 6-4. 既存ツールの修正
 | ツール名 | 修正内容 |

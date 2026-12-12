@@ -237,8 +237,320 @@ pub fn extract_frame_png(
     })
 }
 
-/// Render a seamless stitched video from cuts in `[start_cut..=end_cut]`, skipping any gapped cut numbers.
-/// When cut[i+1] was linked from a mid-point of cut[i], cut[i] is automatically trimmed at that exact point!
+/// Options for sequence rendering.
+#[derive(Debug, Clone)]
+pub struct RenderSequenceOptions {
+    pub out_overrides: HashMap<String, f64>, // optional cut_id -> explicit trim_end_sec
+    pub include_inserts: bool,
+    pub width_override: Option<usize>,
+    pub height_override: Option<usize>,
+    pub fps_override: Option<usize>,
+}
+
+impl Default for RenderSequenceOptions {
+    fn default() -> Self {
+        Self {
+            out_overrides: HashMap::new(),
+            include_inserts: true,
+            width_override: None,
+            height_override: None,
+            fps_override: None,
+        }
+    }
+}
+
+/// Build the FFmpeg video filter chain for a single segment (pure helper, unit-tested).
+pub fn build_segment_video_filter(
+    idx: usize,
+    trim_start_sec: f64,
+    trim_end_sec: f64,
+    trimmed: bool,
+    fit_mode: &str,
+    target_w: usize,
+    target_h: usize,
+    target_fps: usize,
+) -> String {
+    let v_trim = if trimmed {
+        format!(
+            "trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS,",
+            trim_start_sec, trim_end_sec
+        )
+    } else {
+        "setpts=PTS-STARTPTS,".to_string()
+    };
+    let fit = if crate::store::normalize_fit_mode(fit_mode) == "crop" {
+        format!(
+            "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
+            w = target_w,
+            h = target_h
+        )
+    } else {
+        format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black",
+            w = target_w,
+            h = target_h
+        )
+    };
+    format!(
+        "[{i}:v]{vt}{fit},setsar=1,fps={fps},format=yuv420p[v{i}]",
+        i = idx,
+        vt = v_trim,
+        fit = fit,
+        fps = target_fps
+    )
+}
+
+fn resolve_cut_video_for_sequence<'a>(
+    proj: &'a ProjectData,
+    odir: &Path,
+    cut: &crate::store::CutRecord,
+) -> Option<(&'a crate::store::TakeRecord, PathBuf, String)> {
+    let take = cut
+        .active_take_id
+        .as_ref()
+        .and_then(|aid| proj.takes.iter().find(|t| t.id == *aid && t.status == "done"))
+        .or_else(|| {
+            proj.takes
+                .iter()
+                .rev()
+                .find(|t| t.cut_id == cut.id && t.status == "done")
+        })?;
+    // For browser playback prefer preview (H.264), for ffmpeg master is fine when present.
+    let (vpath, preview_name) = if let Some(ref mp) = take.video_master {
+        let p = odir.join(mp);
+        if p.is_file() {
+            let pname = take
+                .video_preview
+                .as_ref()
+                .filter(|pp| odir.join(pp).is_file())
+                .cloned()
+                .unwrap_or_else(|| mp.clone());
+            (p, pname)
+        } else if let Some(ref pp) = take.video_preview {
+            let p2 = odir.join(pp);
+            if p2.is_file() {
+                (p2, pp.clone())
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    } else if let Some(ref pp) = take.video_preview {
+        let p2 = odir.join(pp);
+        if p2.is_file() {
+            (p2, pp.clone())
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    Some((take, vpath, preview_name))
+}
+
+/// Build overview JSON of cuts (with probed video duration + auto-trim hint) and external inserts for sequence editing.
+pub fn build_sequence_edit_overview(
+    cfg: &AppConfig,
+    store: &ProjectStore,
+    proj: &ProjectData,
+) -> Result<JsonValue, String> {
+    let odir = store.outputs_dir(&proj.id)?;
+    let mut sorted_cuts = proj.cuts.clone();
+    sorted_cuts.sort_by_key(|c| c.number);
+
+    struct CutProbeRow {
+        cut: crate::store::CutRecord,
+        take_id: Option<String>,
+        preview_file: Option<String>,
+        probe: Option<VideoProbe>,
+        link_source: Option<crate::store::CutLinkSource>,
+        auto_trim_end_sec: Option<f64>,
+    }
+
+    let mut rows: Vec<CutProbeRow> = Vec::with_capacity(sorted_cuts.len());
+    for cut in sorted_cuts {
+        if let Some((take, vpath, preview_name)) = resolve_cut_video_for_sequence(proj, &odir, &cut) {
+            let probe = probe_video(cfg, &vpath);
+            let link_source = take.link_source.clone().or_else(|| cut.link_source.clone());
+            rows.push(CutProbeRow {
+                cut,
+                take_id: Some(take.id.clone()),
+                preview_file: Some(preview_name),
+                probe: Some(probe),
+                link_source,
+                auto_trim_end_sec: None,
+            });
+        } else {
+            rows.push(CutProbeRow {
+                cut,
+                take_id: None,
+                preview_file: None,
+                probe: None,
+                link_source: None,
+                auto_trim_end_sec: None,
+            });
+        }
+    }
+
+    // Compute auto_trim_end_sec across adopted cuts with video (matching render_cut_sequence logic)
+    let adopted_video_indices: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.cut.adopted && r.probe.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    for pair in adopted_video_indices.windows(2) {
+        let prev_i = pair[0];
+        let next_i = pair[1];
+        if let Some(ref link) = rows[next_i].link_source {
+            let prev_take_id = rows[prev_i].take_id.as_deref().unwrap_or("");
+            let matches_prev =
+                link.source_cut_id == rows[prev_i].cut.id || link.source_take_id == prev_take_id;
+            if matches_prev && !link.is_last_frame && link.point_sec > 0.05 {
+                if let Some(ref pr) = rows[prev_i].probe {
+                    let capped = (link.point_sec.min(pr.duration_sec) * 100.0).round() / 100.0;
+                    rows[prev_i].auto_trim_end_sec = Some(capped);
+                }
+            }
+        }
+    }
+
+    let mut cuts_arr = Vec::with_capacity(rows.len());
+    for r in rows {
+        let edit = proj.sequence_edit.cut_edits.get(&r.cut.id);
+        let mut cm = JsonValue::obj();
+        cm.insert("cut_id".into(), JsonValue::Str(r.cut.id.clone()));
+        cm.insert("cut_number".into(), JsonValue::Number(r.cut.number as f64));
+        cm.insert("cut_name".into(), JsonValue::Str(r.cut.name.clone()));
+        cm.insert("adopted".into(), JsonValue::Bool(r.cut.adopted));
+        cm.insert("has_video".into(), JsonValue::Bool(r.probe.is_some()));
+        cm.insert(
+            "take_id".into(),
+            r.take_id.map(JsonValue::Str).unwrap_or(JsonValue::Null),
+        );
+        cm.insert(
+            "video_url".into(),
+            r.preview_file
+                .map(|f| JsonValue::Str(format!("/api/projects/{}/outputs/{}", proj.id, f)))
+                .unwrap_or(JsonValue::Null),
+        );
+        if let Some(pr) = r.probe {
+            cm.insert(
+                "duration_sec".into(),
+                JsonValue::Number((pr.duration_sec * 100.0).round() / 100.0),
+            );
+            cm.insert("width".into(), JsonValue::Number(pr.width as f64));
+            cm.insert("height".into(), JsonValue::Number(pr.height as f64));
+            cm.insert(
+                "fps".into(),
+                JsonValue::Number((pr.fps * 100.0).round() / 100.0),
+            );
+            cm.insert("has_audio".into(), JsonValue::Bool(pr.has_audio));
+        } else {
+            cm.insert("duration_sec".into(), JsonValue::Null);
+            cm.insert("width".into(), JsonValue::Null);
+            cm.insert("height".into(), JsonValue::Null);
+            cm.insert("fps".into(), JsonValue::Null);
+            cm.insert("has_audio".into(), JsonValue::Null);
+        }
+        cm.insert(
+            "auto_trim_end_sec".into(),
+            r.auto_trim_end_sec
+                .map(JsonValue::Number)
+                .unwrap_or(JsonValue::Null),
+        );
+        cm.insert(
+            "trim_start_sec".into(),
+            edit.and_then(|e| e.trim_start_sec)
+                .map(JsonValue::Number)
+                .unwrap_or(JsonValue::Null),
+        );
+        cm.insert(
+            "trim_end_sec".into(),
+            edit.and_then(|e| e.trim_end_sec)
+                .map(JsonValue::Number)
+                .unwrap_or(JsonValue::Null),
+        );
+        cm.insert(
+            "fit_mode".into(),
+            JsonValue::Str(
+                edit.map(|e| crate::store::normalize_fit_mode(&e.fit_mode))
+                    .unwrap_or_else(|| "pad".to_string()),
+            ),
+        );
+        cuts_arr.push(JsonValue::from_obj(cm));
+    }
+
+    let mut inserts_arr = Vec::with_capacity(proj.sequence_edit.inserts.len());
+    for ins in &proj.sequence_edit.inserts {
+        let mut im = match ins.to_json() {
+            JsonValue::Object(map) => map,
+            _ => JsonValue::obj(),
+        };
+        if let Ok((apath, ameta)) = store.asset_file_path(proj, &ins.asset_id) {
+            let exists = apath.is_file();
+            im.insert("orig_name".into(), JsonValue::Str(ameta.orig_name));
+            im.insert("exists".into(), JsonValue::Bool(exists));
+            im.insert(
+                "video_url".into(),
+                JsonValue::Str(format!("/api/projects/{}/assets/{}", proj.id, ins.asset_id)),
+            );
+            if exists {
+                let pr = probe_video(cfg, &apath);
+                im.insert(
+                    "duration_sec".into(),
+                    JsonValue::Number((pr.duration_sec * 100.0).round() / 100.0),
+                );
+                im.insert("width".into(), JsonValue::Number(pr.width as f64));
+                im.insert("height".into(), JsonValue::Number(pr.height as f64));
+                im.insert(
+                    "fps".into(),
+                    JsonValue::Number((pr.fps * 100.0).round() / 100.0),
+                );
+                im.insert("has_audio".into(), JsonValue::Bool(pr.has_audio));
+            } else {
+                im.insert("duration_sec".into(), JsonValue::Null);
+            }
+        } else {
+            im.insert("orig_name".into(), JsonValue::Str(String::new()));
+            im.insert("exists".into(), JsonValue::Bool(false));
+            im.insert("video_url".into(), JsonValue::Null);
+            im.insert("duration_sec".into(), JsonValue::Null);
+        }
+        inserts_arr.push(JsonValue::from_obj(im));
+    }
+
+    let mut out = JsonValue::obj();
+    out.insert("project_id".into(), JsonValue::Str(proj.id.clone()));
+    out.insert(
+        "render_width".into(),
+        proj.render_width
+            .map(|v| JsonValue::Number(v as f64))
+            .unwrap_or(JsonValue::Null),
+    );
+    out.insert(
+        "render_height".into(),
+        proj.render_height
+            .map(|v| JsonValue::Number(v as f64))
+            .unwrap_or(JsonValue::Null),
+    );
+    out.insert(
+        "render_fps".into(),
+        proj.render_fps
+            .map(|v| JsonValue::Number(v as f64))
+            .unwrap_or(JsonValue::Null),
+    );
+    out.insert("default_width".into(), JsonValue::Number(proj.default_width as f64));
+    out.insert("default_height".into(), JsonValue::Number(proj.default_height as f64));
+    out.insert("default_fps".into(), JsonValue::Number(proj.default_fps as f64));
+    out.insert("cuts".into(), JsonValue::Array(cuts_arr));
+    out.insert("inserts".into(), JsonValue::Array(inserts_arr));
+    Ok(JsonValue::from_obj(out))
+}
+
+/// Render a seamless stitched video from cuts in `[start_cut..=end_cut]` plus configured external inserts.
+/// Honors persisted cut trims, fit_mode (`pad`/`crop`), project render size/FPS, and link auto-trim.
 pub fn render_cut_sequence(
     cfg: &AppConfig,
     store: &ProjectStore,
@@ -246,7 +558,7 @@ pub fn render_cut_sequence(
     start_cut: i32,
     end_cut: i32,
     render_name: &str,
-    out_overrides: &HashMap<String, f64>, // optional cut_id -> explicit trim_end_sec
+    opts: &RenderSequenceOptions,
 ) -> Result<RenderRecord, String> {
     let (lo, hi) = if start_cut <= end_cut {
         (start_cut, end_cut)
@@ -265,90 +577,225 @@ pub fn render_cut_sequence(
 
     let odir = store.outputs_dir(&proj.id)?;
 
-    struct SegInfo {
+    struct CutSegInfo {
         cut_id: String,
         cut_number: i32,
         cut_name: String,
         take_id: String,
         video_path: PathBuf,
         probe: VideoProbe,
+        trim_start_sec: Option<f64>,
         trim_end_sec: Option<f64>,
+        fit_mode: String,
         link_source: Option<crate::store::CutLinkSource>,
     }
 
-    let mut segs: Vec<SegInfo> = Vec::new();
+    let mut cut_segs: Vec<CutSegInfo> = Vec::new();
     for cut in selected_cuts {
-        // Choose active_take_id, or latest completed take for this cut
-        let take_opt = cut
-            .active_take_id
-            .as_ref()
-            .and_then(|aid| proj.takes.iter().find(|t| t.id == *aid && t.status == "done"))
-            .or_else(|| {
-                proj.takes
-                    .iter()
-                    .rev()
-                    .find(|t| t.cut_id == cut.id && t.status == "done")
-            });
-        let Some(take) = take_opt else {
+        let Some((take, vpath, _)) = resolve_cut_video_for_sequence(proj, &odir, &cut) else {
             continue;
         };
-        // Prefer preview MP4 (8-bit H.264) or master MP4 (10-bit HEVC)
-        let vpath = if let Some(ref mp) = take.video_master {
-            let p = odir.join(mp);
-            if p.is_file() {
-                p
-            } else if let Some(ref pp) = take.video_preview {
-                odir.join(pp)
-            } else {
-                continue;
-            }
-        } else if let Some(ref pp) = take.video_preview {
-            odir.join(pp)
-        } else {
-            continue;
-        };
-        if !vpath.is_file() {
-            continue;
-        }
         let probe = probe_video(cfg, &vpath);
         let link_source = take.link_source.clone().or_else(|| cut.link_source.clone());
-        segs.push(SegInfo {
+        let saved_edit = proj.sequence_edit.cut_edits.get(&cut.id);
+        let trim_start_sec = saved_edit.and_then(|e| e.trim_start_sec);
+        let trim_end_sec = opts
+            .out_overrides
+            .get(&cut.id)
+            .copied()
+            .or_else(|| saved_edit.and_then(|e| e.trim_end_sec));
+        let fit_mode = saved_edit
+            .map(|e| crate::store::normalize_fit_mode(&e.fit_mode))
+            .unwrap_or_else(|| "pad".to_string());
+        cut_segs.push(CutSegInfo {
             cut_id: cut.id.clone(),
             cut_number: cut.number,
             cut_name: cut.name.clone(),
             take_id: take.id.clone(),
             video_path: vpath,
             probe,
-            trim_end_sec: out_overrides.get(&cut.id).copied(),
+            trim_start_sec,
+            trim_end_sec,
+            fit_mode,
             link_source,
         });
     }
 
-    if segs.is_empty() {
-        return Err(format!(
-            "カット番号 {}〜{} の範囲に採用済み（採用チェックON）の生成済み動画が見つかりません。",
-            lo, hi
-        ));
-    }
-
-    // Auto-trim cut[i] if cut[i+1] was started from a mid-point of cut[i]!
-    for i in 0..segs.len().saturating_sub(1) {
-        if segs[i].trim_end_sec.is_some() {
+    // Auto-trim cut[i] if cut[i+1] was started from a mid-point of cut[i] and no explicit trim_end was set.
+    for i in 0..cut_segs.len().saturating_sub(1) {
+        if cut_segs[i].trim_end_sec.is_some() {
             continue;
         }
-        if let Some(ref link) = segs[i + 1].link_source {
-            let matches_prev =
-                link.source_cut_id == segs[i].cut_id || link.source_take_id == segs[i].take_id;
+        if let Some(ref link) = cut_segs[i + 1].link_source {
+            let matches_prev = link.source_cut_id == cut_segs[i].cut_id
+                || link.source_take_id == cut_segs[i].take_id;
             if matches_prev && !link.is_last_frame && link.point_sec > 0.05 {
-                let capped = link.point_sec.min(segs[i].probe.duration_sec);
-                segs[i].trim_end_sec = Some(capped);
+                let capped = link.point_sec.min(cut_segs[i].probe.duration_sec);
+                cut_segs[i].trim_end_sec = Some(capped);
             }
         }
     }
 
-    let target_w = segs[0].probe.width;
-    let target_h = segs[0].probe.height;
-    let target_fps = segs[0].probe.fps.round().max(1.0) as usize;
+    enum TimelineSegKind {
+        Cut {
+            cut_id: String,
+            cut_number: i32,
+            cut_name: String,
+            take_id: String,
+        },
+        Insert {
+            insert_id: String,
+            name: String,
+            asset_id: String,
+            position: String,
+        },
+    }
+
+    struct TimelineSeg {
+        kind: TimelineSegKind,
+        label: String,
+        video_path: PathBuf,
+        probe: VideoProbe,
+        trim_start_sec: Option<f64>,
+        trim_end_sec: Option<f64>,
+        fit_mode: String,
+    }
+
+    let resolve_insert_seg = |ins: &crate::store::SequenceInsertClip| -> Result<TimelineSeg, String> {
+        let (apath, ameta) = store.asset_file_path(proj, &ins.asset_id)?;
+        if !apath.is_file() {
+            return Err(format!(
+                "差し込み動画「{}」のファイルが見つかりません (asset_id={})",
+                if ins.name.is_empty() { &ameta.orig_name } else { &ins.name },
+                ins.asset_id
+            ));
+        }
+        let probe = probe_video(cfg, &apath);
+        let disp_name = if ins.name.trim().is_empty() {
+            ameta.orig_name.clone()
+        } else {
+            ins.name.clone()
+        };
+        Ok(TimelineSeg {
+            kind: TimelineSegKind::Insert {
+                insert_id: ins.id.clone(),
+                name: disp_name.clone(),
+                asset_id: ins.asset_id.clone(),
+                position: ins.position.clone(),
+            },
+            label: format!("外部動画「{}」", disp_name),
+            video_path: apath,
+            probe,
+            trim_start_sec: ins.trim_start_sec,
+            trim_end_sec: ins.trim_end_sec,
+            fit_mode: crate::store::normalize_fit_mode(&ins.fit_mode),
+        })
+    };
+
+    let mut timeline: Vec<TimelineSeg> = Vec::new();
+    let enabled_inserts: Vec<(usize, &crate::store::SequenceInsertClip)> = if opts.include_inserts {
+        proj.sequence_edit
+            .inserts
+            .iter()
+            .enumerate()
+            .filter(|(_, ins)| ins.enabled)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // 1. Opening inserts
+    let mut openings: Vec<_> = enabled_inserts
+        .iter()
+        .filter(|(_, ins)| ins.position == "opening")
+        .copied()
+        .collect();
+    openings.sort_by_key(|(idx, ins)| (ins.order, *idx));
+    for (_, ins) in openings {
+        timeline.push(resolve_insert_seg(ins)?);
+    }
+
+    // 2. Cuts interleaved with after_cut inserts
+    let existing_cut_ids: std::collections::HashSet<&str> =
+        proj.cuts.iter().map(|c| c.id.as_str()).collect();
+    for cseg in cut_segs {
+        let cid = cseg.cut_id.clone();
+        let cnum = cseg.cut_number;
+        let label = if cseg.cut_name.trim().is_empty() {
+            format!("Cut {}", cseg.cut_number)
+        } else {
+            format!("Cut {} ({})", cseg.cut_number, cseg.cut_name)
+        };
+        timeline.push(TimelineSeg {
+            kind: TimelineSegKind::Cut {
+                cut_id: cseg.cut_id,
+                cut_number: cseg.cut_number,
+                cut_name: cseg.cut_name,
+                take_id: cseg.take_id,
+            },
+            label,
+            video_path: cseg.video_path,
+            probe: cseg.probe,
+            trim_start_sec: cseg.trim_start_sec,
+            trim_end_sec: cseg.trim_end_sec,
+            fit_mode: cseg.fit_mode,
+        });
+
+        let mut afters: Vec<_> = enabled_inserts
+            .iter()
+            .filter(|(_, ins)| {
+                if ins.position != "after_cut" {
+                    return false;
+                }
+                if let Some(ref acid) = ins.after_cut_id {
+                    if existing_cut_ids.contains(acid.as_str()) {
+                        return acid == &cid;
+                    }
+                }
+                ins.after_cut_number == Some(cnum)
+            })
+            .copied()
+            .collect();
+        afters.sort_by_key(|(idx, ins)| (ins.order, *idx));
+        for (_, ins) in afters {
+            timeline.push(resolve_insert_seg(ins)?);
+        }
+    }
+
+    // 3. Ending inserts
+    let mut endings: Vec<_> = enabled_inserts
+        .iter()
+        .filter(|(_, ins)| ins.position == "ending")
+        .copied()
+        .collect();
+    endings.sort_by_key(|(idx, ins)| (ins.order, *idx));
+    for (_, ins) in endings {
+        timeline.push(resolve_insert_seg(ins)?);
+    }
+
+    if timeline.is_empty() {
+        return Err(format!(
+            "カット番号 {}〜{} の範囲に採用済み（採用チェックON）の生成済み動画および有効な外部動画が見つかりません。",
+            lo, hi
+        ));
+    }
+
+    // Resolve output resolution & FPS: request override -> project render settings -> first clip fallback
+    let target_w = crate::store::normalize_render_dim(
+        opts.width_override
+            .or(proj.render_width)
+            .unwrap_or(timeline[0].probe.width),
+    );
+    let target_h = crate::store::normalize_render_dim(
+        opts.height_override
+            .or(proj.render_height)
+            .unwrap_or(timeline[0].probe.height),
+    );
+    let target_fps = opts
+        .fps_override
+        .or(proj.render_fps)
+        .unwrap_or_else(|| timeline[0].probe.fps.round().max(1.0) as usize)
+        .clamp(1, 120);
 
     let render_id = make_unique_id("render");
     let file_name = format!("{}.mp4", render_id);
@@ -358,7 +805,7 @@ pub fn render_cut_sequence(
 
     let mut cmd = Command::new(&cfg.ffmpeg_exe);
     cmd.args(["-y", "-v", "error"]);
-    for seg in &segs {
+    for seg in &timeline {
         cmd.arg("-i").arg(&seg.video_path);
     }
 
@@ -367,27 +814,43 @@ pub fn render_cut_sequence(
     let mut total_dur = 0.0f64;
     let mut seg_json_arr = Vec::new();
 
-    for (idx, seg) in segs.iter().enumerate() {
-        let use_dur = seg.trim_end_sec.unwrap_or(seg.probe.duration_sec);
+    for (idx, seg) in timeline.iter().enumerate() {
+        let src_dur = seg.probe.duration_sec.max(0.05);
+        let start = seg.trim_start_sec.unwrap_or(0.0).max(0.0);
+        let end = seg.trim_end_sec.unwrap_or(src_dur).min(src_dur);
+        if start >= src_dur - 0.05 {
+            return Err(format!(
+                "{} の開始時間 ({:.2}秒) が動画の長さ ({:.2}秒) を超えています。",
+                seg.label, start, src_dur
+            ));
+        }
+        if end <= start + 0.05 {
+            return Err(format!(
+                "{} の終了時間 ({:.2}秒) は開始時間 ({:.2}秒) より大きくしてください。",
+                seg.label, end, start
+            ));
+        }
+        let use_dur = (end - start).max(0.05);
+        let trimmed = start > 0.001
+            || end < src_dur - 0.001
+            || seg.trim_start_sec.is_some()
+            || seg.trim_end_sec.is_some();
         total_dur += use_dur;
 
-        let v_trim = if let Some(te) = seg.trim_end_sec {
-            format!("trim=start=0:end={:.4},setpts=PTS-STARTPTS,", te)
-        } else {
-            "setpts=PTS-STARTPTS,".to_string()
-        };
-        filters.push(format!(
-            "[{i}:v]{vt}scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps},format=yuv420p[v{i}]",
-            i = idx,
-            vt = v_trim,
-            w = target_w,
-            h = target_h,
-            fps = target_fps
+        filters.push(build_segment_video_filter(
+            idx,
+            start,
+            end,
+            trimmed,
+            &seg.fit_mode,
+            target_w,
+            target_h,
+            target_fps,
         ));
 
         if seg.probe.has_audio {
-            let a_trim = if let Some(te) = seg.trim_end_sec {
-                format!("atrim=start=0:end={:.4},asetpts=PTS-STARTPTS,", te)
+            let a_trim = if trimmed {
+                format!("atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,", start, end)
             } else {
                 "asetpts=PTS-STARTPTS,".to_string()
             };
@@ -399,27 +862,67 @@ pub fn render_cut_sequence(
         } else {
             filters.push(format!(
                 "anullsrc=r=48000:cl=stereo,atrim=0:{dur:.4},asetpts=PTS-STARTPTS[a{i}]",
-                dur = use_dur.max(0.05),
+                dur = use_dur,
                 i = idx
             ));
         }
         concat_inputs.push_str(&format!("[v{i}][a{i}]", i = idx));
 
         let mut sm = JsonValue::obj();
-        sm.insert("cut_id".into(), JsonValue::Str(seg.cut_id.clone()));
-        sm.insert("cut_number".into(), JsonValue::Number(seg.cut_number as f64));
-        sm.insert("cut_name".into(), JsonValue::Str(seg.cut_name.clone()));
-        sm.insert("take_id".into(), JsonValue::Str(seg.take_id.clone()));
-        sm.insert("source_duration_sec".into(), JsonValue::Number((seg.probe.duration_sec * 100.0).round() / 100.0));
-        sm.insert("used_duration_sec".into(), JsonValue::Number((use_dur * 100.0).round() / 100.0));
-        sm.insert("trimmed".into(), JsonValue::Bool(seg.trim_end_sec.is_some()));
+        match &seg.kind {
+            TimelineSegKind::Cut {
+                cut_id,
+                cut_number,
+                cut_name,
+                take_id,
+            } => {
+                sm.insert("kind".into(), JsonValue::Str("cut".into()));
+                sm.insert("cut_id".into(), JsonValue::Str(cut_id.clone()));
+                sm.insert("cut_number".into(), JsonValue::Number(*cut_number as f64));
+                sm.insert("cut_name".into(), JsonValue::Str(cut_name.clone()));
+                sm.insert("take_id".into(), JsonValue::Str(take_id.clone()));
+            }
+            TimelineSegKind::Insert {
+                insert_id,
+                name,
+                asset_id,
+                position,
+            } => {
+                sm.insert("kind".into(), JsonValue::Str("insert".into()));
+                sm.insert("insert_id".into(), JsonValue::Str(insert_id.clone()));
+                sm.insert("name".into(), JsonValue::Str(name.clone()));
+                sm.insert("asset_id".into(), JsonValue::Str(asset_id.clone()));
+                sm.insert("position".into(), JsonValue::Str(position.clone()));
+            }
+        }
+        sm.insert(
+            "fit_mode".into(),
+            JsonValue::Str(crate::store::normalize_fit_mode(&seg.fit_mode)),
+        );
+        sm.insert(
+            "trim_start_sec".into(),
+            JsonValue::Number((start * 100.0).round() / 100.0),
+        );
+        sm.insert(
+            "trim_end_sec".into(),
+            JsonValue::Number((end * 100.0).round() / 100.0),
+        );
+        sm.insert(
+            "source_duration_sec".into(),
+            JsonValue::Number((src_dur * 100.0).round() / 100.0),
+        );
+        sm.insert(
+            "used_duration_sec".into(),
+            JsonValue::Number((use_dur * 100.0).round() / 100.0),
+        );
+        sm.insert("trimmed".into(), JsonValue::Bool(trimmed));
         seg_json_arr.push(JsonValue::from_obj(sm));
     }
 
     filters.push(format!(
         "{}concat=n={}:v=1:a=1[vout][aout]",
         concat_inputs,
-        segs.len()
+        timeline.len()
     ));
     let filter_complex = filters.join(";");
 
@@ -470,6 +973,9 @@ pub fn render_cut_sequence(
         end_cut: hi,
         file_name,
         duration_sec: (final_probe.duration_sec.max(total_dur) * 100.0).round() / 100.0,
+        width: Some(target_w),
+        height: Some(target_h),
+        fps: Some(target_fps),
         segments: JsonValue::Array(seg_json_arr),
     };
     proj.renders.push(rec.clone());

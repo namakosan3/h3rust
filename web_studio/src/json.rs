@@ -64,6 +64,10 @@ impl JsonValue {
         }
     }
 
+    pub fn is_null(&self) -> bool {
+        matches!(self, JsonValue::Null)
+    }
+
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
         self.as_object()?.get(key)
     }

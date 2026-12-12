@@ -214,6 +214,7 @@ pub struct AssetMeta {
     pub size: u64,
     pub created_at: u64,
     pub prompt: String,
+    pub negative_prompt: String,
 }
 
 impl AssetMeta {
@@ -232,6 +233,9 @@ impl AssetMeta {
         if !self.prompt.is_empty() {
             m.insert("prompt".into(), JsonValue::Str(self.prompt.clone()));
         }
+        if !self.negative_prompt.is_empty() {
+            m.insert("negative_prompt".into(), JsonValue::Str(self.negative_prompt.clone()));
+        }
         JsonValue::from_obj(m)
     }
 
@@ -244,6 +248,7 @@ impl AssetMeta {
             size: v.get_u64("size").unwrap_or(0),
             created_at: v.get_u64("created_at").unwrap_or(0),
             prompt: v.get_str("prompt").unwrap_or("").to_string(),
+            negative_prompt: v.get_str("negative_prompt").unwrap_or("").to_string(),
         })
     }
 }
@@ -426,6 +431,62 @@ impl SfxFileEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub created_at: u64,
+    pub content: String,
+}
+
+impl HistoryEntry {
+    pub fn new(content: String, now: u64) -> Self {
+        Self {
+            id: make_unique_id("hist"),
+            created_at: now,
+            content,
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("id".into(), JsonValue::Str(self.id.clone()));
+        m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
+        m.insert("content".into(), JsonValue::Str(self.content.clone()));
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            return Some(Self::new(trimmed.to_string(), now_unix_secs()));
+        }
+        let content = v.get_str("content")?.to_string();
+        if content.trim().is_empty() {
+            return None;
+        }
+        let id = v
+            .get_str("id")
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| make_unique_id("hist"));
+        let created_at = v.get_u64("created_at").unwrap_or_else(now_unix_secs);
+        Some(Self {
+            id,
+            created_at,
+            content,
+        })
+    }
+
+    pub fn parse_array(v: &JsonValue) -> Vec<Self> {
+        v.as_array()
+            .map(|arr| arr.iter().filter_map(Self::from_json).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CutRecord {
     pub id: String,
     pub number: i32,
@@ -437,6 +498,7 @@ pub struct CutRecord {
     pub sound_effects: String,
     pub sfx_files: Vec<SfxFileEntry>,
     pub revision_history: String,
+    pub review_notes: String,
     pub comment: String,
     pub adopted: bool,
     pub active_take_id: Option<String>,
@@ -459,6 +521,7 @@ impl CutRecord {
             sound_effects: String::new(),
             sfx_files: Vec::new(),
             revision_history: String::new(),
+            review_notes: String::new(),
             comment: String::new(),
             adopted: true,
             active_take_id: None,
@@ -484,6 +547,7 @@ impl CutRecord {
             JsonValue::Array(self.sfx_files.iter().map(SfxFileEntry::to_json).collect()),
         );
         m.insert("revision_history".into(), JsonValue::Str(self.revision_history.clone()));
+        m.insert("review_notes".into(), JsonValue::Str(self.review_notes.clone()));
         m.insert("comment".into(), JsonValue::Str(self.comment.clone()));
         m.insert("adopted".into(), JsonValue::Bool(self.adopted));
         m.insert(
@@ -524,6 +588,7 @@ impl CutRecord {
             sound_effects: v.get_str("sound_effects").unwrap_or("").to_string(),
             sfx_files: v.get("sfx_files").map(SfxFileEntry::parse_array).unwrap_or_default(),
             revision_history: v.get_str("revision_history").unwrap_or("").to_string(),
+            review_notes: v.get_str("review_notes").unwrap_or("").to_string(),
             comment: v.get_str("comment").unwrap_or("").to_string(),
             adopted: v.get_bool("adopted").unwrap_or(true),
             active_take_id: v.get_str("active_take_id").map(String::from),
@@ -737,6 +802,224 @@ impl TakeRecord {
 }
 
 #[derive(Debug, Clone)]
+pub struct CutSequenceEdit {
+    pub cut_id: String,
+    pub trim_start_sec: Option<f64>,
+    pub trim_end_sec: Option<f64>,
+    pub fit_mode: String, // "pad" | "crop"
+}
+
+pub fn normalize_fit_mode(s: &str) -> String {
+    if s.trim().eq_ignore_ascii_case("crop") {
+        "crop".to_string()
+    } else {
+        "pad".to_string()
+    }
+}
+
+pub fn normalize_insert_position(s: &str) -> Option<String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "opening" => Some("opening".to_string()),
+        "after_cut" => Some("after_cut".to_string()),
+        "ending" => Some("ending".to_string()),
+        _ => None,
+    }
+}
+
+pub fn normalize_render_dim(v: usize) -> usize {
+    ((v / 2) * 2).clamp(64, 3840)
+}
+
+pub fn align_cut_default_dim(v: usize) -> usize {
+    (((v + 16) / 32) * 32).clamp(256, 1920)
+}
+
+impl CutSequenceEdit {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("cut_id".into(), JsonValue::Str(self.cut_id.clone()));
+        m.insert(
+            "trim_start_sec".into(),
+            self.trim_start_sec
+                .map(JsonValue::Number)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "trim_end_sec".into(),
+            self.trim_end_sec
+                .map(JsonValue::Number)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert("fit_mode".into(), JsonValue::Str(normalize_fit_mode(&self.fit_mode)));
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue, fallback_cut_id: Option<&str>) -> Option<Self> {
+        let cut_id = v
+            .get_str("cut_id")
+            .filter(|s| !s.trim().is_empty())
+            .or(fallback_cut_id)?
+            .to_string();
+        let trim_start_sec = v
+            .get("trim_start_sec")
+            .and_then(JsonValue::as_f64)
+            .filter(|x| x.is_finite() && *x >= 0.0);
+        let trim_end_sec = v
+            .get("trim_end_sec")
+            .and_then(JsonValue::as_f64)
+            .filter(|x| x.is_finite() && *x > 0.0);
+        let fit_mode = normalize_fit_mode(v.get_str("fit_mode").unwrap_or("pad"));
+        Some(Self {
+            cut_id,
+            trim_start_sec,
+            trim_end_sec,
+            fit_mode,
+        })
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.trim_start_sec.is_none()
+            && self.trim_end_sec.is_none()
+            && normalize_fit_mode(&self.fit_mode) == "pad"
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SequenceInsertClip {
+    pub id: String,
+    pub name: String,
+    pub asset_id: String,
+    pub position: String, // "opening" | "after_cut" | "ending"
+    pub after_cut_id: Option<String>,
+    pub after_cut_number: Option<i32>,
+    pub order: i32,
+    pub enabled: bool,
+    pub trim_start_sec: Option<f64>,
+    pub trim_end_sec: Option<f64>,
+    pub fit_mode: String, // "pad" | "crop"
+}
+
+impl SequenceInsertClip {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        m.insert("id".into(), JsonValue::Str(self.id.clone()));
+        m.insert("name".into(), JsonValue::Str(self.name.clone()));
+        m.insert("asset_id".into(), JsonValue::Str(self.asset_id.clone()));
+        m.insert("position".into(), JsonValue::Str(self.position.clone()));
+        m.insert(
+            "after_cut_id".into(),
+            self.after_cut_id
+                .clone()
+                .map(JsonValue::Str)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "after_cut_number".into(),
+            self.after_cut_number
+                .map(|n| JsonValue::Number(n as f64))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert("order".into(), JsonValue::Number(self.order as f64));
+        m.insert("enabled".into(), JsonValue::Bool(self.enabled));
+        m.insert(
+            "trim_start_sec".into(),
+            self.trim_start_sec
+                .map(JsonValue::Number)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "trim_end_sec".into(),
+            self.trim_end_sec
+                .map(JsonValue::Number)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert("fit_mode".into(), JsonValue::Str(normalize_fit_mode(&self.fit_mode)));
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let asset_id = v.get_str("asset_id")?.trim().to_string();
+        if asset_id.is_empty() {
+            return None;
+        }
+        let id = v
+            .get_str("id")
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| make_unique_id("ins"));
+        let position = normalize_insert_position(v.get_str("position").unwrap_or("opening"))
+            .unwrap_or_else(|| "opening".to_string());
+        let after_cut_id = v
+            .get_str("after_cut_id")
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from);
+        let after_cut_number = v.get_i64("after_cut_number").map(|n| n as i32);
+        let trim_start_sec = v
+            .get("trim_start_sec")
+            .and_then(JsonValue::as_f64)
+            .filter(|x| x.is_finite() && *x >= 0.0);
+        let trim_end_sec = v
+            .get("trim_end_sec")
+            .and_then(JsonValue::as_f64)
+            .filter(|x| x.is_finite() && *x > 0.0);
+        Some(Self {
+            id,
+            name: v.get_str("name").unwrap_or("").to_string(),
+            asset_id,
+            position,
+            after_cut_id,
+            after_cut_number,
+            order: v.get_i64("order").unwrap_or(0) as i32,
+            enabled: v.get_bool("enabled").unwrap_or(true),
+            trim_start_sec,
+            trim_end_sec,
+            fit_mode: normalize_fit_mode(v.get_str("fit_mode").unwrap_or("pad")),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SequenceEditConfig {
+    pub cut_edits: BTreeMap<String, CutSequenceEdit>,
+    pub inserts: Vec<SequenceInsertClip>,
+}
+
+impl SequenceEditConfig {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = JsonValue::obj();
+        let mut cmap = JsonValue::obj();
+        for (k, v) in &self.cut_edits {
+            cmap.insert(k.clone(), v.to_json());
+        }
+        m.insert("cut_edits".into(), JsonValue::from_obj(cmap));
+        m.insert(
+            "inserts".into(),
+            JsonValue::Array(self.inserts.iter().map(SequenceInsertClip::to_json).collect()),
+        );
+        JsonValue::from_obj(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Self {
+        let mut cut_edits = BTreeMap::new();
+        if let Some(obj) = v.get("cut_edits").and_then(JsonValue::as_object) {
+            for (k, ev) in obj {
+                if let Some(ce) = CutSequenceEdit::from_json(ev, Some(k)) {
+                    if !ce.is_default() {
+                        cut_edits.insert(ce.cut_id.clone(), ce);
+                    }
+                }
+            }
+        }
+        let inserts = v
+            .get("inserts")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(SequenceInsertClip::from_json).collect())
+            .unwrap_or_default();
+        Self { cut_edits, inserts }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct RenderRecord {
     pub id: String,
     pub name: String,
@@ -745,6 +1028,9 @@ pub struct RenderRecord {
     pub end_cut: i32,
     pub file_name: String,
     pub duration_sec: f64,
+    pub width: Option<usize>,
+    pub height: Option<usize>,
+    pub fps: Option<usize>,
     pub segments: JsonValue,
 }
 
@@ -758,6 +1044,24 @@ impl RenderRecord {
         m.insert("end_cut".into(), JsonValue::Number(self.end_cut as f64));
         m.insert("file_name".into(), JsonValue::Str(self.file_name.clone()));
         m.insert("duration_sec".into(), JsonValue::Number(self.duration_sec));
+        m.insert(
+            "width".into(),
+            self.width
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "height".into(),
+            self.height
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "fps".into(),
+            self.fps
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        );
         m.insert("segments".into(), self.segments.clone());
         JsonValue::from_obj(m)
     }
@@ -771,6 +1075,9 @@ impl RenderRecord {
             end_cut: v.get_i64("end_cut").unwrap_or(0) as i32,
             file_name: v.get_str("file_name")?.to_string(),
             duration_sec: v.get_f64("duration_sec").unwrap_or(0.0),
+            width: v.get_u64("width").map(|n| n as usize),
+            height: v.get_u64("height").map(|n| n as usize),
+            fps: v.get_u64("fps").map(|n| n as usize),
             segments: v
                 .get("segments")
                 .cloned()
@@ -785,12 +1092,19 @@ pub struct ProjectData {
     pub name: String,
     pub work_title: String,
     pub comment: String,
+    pub script: String,
+    pub script_history: Vec<HistoryEntry>,
+    pub previz_history: Vec<HistoryEntry>,
     pub created_at: u64,
     pub updated_at: u64,
     pub default_width: usize,
     pub default_height: usize,
     pub default_fps: usize,
+    pub render_width: Option<usize>,
+    pub render_height: Option<usize>,
+    pub render_fps: Option<usize>,
     pub last_selected_cut_id: Option<String>,
+    pub sequence_edit: SequenceEditConfig,
     pub assets: BTreeMap<String, AssetMeta>,
     pub cuts: Vec<CutRecord>,
     pub takes: Vec<TakeRecord>,
@@ -804,11 +1118,38 @@ impl ProjectData {
         m.insert("name".into(), JsonValue::Str(self.name.clone()));
         m.insert("work_title".into(), JsonValue::Str(self.work_title.clone()));
         m.insert("comment".into(), JsonValue::Str(self.comment.clone()));
+        m.insert("script".into(), JsonValue::Str(self.script.clone()));
+        m.insert(
+            "script_history".into(),
+            JsonValue::Array(self.script_history.iter().map(HistoryEntry::to_json).collect()),
+        );
+        m.insert(
+            "previz_history".into(),
+            JsonValue::Array(self.previz_history.iter().map(HistoryEntry::to_json).collect()),
+        );
         m.insert("created_at".into(), JsonValue::Number(self.created_at as f64));
         m.insert("updated_at".into(), JsonValue::Number(self.updated_at as f64));
         m.insert("default_width".into(), JsonValue::Number(self.default_width as f64));
         m.insert("default_height".into(), JsonValue::Number(self.default_height as f64));
         m.insert("default_fps".into(), JsonValue::Number(self.default_fps as f64));
+        m.insert(
+            "render_width".into(),
+            self.render_width
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "render_height".into(),
+            self.render_height
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "render_fps".into(),
+            self.render_fps
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        );
         m.insert(
             "last_selected_cut_id".into(),
             self.last_selected_cut_id
@@ -816,6 +1157,7 @@ impl ProjectData {
                 .map(JsonValue::Str)
                 .unwrap_or(JsonValue::Null),
         );
+        m.insert("sequence_edit".into(), self.sequence_edit.to_json());
 
         let mut amap = JsonValue::obj();
         for (k, v) in &self.assets {
@@ -861,20 +1203,48 @@ impl ProjectData {
             .and_then(JsonValue::as_array)
             .map(|a| a.iter().filter_map(RenderRecord::from_json).collect())
             .unwrap_or_default();
+        let sequence_edit = v
+            .get("sequence_edit")
+            .map(SequenceEditConfig::from_json)
+            .unwrap_or_default();
+        let script_history = v
+            .get("script_history")
+            .map(HistoryEntry::parse_array)
+            .unwrap_or_default();
+        let previz_history = v
+            .get("previz_history")
+            .map(HistoryEntry::parse_array)
+            .unwrap_or_default();
         Some(Self {
             id: v.get_str("id")?.to_string(),
             name: v.get_str("name").unwrap_or("Untitled").to_string(),
             work_title: v.get_str("work_title").unwrap_or("").to_string(),
             comment: v.get_str("comment").unwrap_or("").to_string(),
+            script: v.get_str("script").unwrap_or("").to_string(),
+            script_history,
+            previz_history,
             created_at: v.get_u64("created_at").unwrap_or(0),
             updated_at: v.get_u64("updated_at").unwrap_or(0),
             default_width: v.get_u64("default_width").unwrap_or(1280) as usize,
             default_height: v.get_u64("default_height").unwrap_or(704) as usize,
             default_fps: v.get_u64("default_fps").unwrap_or(24) as usize,
+            render_width: v
+                .get_u64("render_width")
+                .filter(|&n| n >= 64)
+                .map(|n| normalize_render_dim(n as usize)),
+            render_height: v
+                .get_u64("render_height")
+                .filter(|&n| n >= 64)
+                .map(|n| normalize_render_dim(n as usize)),
+            render_fps: v
+                .get_u64("render_fps")
+                .filter(|&n| n >= 1)
+                .map(|n| (n as usize).clamp(1, 120)),
             last_selected_cut_id: v
                 .get_str("last_selected_cut_id")
                 .filter(|s| !s.is_empty())
                 .map(String::from),
+            sequence_edit,
             assets,
             cuts,
             takes,
@@ -893,6 +1263,24 @@ impl ProjectData {
         m.insert("default_width".into(), JsonValue::Number(self.default_width as f64));
         m.insert("default_height".into(), JsonValue::Number(self.default_height as f64));
         m.insert("default_fps".into(), JsonValue::Number(self.default_fps as f64));
+        m.insert(
+            "render_width".into(),
+            self.render_width
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "render_height".into(),
+            self.render_height
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "render_fps".into(),
+            self.render_fps
+                .map(|v| JsonValue::Number(v as f64))
+                .unwrap_or(JsonValue::Null),
+        );
         m.insert("cut_count".into(), JsonValue::Number(self.cuts.len() as f64));
         m.insert("take_count".into(), JsonValue::Number(self.takes.len() as f64));
         m.insert("render_count".into(), JsonValue::Number(self.renders.len() as f64));
@@ -972,12 +1360,19 @@ impl ProjectStore {
             },
             work_title: String::new(),
             comment: String::new(),
+            script: String::new(),
+            script_history: Vec::new(),
+            previz_history: Vec::new(),
             created_at: now,
             updated_at: now,
-            default_width: width,
-            default_height: height,
-            default_fps: fps,
+            default_width: align_cut_default_dim(width),
+            default_height: align_cut_default_dim(height),
+            default_fps: fps.clamp(8, 60),
+            render_width: Some(normalize_render_dim(width)),
+            render_height: Some(normalize_render_dim(height)),
+            render_fps: Some(fps.clamp(1, 120)),
             last_selected_cut_id: Some(initial_cut_id.clone()),
+            sequence_edit: SequenceEditConfig::default(),
             assets: BTreeMap::new(),
             cuts: vec![CutRecord::new(initial_cut_id, 0, "Cut 0".to_string(), now)],
             takes: Vec::new(),
@@ -1034,7 +1429,7 @@ impl ProjectStore {
             }
         }
         let default_ext = match kind {
-            "ref_video" => "mp4",
+            "ref_video" | "seq_video" => "mp4",
             "audio" => "wav",
             _ => "png",
         };
@@ -1047,6 +1442,7 @@ impl ProjectStore {
             size: bytes.len() as u64,
             created_at: now_unix_secs(),
             prompt: String::new(),
+            negative_prompt: String::new(),
         };
         let dst = adir.join(meta.file_name());
         if !dst.is_file() {
@@ -1177,6 +1573,12 @@ impl ProjectStore {
                 if !sfx.asset.is_empty() {
                     still_referenced.insert(sfx.asset.clone());
                 }
+            }
+        }
+        // Protect external videos referenced in sequence_edit inserts
+        for ins in &proj.sequence_edit.inserts {
+            if !ins.asset_id.is_empty() {
+                still_referenced.insert(ins.asset_id.clone());
             }
         }
         let adir = self.assets_dir(&proj.id)?;

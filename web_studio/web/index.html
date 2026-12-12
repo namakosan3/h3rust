@@ -47,7 +47,8 @@
         <label for="projectSelect" data-i18n="project_label">プロジェクト</label>
         <select id="projectSelect"></select>
         <button id="btnNewProject" class="btn btn-sm" data-i18n="btn_new_project">+ 新規</button>
-        <button id="btnProjectDetails" class="btn btn-sm" data-i18n="btn_project_details" data-i18n-title="btn_project_details_tip" title="プロジェクト詳細（作品名・コメント・日時）を編集">📝 詳細</button>
+        <button id="btnProjectDetails" class="btn btn-sm" data-i18n="btn_project_details" data-i18n-title="btn_project_details_tip" title="プロジェクト詳細（作品名・脚本・更新歴・出力サイズ）を編集">📝 詳細</button>
+        <button id="btnReviewSummary" class="btn btn-sm" data-i18n="btn_review_summary" data-i18n-title="btn_review_summary_tip" title="脚本更新歴・プリビズ更新歴・全カットの修正歴／指摘事項を一元参照・エクスポート">📋 履歴・指摘</button>
         <button id="btnBackupProject" class="btn btn-sm" data-i18n="btn_backup_project" data-i18n-title="btn_backup_tip" title="選択中プロジェクトをZIPでバックアップ">📦 バックアップ</button>
         <button id="btnRestoreProject" class="btn btn-sm" data-i18n="btn_restore_project" data-i18n-title="btn_restore_tip" title="バックアップZIPから選択中プロジェクトを置き換えてリストア">📥 リストア</button>
       </div>
@@ -65,13 +66,17 @@
         <input type="checkbox" id="rdna4FastCheck" />
         <span data-i18n="rdna4_fast_label">RDNA4 高速化</span>
       </label>
-      <button id="btnEnhancerSettings" class="btn btn-sm btn-accent" data-i18n="btn_enhancer_settings">✨ エンハンサー設定</button>
-      <button id="btnVirtualQueues" class="btn btn-sm" data-i18n="btn_virtual_queues">🌐 仮想キュー</button>
       <div class="settings-menu-wrap">
-        <button type="button" id="btnSettingsGear" class="btn btn-sm btn-gear" data-i18n-title="settings_tip" title="設定（言語切替）" aria-haspopup="true" aria-expanded="false">⚙</button>
+        <button type="button" id="btnSettingsGear" class="btn btn-sm btn-gear" data-i18n-title="settings_tip" title="設定（エンハンサー・仮想キュー・言語）" aria-haspopup="true" aria-expanded="false">⚙</button>
         <div id="settingsPopover" class="settings-popover hidden" role="menu">
           <div class="settings-popover-head" data-i18n="settings_title">設定</div>
           <div class="settings-popover-body">
+            <div class="settings-section-label" data-i18n="settings_tools_label">機能設定</div>
+            <div class="lang-options settings-nav-options">
+              <button type="button" id="btnEnhancerSettings" class="lang-option settings-nav-item" role="menuitem"><span data-i18n="btn_enhancer_settings">✨ エンハンサー設定</span><span class="settings-nav-arrow">›</span></button>
+              <button type="button" id="btnVirtualQueues" class="lang-option settings-nav-item" role="menuitem"><span data-i18n="btn_virtual_queues">🌐 仮想キュー</span><span class="settings-nav-arrow">›</span></button>
+            </div>
+            <div class="settings-divider"></div>
             <div class="settings-section-label" data-i18n="language_label">Language / 言語</div>
             <div class="lang-options">
               <button type="button" class="lang-option" data-lang="ja"><span>日本語 (Japanese)</span><span class="lang-option-check">✓</span></button>
@@ -98,10 +103,14 @@
       <section class="card">
         <div class="card-head">
           <h2 data-i18n="seq_render_title">複数カット連続レンダリング</h2>
+          <div class="head-actions">
+            <button id="btnOpenSeqEdit" type="button" class="btn btn-sm btn-accent" data-i18n="btn_open_seq_edit">✂ カット編集</button>
+          </div>
         </div>
         <p class="hint" data-i18n="seq_render_hint">
           カット番号の開始〜終了を指定して連結します。カット番号が飛んでいる場合は飛ばしてつなぎ、途中フレームからつないだカットは自動でその終了点までトリムしてシームレスに連結します。
         </p>
+        <div id="seqRenderMetaBar" class="seq-meta-bar"></div>
         <div class="row-2">
           <div class="field">
             <label for="renderStartCut" data-i18n="render_start_cut">開始カット番号</label>
@@ -884,28 +893,120 @@
   </div>
 
   <!-- Project Details Modal -->
-  <div id="projectDetailsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-dialog modal-app-dialog modal-details">
+  <div id="projectDetailsModal" class="modal-backdrop modal-layer-mid hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-app-dialog modal-details modal-details-wide">
       <div class="modal-head">
         <span class="modal-title" data-i18n="pd_modal_title">📝 プロジェクト詳細</span>
-        <button type="button" id="btnCloseProjectDetails" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
+        <div class="head-actions">
+          <button type="button" id="btnPdOpenReviewSummary" class="btn btn-xs btn-accent" data-i18n="btn_review_summary">📋 履歴・指摘</button>
+          <button type="button" id="btnCloseProjectDetails" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
+        </div>
+      </div>
+      <div class="pd-tabs-bar">
+        <button type="button" class="pd-tab active" data-pd-tab="basic" data-i18n="pd_tab_basic">⚙ 基本・出力設定</button>
+        <button type="button" class="pd-tab" data-pd-tab="script" data-i18n="pd_tab_script">📜 脚本・更新歴</button>
       </div>
       <div class="app-dialog-body">
-        <div class="field">
-          <label for="pdNameInput" data-i18n="pd_name_label">プロジェクト名</label>
-          <input id="pdNameInput" type="text" />
+        <div id="pdTabBasic" class="pd-tab-panel">
+          <div class="field">
+            <label for="pdNameInput" data-i18n="pd_name_label">プロジェクト名</label>
+            <input id="pdNameInput" type="text" />
+          </div>
+          <div class="field">
+            <label for="pdWorkTitleInput" data-i18n="pd_work_title_label">作品名</label>
+            <input id="pdWorkTitleInput" type="text" data-i18n-placeholder="pd_work_title_ph" placeholder="例: 第3話「朝のキッチン」" />
+          </div>
+          <div class="field">
+            <div class="label-row">
+              <label for="pdCommentInput" data-i18n="pd_comment_label">コメント</label>
+              <div class="md-toggle" data-md-for="pdComment">
+                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              </div>
+            </div>
+            <textarea id="pdCommentInput" rows="3" data-i18n-placeholder="pd_comment_ph" placeholder="作品のメモや方針など（Markdown 対応）"></textarea>
+            <div id="pdCommentPreview" class="md-preview hidden"></div>
+          </div>
+          <div class="pd-render-box">
+            <div class="pd-render-title" data-i18n="pd_render_section">🎞 全体レンダリング出力サイズ・FPS（新規カット既定）</div>
+            <div class="field">
+              <label for="pdResPreset" data-i18n="pd_res_preset_label">解像度プリセット</label>
+              <select id="pdResPreset">
+                <option value="1280x704">1280 × 704 (16:9 H3標準)</option>
+                <option value="1920x1080">1920 × 1080 (16:9 Full HD)</option>
+                <option value="960x544">960 × 544 (16:9 軽量)</option>
+                <option value="704x1280">704 × 1280 (9:16 縦)</option>
+                <option value="1080x1920">1080 × 1920 (9:16 縦 Full HD)</option>
+                <option value="1024x1024">1024 × 1024 (1:1)</option>
+                <option value="custom" data-i18n="res_custom">カスタム</option>
+              </select>
+            </div>
+            <div class="grid-3">
+              <div class="field">
+                <label for="pdRenderWidth" data-i18n="pd_render_width">出力幅 (px)</label>
+                <input id="pdRenderWidth" type="number" step="2" min="64" max="3840" value="1280" />
+              </div>
+              <div class="field">
+                <label for="pdRenderHeight" data-i18n="pd_render_height">出力高さ (px)</label>
+                <input id="pdRenderHeight" type="number" step="2" min="64" max="3840" value="704" />
+              </div>
+              <div class="field">
+                <label for="pdRenderFps" data-i18n="pd_render_fps">出力 FPS</label>
+                <input id="pdRenderFps" type="number" step="1" min="1" max="120" value="24" />
+              </div>
+            </div>
+            <div id="pdRenderCutDefaultHint" class="hint" style="margin:4px 0 0"></div>
+          </div>
+          <div class="details-meta-row">
+            <div><span data-i18n="meta_created_at">作成日時</span>: <strong id="pdCreatedAt">—</strong></div>
+            <div><span data-i18n="meta_updated_at">最終更新</span>: <strong id="pdUpdatedAt">—</strong></div>
+          </div>
         </div>
-        <div class="field">
-          <label for="pdWorkTitleInput" data-i18n="pd_work_title_label">作品名</label>
-          <input id="pdWorkTitleInput" type="text" data-i18n-placeholder="pd_work_title_ph" placeholder="例: 第3話「朝のキッチン」" />
-        </div>
-        <div class="field">
-          <label for="pdCommentInput" data-i18n="pd_comment_label">コメント</label>
-          <textarea id="pdCommentInput" rows="4" data-i18n-placeholder="pd_comment_ph" placeholder="作品のメモや方針など"></textarea>
-        </div>
-        <div class="details-meta-row">
-          <div><span data-i18n="meta_created_at">作成日時</span>: <strong id="pdCreatedAt">—</strong></div>
-          <div><span data-i18n="meta_updated_at">最終更新</span>: <strong id="pdUpdatedAt">—</strong></div>
+
+        <div id="pdTabScript" class="pd-tab-panel hidden">
+          <div class="field">
+            <div class="label-row">
+              <label for="pdScriptInput" data-i18n="pd_script_label">📜 プロジェクト脚本（Markdown 対応）</label>
+              <div class="md-toggle" data-md-for="pdScript">
+                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              </div>
+            </div>
+            <textarea id="pdScriptInput" rows="6" data-i18n-placeholder="pd_script_ph" placeholder="作品全体の脚本・構成・プロットを Markdown で記述"></textarea>
+            <div id="pdScriptPreview" class="md-preview hidden"></div>
+          </div>
+
+          <div class="hist-log-box">
+            <div class="label-row">
+              <strong data-i18n="pd_script_hist_label">📝 脚本更新歴</strong>
+              <div class="md-toggle" data-md-for="pdScriptHistNew">
+                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              </div>
+            </div>
+            <div class="hist-add-row">
+              <textarea id="pdScriptHistNewInput" rows="2" data-i18n-placeholder="pd_script_hist_ph" placeholder="脚本の更新内容を入力（Markdown 対応）して「＋ 追加」"></textarea>
+              <div id="pdScriptHistNewPreview" class="md-preview hidden"></div>
+              <button type="button" id="btnAddScriptHistory" class="btn btn-xs btn-accent" data-i18n="btn_add_hist_entry">＋ 更新歴を追加</button>
+            </div>
+            <div id="pdScriptHistList" class="hist-entry-list"></div>
+          </div>
+
+          <div class="hist-log-box">
+            <div class="label-row">
+              <strong data-i18n="pd_previz_hist_label">🎬 プリビズ更新歴</strong>
+              <div class="md-toggle" data-md-for="pdPrevizHistNew">
+                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              </div>
+            </div>
+            <div class="hist-add-row">
+              <textarea id="pdPrevizHistNewInput" rows="2" data-i18n-placeholder="pd_previz_hist_ph" placeholder="プリビズの更新内容・調整方針を入力（Markdown 対応）して「＋ 追加」"></textarea>
+              <div id="pdPrevizHistNewPreview" class="md-preview hidden"></div>
+              <button type="button" id="btnAddPrevizHistory" class="btn btn-xs btn-accent" data-i18n="btn_add_hist_entry">＋ 更新歴を追加</button>
+            </div>
+            <div id="pdPrevizHistList" class="hist-entry-list"></div>
+          </div>
         </div>
       </div>
       <div class="app-dialog-foot">
@@ -916,7 +1017,7 @@
   </div>
 
   <!-- Cut Details Modal -->
-  <div id="cutDetailsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <div id="cutDetailsModal" class="modal-backdrop modal-layer-mid hidden" role="dialog" aria-modal="true">
     <div class="modal-dialog modal-app-dialog modal-details modal-details-wide">
       <div class="modal-head">
         <span id="cdModalTitle" class="modal-title" data-i18n="cd_modal_title">🎬 カット詳細</span>
@@ -972,11 +1073,30 @@
         </div>
         <div class="field">
           <div class="label-row">
+            <label for="cdReviewNotesInput" data-i18n="cd_review_notes_label">⚠ 指摘事項（取り直し理由・リテイク記録）</label>
+            <div class="md-toggle" data-md-for="cdReviewNotes">
+              <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+              <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+            </div>
+          </div>
+          <div class="quick-append-bar">
+            <input id="cdReviewAppendInput" type="text" data-i18n-placeholder="cd_review_append_ph" placeholder="新しい指摘事項（取り直し理由）を入力して「＋ 追加」..." />
+            <button type="button" id="btnCdReviewAppend" class="btn btn-xs btn-accent" data-i18n="btn_quick_append">＋ 追加</button>
+          </div>
+          <textarea id="cdReviewNotesInput" rows="3" data-i18n-placeholder="cd_review_notes_ph" placeholder="取り直しになった理由・崩れ箇所・演出面の指摘など（Markdown 対応）"></textarea>
+          <div id="cdReviewNotesPreview" class="md-preview hidden"></div>
+        </div>
+        <div class="field">
+          <div class="label-row">
             <label for="cdRevisionInput" data-i18n="cd_revision_label">修正内容歴</label>
             <div class="md-toggle" data-md-for="cdRevision">
               <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
               <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
             </div>
+          </div>
+          <div class="quick-append-bar">
+            <input id="cdRevisionAppendInput" type="text" data-i18n-placeholder="cd_revision_append_ph" placeholder="新しい更新内容を入力して「＋ 追加」..." />
+            <button type="button" id="btnCdRevisionAppend" class="btn btn-xs btn-accent" data-i18n="btn_quick_append">＋ 追加</button>
           </div>
           <textarea id="cdRevisionInput" rows="3" data-i18n-placeholder="cd_revision_ph" placeholder="日時と修正内容の履歴（Markdown 対応）"></textarea>
           <div id="cdRevisionPreview" class="md-preview hidden"></div>
@@ -1025,14 +1145,171 @@
             </div>
           </div>
           <div id="apDropZone" class="sfx-drop-zone" style="padding:6px">
-            <textarea id="apPromptInput" rows="7" data-i18n-placeholder="ap_prompt_ph" placeholder="このキーフレーム / 参照画像を生成したプロンプトを入力、または .txt / .md をここへドラッグ＆ドロップ"></textarea>
+            <textarea id="apPromptInput" rows="5" data-i18n-placeholder="ap_prompt_ph" placeholder="このキーフレーム / 参照画像を生成したプロンプトを入力、または .txt / .md をここへドラッグ＆ドロップ"></textarea>
             <div id="apPromptPreview" class="md-preview hidden"></div>
+          </div>
+        </div>
+        <div class="field" style="margin-top:8px">
+          <div class="label-row">
+            <label for="apNegPromptInput" data-i18n="ap_neg_prompt_label">ネガティブプロンプト（Markdown 対応）</label>
+            <div class="inline-controls">
+              <label class="btn btn-xs"><span data-i18n="ap_load_file">📄 ファイル読込</span><input id="apNegFileInput" type="file" accept=".txt,.md,.markdown,.json,text/*" class="hidden-file" /></label>
+              <div class="md-toggle" data-md-for="apNegPrompt">
+                <button type="button" class="md-tab active" data-md-mode="raw" data-i18n="md_raw">RAW</button>
+                <button type="button" class="md-tab" data-md-mode="preview" data-i18n="md_preview">プレビュー</button>
+              </div>
+            </div>
+          </div>
+          <div id="apNegDropZone" class="sfx-drop-zone" style="padding:6px">
+            <textarea id="apNegPromptInput" rows="4" data-i18n-placeholder="ap_neg_prompt_ph" placeholder="この素材のネガティブプロンプトを入力、または .txt / .md をここへドラッグ＆ドロップ"></textarea>
+            <div id="apNegPromptPreview" class="md-preview hidden"></div>
           </div>
         </div>
       </div>
       <div class="app-dialog-foot">
         <button type="button" id="btnCancelAssetPrompt" class="btn btn-sm" data-i18n="dlg_cancel">キャンセル</button>
         <button type="button" id="btnSaveAssetPrompt" class="btn btn-sm btn-primary" data-i18n="dlg_save_btn">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Unified Project History & Review Notes Modal -->
+  <div id="reviewSummaryModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-app-dialog modal-seq-edit">
+      <div class="modal-head">
+        <span class="modal-title" data-i18n="rs_sum_modal_title">📋 履歴・指摘事項まとめ（分析・振り返りビュー）</span>
+        <div class="head-actions">
+          <button type="button" id="btnRsCopyMd" class="btn btn-xs" data-i18n="rs_copy_md">📋 Markdown コピー</button>
+          <a id="btnRsDownloadMd" class="btn btn-xs btn-accent" href="#" data-i18n="rs_dl_md">⬇ Markdown</a>
+          <a id="btnRsDownloadJson" class="btn btn-xs" href="#" data-i18n="rs_dl_json">⬇ JSON</a>
+          <button type="button" id="btnCloseReviewSummary" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
+        </div>
+      </div>
+      <div class="app-dialog-body rs-summary-body">
+        <div id="rsStatsBar" class="rs-stats-bar"></div>
+        <div class="rs-filter-bar">
+          <div class="inline-controls">
+            <button type="button" class="btn btn-xs active" data-rs-filter="all" data-i18n="rs_filter_all">すべて</button>
+            <button type="button" class="btn btn-xs" data-rs-filter="review_notes" data-i18n="rs_filter_review">指摘事項あり</button>
+            <button type="button" class="btn btn-xs" data-rs-filter="revision_history" data-i18n="rs_filter_rev">修正歴あり</button>
+            <button type="button" class="btn btn-xs" data-rs-filter="with_any" data-i18n="rs_filter_any">記録ありのみ</button>
+          </div>
+          <label class="seq-field-inline" style="margin-left:auto">
+            <input type="checkbox" id="rsShowScriptCheck" />
+            <span data-i18n="rs_show_script">プロジェクト脚本を表示</span>
+          </label>
+          <input id="rsSearchInput" type="text" class="rs-search-input" data-i18n-placeholder="rs_search_ph" placeholder="キーワード絞り込み..." />
+        </div>
+        <div id="rsUnifiedBody" class="rs-unified-body"></div>
+      </div>
+      <div class="app-dialog-foot">
+        <button type="button" id="btnCloseReviewSummaryFoot" class="btn btn-sm" data-i18n="btn_close">✕ 閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sequence Cut Edit Modal -->
+  <div id="seqEditModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-app-dialog modal-seq-edit">
+      <div class="modal-head">
+        <span class="modal-title" data-i18n="se_modal_title">✂ 連続レンダリング・カット編集</span>
+        <div class="head-actions">
+          <button type="button" id="btnSeqEditOpenProjDetails" class="btn btn-xs" title="プロジェクト詳細で出力サイズ・FPSを変更"></button>
+          <span id="seqEditTotalDur" class="badge"></span>
+          <button type="button" id="btnCloseSeqEdit" class="btn btn-xs" data-i18n="btn_close">✕ 閉じる</button>
+        </div>
+      </div>
+      <div class="app-dialog-body seq-edit-body">
+        <!-- NLE Continuous Program Monitor & Interactive Visual Timeline -->
+        <div class="nle-workspace">
+          <div class="nle-monitor-wrap">
+            <div class="nle-monitor-screen">
+              <video id="seqNleVidA" class="nle-vid is-active" playsinline preload="auto"></video>
+              <video id="seqNleVidB" class="nle-vid" playsinline preload="auto"></video>
+              <div id="seqNleOverlayLabel" class="nle-overlay-label">—</div>
+              <div id="seqNleOverlayTrimTip" class="nle-overlay-tip hidden"></div>
+              <div id="seqNleEmptyOverlay" class="nle-empty-overlay" data-i18n="se_timeline_empty">再生可能な動画クリップがありません（生成済みカットまたは外部動画を追加してください）</div>
+            </div>
+            <div class="nle-transport-bar">
+              <div class="nle-transport-left">
+                <button type="button" id="btnNleToStart" class="btn btn-xs" title="先頭へ (Home)">⏮</button>
+                <button type="button" id="btnNlePrevClip" class="btn btn-xs" title="前のクリップへ">◀◀</button>
+                <button type="button" id="btnNleStepBack" class="btn btn-xs" title="1フレーム戻す (←)">-1f</button>
+                <button type="button" id="btnNlePlayPause" class="btn btn-xs btn-primary" title="連続再生 / 一時停止 (Space)" data-i18n="se_nle_play">▶ 連続再生</button>
+                <button type="button" id="btnNleStepFwd" class="btn btn-xs" title="1フレーム進む (→)">+1f</button>
+                <button type="button" id="btnNleNextClip" class="btn btn-xs" title="次のクリップへ">▶▶</button>
+                <button type="button" id="btnNleJoinPreview" class="btn btn-xs btn-accent" title="現在クリップの末尾2秒前〜次クリップ2秒先まで連続再生してつなぎ目を確認" data-i18n="se_join_preview">🔗 つなぎ目確認</button>
+              </div>
+              <div class="nle-transport-mid">
+                <button type="button" id="btnSeqMarkStart" class="btn btn-xs btn-accent" disabled title="現在位置を選択クリップの開始点にセット (I)" data-i18n="se_mark_start">[ 開始点 (I)</button>
+                <button type="button" id="btnSeqMarkEnd" class="btn btn-xs btn-accent" disabled title="現在位置を選択クリップの終了点にセット (O)" data-i18n="se_mark_end">終了点 (O) ]</button>
+                <button type="button" id="btnSeqClearTrim" class="btn btn-xs" disabled title="選択クリップのトリムを解除" data-i18n="se_clear_trim">↺ 解除</button>
+                <label class="nle-vol-wrap" title="プレビュー音量">🔊<input id="seqNleVolume" type="range" min="0" max="1" step="0.05" value="1" /></label>
+              </div>
+              <div class="nle-timecode-box">
+                <span id="seqNleGlobalTime" class="seq-preview-time">00:00.00 / 00:00.00</span>
+                <span id="seqPreviewTime" class="nle-clip-time">クリップ内 0.00s / 0.00s</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Interactive Multi-Clip Timeline Strip -->
+          <div class="nle-timeline-wrap">
+            <div class="nle-timeline-head">
+              <span id="seqPreviewLabel" class="nle-tl-hint" data-i18n="se_tl_hint">タイムラインをクリック／ドラッグで任意位置から連続再生・クリップ左右端ドラッグで開始／終了トリム</span>
+              <div class="nle-zoom-wrap">
+                <span data-i18n="se_zoom_label">縮尺</span>
+                <input id="seqNleZoom" type="range" min="20" max="150" step="5" value="55" />
+                <button type="button" id="btnNleZoomFit" class="btn btn-xs" data-i18n="se_zoom_fit">全体表示</button>
+              </div>
+            </div>
+            <div id="seqNleTrackScroll" class="nle-track-scroll">
+              <div id="seqNleCanvas" class="nle-canvas">
+                <div id="seqNleRuler" class="nle-ruler"></div>
+                <div id="seqNleTrack" class="nle-track"></div>
+                <div id="seqNlePlayhead" class="nle-playhead"><div class="nle-playhead-head"></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- External Inserted Videos (Opening / Between Cuts / Ending) -->
+        <div class="seq-section">
+          <div class="seq-section-head">
+            <h3 data-i18n="se_inserts_title">🎬 外部動画の差し込み（オープニング / カット間 / エンディング）</h3>
+            <div class="inline-controls">
+              <select id="seqInsertDefaultPos" class="seq-pos-select">
+                <option value="opening" data-i18n="se_pos_opening">オープニング（最初）</option>
+                <option value="after_cut" data-i18n="se_pos_after_cut">カットの後（間）</option>
+                <option value="ending" data-i18n="se_pos_ending">エンディング（終わり）</option>
+              </select>
+              <label class="btn btn-xs btn-accent">
+                <span data-i18n="se_add_insert_btn">＋ 外部動画を追加</span>
+                <input id="seqInsertFileInput" type="file" accept="video/*" multiple class="hidden-file" />
+              </label>
+            </div>
+          </div>
+          <div id="seqInsertDropZone" class="sfx-drop-zone seq-insert-drop">
+            <div class="hint" style="margin:0 0 6px" data-i18n="se_inserts_hint">
+              MP4 / MOV / WEBM などの動画ファイルをここにドラッグ＆ドロップ、または「＋ 外部動画を追加」から登録できます。
+            </div>
+            <div id="seqInsertsList" class="seq-rows"></div>
+          </div>
+        </div>
+
+        <!-- Per-Cut Start/End Trim & Fit Mode -->
+        <div class="seq-section">
+          <div class="seq-section-head">
+            <h3 data-i18n="se_cuts_title">🎞 各カットの開始・終了トリム＆フィット設定</h3>
+            <span class="hint" style="margin:0" data-i18n="se_cuts_hint">未入力時は自動連結ポイント／フル尺を使用。アスペクト比が異なる場合は Pad（黒帯）または Crop（切り抜き）を選択できます。</span>
+          </div>
+          <div id="seqCutsList" class="seq-rows"></div>
+        </div>
+      </div>
+      <div class="app-dialog-foot">
+        <button type="button" id="btnCancelSeqEdit" class="btn btn-sm" data-i18n="dlg_cancel">キャンセル</button>
+        <button type="button" id="btnSaveSeqEdit" class="btn btn-sm btn-accent" data-i18n="dlg_save_btn">保存</button>
+        <button type="button" id="btnSaveAndRenderSeq" class="btn btn-sm btn-primary" data-i18n="se_save_and_render">💾 保存して連続レンダリング実行</button>
       </div>
     </div>
   </div>

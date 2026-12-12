@@ -694,6 +694,7 @@ pub fn probe_remote_node(node: &RemoteNodeConfig, timeout_ms: u64) -> NodeProbeR
                         remote_node_id: Some(node.id.clone()),
                         remote_node_name: Some(node.name.clone()),
                         remote_pci_bus: Some(rbus),
+                        online: true,
                     });
                 }
             }
@@ -1139,6 +1140,7 @@ pub fn build_remote_synthetic_plan_inputs(
                 size: fs::metadata(&proj_path).map(|m| m.len()).unwrap_or(0),
                 created_at: 0,
                 prompt: String::new(),
+                negative_prompt: String::new(),
             },
         );
         Some(id)
@@ -1268,12 +1270,19 @@ pub fn build_remote_synthetic_plan_inputs(
         name: "Remote Cache".to_string(),
         work_title: String::new(),
         comment: String::new(),
+        script: String::new(),
+        script_history: Vec::new(),
+        previz_history: Vec::new(),
         created_at: 0,
         updated_at: 0,
         default_width: width,
         default_height: height,
         default_fps: fps,
+        render_width: None,
+        render_height: None,
+        render_fps: None,
         last_selected_cut_id: None,
+        sequence_edit: crate::store::SequenceEditConfig::default(),
         cuts: vec![CutRecord::new("remote".to_string(), 0, "Remote".to_string(), 0)],
         assets: asset_map,
         takes: Vec::new(),

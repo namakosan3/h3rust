@@ -15,14 +15,14 @@ use engine::{JobManager, JobMeta, ModelInventory, PendingEnhance, align_h3_frame
 use enhancer::{EnhanceContext, EnhancerConfig};
 use http::{HttpRequest, read_request_with_spool_dir, send_bytes, send_error, send_file, send_json};
 use json::JsonValue;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use store::{CutLinkSource, CutRecord, ProjectData, ProjectStore, SfxFileEntry, TakeAssets, TakeRecord, append_revision_line, encode_dialogue_param, make_unique_id, now_unix_secs, sanitize_id};
+use store::{CutLinkSource, CutRecord, ProjectData, ProjectStore, SfxFileEntry, TakeAssets, TakeRecord, append_revision_line, encode_dialogue_param, format_unix_iso, make_unique_id, now_unix_secs, sanitize_id};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
@@ -217,6 +217,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         ("GET", ["api", "projects"]) => handle_list_projects(&mut stream, &state),
         ("POST", ["api", "projects"]) => handle_create_project(&mut stream, &req, &state),
         ("GET", ["api", "projects", pid]) => handle_get_project(&mut stream, pid, &state),
+        ("GET", ["api", "projects", pid, "review-summary"]) => handle_get_review_summary(&mut stream, pid, &req, &state),
         ("GET", ["api", "projects", pid, "backup-info"]) => handle_backup_info(&mut stream, pid, &state),
         ("GET", ["api", "projects", pid, "backup"]) => handle_backup_project(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "restore"]) => handle_restore_project(&mut stream, pid, &req, &state),
@@ -235,6 +236,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         ("POST", ["api", "projects", pid, "generate"]) => handle_generate(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "takes", "delete"]) => handle_delete_takes(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "extract-frame"]) => handle_extract_frame(&mut stream, pid, &req, &state),
+        ("GET", ["api", "projects", pid, "sequence-edit"]) => handle_get_sequence_edit(&mut stream, pid, &state),
+        ("PUT", ["api", "projects", pid, "sequence-edit"]) => handle_put_sequence_edit(&mut stream, pid, &req, &state),
         ("POST", ["api", "projects", pid, "render-sequence"]) => handle_render_sequence(&mut stream, pid, &req, &state),
         ("DELETE", ["api", "projects", pid, "renders", rid]) => handle_delete_render(&mut stream, pid, rid, &state),
         ("GET", ["api", "queue"]) => {
@@ -466,19 +469,91 @@ fn handle_update_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
     if let Some(cm) = body.get_str("comment") {
         proj.comment = cm.to_string();
     }
+    if let Some(sc) = body.get_str("script") {
+        proj.script = sc.to_string();
+    }
+    let now_proj = now_unix_secs();
+    if let Some(sh_v) = body.get("script_history") {
+        proj.script_history = store::HistoryEntry::parse_array(sh_v);
+    }
+    if let Some(add_sh) = body.get_str("append_script_history") {
+        let trimmed = add_sh.trim();
+        if !trimmed.is_empty() {
+            proj.script_history
+                .push(store::HistoryEntry::new(trimmed.to_string(), now_proj));
+        }
+    }
+    if let Some(rm_id) = body.get_str("remove_script_history_id") {
+        proj.script_history.retain(|e| e.id != rm_id);
+    }
+    if let Some(ph_v) = body.get("previz_history") {
+        proj.previz_history = store::HistoryEntry::parse_array(ph_v);
+    }
+    if let Some(add_ph) = body.get_str("append_previz_history") {
+        let trimmed = add_ph.trim();
+        if !trimmed.is_empty() {
+            proj.previz_history
+                .push(store::HistoryEntry::new(trimmed.to_string(), now_proj));
+        }
+    }
+    if let Some(rm_id) = body.get_str("remove_previz_history_id") {
+        proj.previz_history.retain(|e| e.id != rm_id);
+    }
+    let has_explicit_dw = body.get_u64("default_width").is_some();
+    let has_explicit_dh = body.get_u64("default_height").is_some();
+    let has_explicit_df = body.get_u64("default_fps").is_some();
+    if let Some(v) = body.get("render_width") {
+        if v.is_null() {
+            proj.render_width = None;
+        } else if let Some(w) = v.as_u64() {
+            if w >= 64 {
+                let rw = store::normalize_render_dim(w as usize);
+                proj.render_width = Some(rw);
+                if !has_explicit_dw {
+                    proj.default_width = store::align_cut_default_dim(rw);
+                }
+            }
+        }
+    }
+    if let Some(v) = body.get("render_height") {
+        if v.is_null() {
+            proj.render_height = None;
+        } else if let Some(h) = v.as_u64() {
+            if h >= 64 {
+                let rh = store::normalize_render_dim(h as usize);
+                proj.render_height = Some(rh);
+                if !has_explicit_dh {
+                    proj.default_height = store::align_cut_default_dim(rh);
+                }
+            }
+        }
+    }
+    if let Some(v) = body.get("render_fps") {
+        if v.is_null() {
+            proj.render_fps = None;
+        } else if let Some(f) = v.as_u64() {
+            if f >= 1 && f <= 120 {
+                let rf = f as usize;
+                proj.render_fps = Some(rf);
+                if !has_explicit_df {
+                    proj.default_fps = rf.clamp(8, 60);
+                }
+            }
+        }
+    }
     if let Some(w) = body.get_u64("default_width") {
         if w >= 64 {
-            proj.default_width = w as usize;
+            proj.default_width = store::align_cut_default_dim(w as usize);
         }
     }
     if let Some(h) = body.get_u64("default_height") {
         if h >= 64 {
-            proj.default_height = h as usize;
+            proj.default_height = store::align_cut_default_dim(h as usize);
         }
     }
     if let Some(f) = body.get_u64("default_fps") {
         if f >= 1 && f <= 120 {
-            proj.default_fps = f as usize;
+            proj.default_fps = (f as usize).clamp(8, 60);
         }
     }
     if let Some(sel_v) = body.get("last_selected_cut_id") {
@@ -495,8 +570,38 @@ fn handle_update_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
     m.insert("name".into(), JsonValue::Str(proj.name.clone()));
     m.insert("work_title".into(), JsonValue::Str(proj.work_title.clone()));
     m.insert("comment".into(), JsonValue::Str(proj.comment.clone()));
+    m.insert("script".into(), JsonValue::Str(proj.script.clone()));
+    m.insert(
+        "script_history".into(),
+        JsonValue::Array(proj.script_history.iter().map(store::HistoryEntry::to_json).collect()),
+    );
+    m.insert(
+        "previz_history".into(),
+        JsonValue::Array(proj.previz_history.iter().map(store::HistoryEntry::to_json).collect()),
+    );
     m.insert("created_at".into(), JsonValue::Number(proj.created_at as f64));
     m.insert("updated_at".into(), JsonValue::Number(updated_at as f64));
+    m.insert("default_width".into(), JsonValue::Number(proj.default_width as f64));
+    m.insert("default_height".into(), JsonValue::Number(proj.default_height as f64));
+    m.insert("default_fps".into(), JsonValue::Number(proj.default_fps as f64));
+    m.insert(
+        "render_width".into(),
+        proj.render_width
+            .map(|v| JsonValue::Number(v as f64))
+            .unwrap_or(JsonValue::Null),
+    );
+    m.insert(
+        "render_height".into(),
+        proj.render_height
+            .map(|v| JsonValue::Number(v as f64))
+            .unwrap_or(JsonValue::Null),
+    );
+    m.insert(
+        "render_fps".into(),
+        proj.render_fps
+            .map(|v| JsonValue::Number(v as f64))
+            .unwrap_or(JsonValue::Null),
+    );
     m.insert(
         "last_selected_cut_id".into(),
         proj.last_selected_cut_id
@@ -505,6 +610,270 @@ fn handle_update_project(stream: &mut TcpStream, pid: &str, req: &HttpRequest, s
             .unwrap_or(JsonValue::Null),
     );
     send_json(stream, 200, &JsonValue::from_obj(m));
+}
+
+pub(crate) fn build_review_summary_json(
+    proj: &ProjectData,
+    include_script: bool,
+    include_script_history: bool,
+    include_previz_history: bool,
+    include_cuts: bool,
+    only_with_entries: bool,
+    cut_filter: &str, // "all" | "review_notes" | "revision_history"
+) -> JsonValue {
+    let mut sorted_cuts = proj.cuts.clone();
+    sorted_cuts.sort_by_key(|c| c.number);
+
+    let cuts_with_revisions = sorted_cuts
+        .iter()
+        .filter(|c| !c.revision_history.trim().is_empty())
+        .count();
+    let cuts_with_review_notes = sorted_cuts
+        .iter()
+        .filter(|c| !c.review_notes.trim().is_empty())
+        .count();
+
+    let mut m = JsonValue::obj();
+    m.insert("project_id".into(), JsonValue::Str(proj.id.clone()));
+    m.insert("name".into(), JsonValue::Str(proj.name.clone()));
+    m.insert("work_title".into(), JsonValue::Str(proj.work_title.clone()));
+    m.insert("created_at".into(), JsonValue::Str(format_unix_iso(proj.created_at)));
+    m.insert("updated_at".into(), JsonValue::Str(format_unix_iso(proj.updated_at)));
+
+    let mut stats = JsonValue::obj();
+    stats.insert("total_cuts".into(), JsonValue::Number(sorted_cuts.len() as f64));
+    stats.insert("cuts_with_revisions".into(), JsonValue::Number(cuts_with_revisions as f64));
+    stats.insert("cuts_with_review_notes".into(), JsonValue::Number(cuts_with_review_notes as f64));
+    stats.insert("script_history_count".into(), JsonValue::Number(proj.script_history.len() as f64));
+    stats.insert("previz_history_count".into(), JsonValue::Number(proj.previz_history.len() as f64));
+    m.insert("stats".into(), JsonValue::from_obj(stats));
+
+    if include_script {
+        m.insert("script".into(), JsonValue::Str(proj.script.clone()));
+    }
+    let map_hist = |list: &[store::HistoryEntry]| -> JsonValue {
+        JsonValue::Array(
+            list.iter()
+                .map(|e| {
+                    let mut em = JsonValue::obj();
+                    em.insert("id".into(), JsonValue::Str(e.id.clone()));
+                    em.insert("created_at".into(), JsonValue::Number(e.created_at as f64));
+                    em.insert("created_at_iso".into(), JsonValue::Str(format_unix_iso(e.created_at)));
+                    em.insert("content".into(), JsonValue::Str(e.content.clone()));
+                    JsonValue::from_obj(em)
+                })
+                .collect(),
+        )
+    };
+    if include_script_history {
+        m.insert("script_history".into(), map_hist(&proj.script_history));
+    }
+    if include_previz_history {
+        m.insert("previz_history".into(), map_hist(&proj.previz_history));
+    }
+    if include_cuts {
+        let mut cuts_arr = Vec::new();
+        for c in &sorted_cuts {
+            let has_rev = !c.revision_history.trim().is_empty();
+            let has_rn = !c.review_notes.trim().is_empty();
+            let keep = match cut_filter {
+                "review_notes" => has_rn,
+                "revision_history" => has_rev,
+                _ => !only_with_entries || has_rev || has_rn,
+            };
+            if !keep {
+                continue;
+            }
+            let mut cm = JsonValue::obj();
+            cm.insert("cut_id".into(), JsonValue::Str(c.id.clone()));
+            cm.insert("number".into(), JsonValue::Number(c.number as f64));
+            cm.insert("name".into(), JsonValue::Str(c.name.clone()));
+            cm.insert("scene_number".into(), JsonValue::Str(c.scene_number.clone()));
+            cm.insert("scene_name".into(), JsonValue::Str(c.scene_name.clone()));
+            cm.insert("adopted".into(), JsonValue::Bool(c.adopted));
+            cm.insert("revision_history".into(), JsonValue::Str(c.revision_history.clone()));
+            cm.insert("review_notes".into(), JsonValue::Str(c.review_notes.clone()));
+            cm.insert("updated_at".into(), JsonValue::Str(format_unix_iso(c.updated_at)));
+            cuts_arr.push(JsonValue::from_obj(cm));
+        }
+        m.insert("cuts".into(), JsonValue::Array(cuts_arr));
+    }
+    JsonValue::from_obj(m)
+}
+
+pub(crate) fn build_review_summary_markdown(
+    proj: &ProjectData,
+    include_script: bool,
+    include_script_history: bool,
+    include_previz_history: bool,
+    include_cuts: bool,
+    only_with_entries: bool,
+    cut_filter: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# {} — 履歴・指摘事項まとめ\n\n", proj.name));
+    if !proj.work_title.trim().is_empty() {
+        out.push_str(&format!("- **作品名**: {}\n", proj.work_title.trim()));
+    }
+    out.push_str(&format!("- **作成日時**: {}\n", format_unix_iso(proj.created_at)));
+    out.push_str(&format!("- **最終更新**: {}\n\n", format_unix_iso(proj.updated_at)));
+
+    if include_script && !proj.script.trim().is_empty() {
+        out.push_str("## プロジェクト脚本\n\n");
+        out.push_str(proj.script.trim());
+        out.push_str("\n\n");
+    }
+    if include_script_history {
+        out.push_str("## 脚本更新歴\n\n");
+        if proj.script_history.is_empty() {
+            out.push_str("_（記録なし）_\n\n");
+        } else {
+            for (i, e) in proj.script_history.iter().enumerate() {
+                out.push_str(&format!("### {}. [{}]\n\n{}\n\n", i + 1, format_unix_iso(e.created_at), e.content.trim()));
+            }
+        }
+    }
+    if include_previz_history {
+        out.push_str("## プリビズ更新歴\n\n");
+        if proj.previz_history.is_empty() {
+            out.push_str("_（記録なし）_\n\n");
+        } else {
+            for (i, e) in proj.previz_history.iter().enumerate() {
+                out.push_str(&format!("### {}. [{}]\n\n{}\n\n", i + 1, format_unix_iso(e.created_at), e.content.trim()));
+            }
+        }
+    }
+    if include_cuts {
+        out.push_str("## カット別 修正内容歴・指摘事項歴\n\n");
+        let mut sorted_cuts = proj.cuts.clone();
+        sorted_cuts.sort_by_key(|c| c.number);
+        let mut count = 0usize;
+        for c in &sorted_cuts {
+            let has_rev = !c.revision_history.trim().is_empty();
+            let has_rn = !c.review_notes.trim().is_empty();
+            let keep = match cut_filter {
+                "review_notes" => has_rn,
+                "revision_history" => has_rev,
+                _ => !only_with_entries || has_rev || has_rn,
+            };
+            if !keep {
+                continue;
+            }
+            count += 1;
+            let scene_part = if !c.scene_number.trim().is_empty() || !c.scene_name.trim().is_empty() {
+                format!(" [Scene {} {}]", c.scene_number.trim(), c.scene_name.trim())
+            } else {
+                String::new()
+            };
+            let adopt_part = if c.adopted { "" } else { " (不採用)" };
+            out.push_str(&format!("### Cut {} — {}{}{}\n\n", c.number, c.name, scene_part, adopt_part));
+            if has_rn {
+                out.push_str("#### 指摘事項（取り直し理由・リテイク記録）\n\n");
+                out.push_str(c.review_notes.trim());
+                out.push_str("\n\n");
+            }
+            if has_rev {
+                out.push_str("#### 修正内容歴\n\n");
+                out.push_str(c.revision_history.trim());
+                out.push_str("\n\n");
+            }
+            if !has_rn && !has_rev {
+                out.push_str("_（指摘事項・修正内容歴なし）_\n\n");
+            }
+        }
+        if count == 0 {
+            out.push_str("_（該当するカットなし）_\n\n");
+        }
+    }
+    out
+}
+
+fn handle_get_review_summary(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: &AppState) {
+    let st = state.store.lock().unwrap();
+    let proj = match st.load_project(pid) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(stream, 404, &e);
+            return;
+        }
+    };
+    let only_with_entries = req
+        .query
+        .get("only_with_entries")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    let include_script = req
+        .query
+        .get("include_script")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(true);
+    let cut_filter = req
+        .query
+        .get("cut_filter")
+        .map(|s| s.as_str())
+        .unwrap_or("all");
+    let fmt = req
+        .query
+        .get("format")
+        .map(|s| s.as_str())
+        .unwrap_or("json");
+    let download = req
+        .query
+        .get("download")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+
+    if fmt.eq_ignore_ascii_case("markdown") || fmt.eq_ignore_ascii_case("md") {
+        let md = build_review_summary_markdown(
+            &proj,
+            include_script,
+            true,
+            true,
+            true,
+            only_with_entries,
+            cut_filter,
+        );
+        let safe_name = sanitize_backup_file_stem(&proj.name, "project");
+        let cd = format!("attachment; filename=\"{}_review_summary.md\"", safe_name);
+        if download {
+            http::send_bytes_with_headers(
+                stream,
+                200,
+                "OK",
+                "text/markdown; charset=utf-8",
+                &[("Content-Disposition", &cd)],
+                md.as_bytes(),
+            );
+        } else {
+            http::send_bytes(stream, 200, "OK", "text/markdown; charset=utf-8", md.as_bytes());
+        }
+        return;
+    }
+
+    let jv = build_review_summary_json(
+        &proj,
+        include_script,
+        true,
+        true,
+        true,
+        only_with_entries,
+        cut_filter,
+    );
+    if download {
+        let safe_name = sanitize_backup_file_stem(&proj.name, "project");
+        let cd = format!("attachment; filename=\"{}_review_summary.json\"", safe_name);
+        let bytes = jv.to_pretty_string().into_bytes();
+        http::send_bytes_with_headers(
+            stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            &[("Content-Disposition", &cd)],
+            &bytes,
+        );
+    } else {
+        send_json(stream, 200, &jv);
+    }
 }
 
 fn handle_delete_project(stream: &mut TcpStream, pid: &str, state: &AppState) {
@@ -630,6 +999,9 @@ fn handle_update_cut(stream: &mut TcpStream, pid: &str, cid: &str, req: &HttpReq
     if let Some(rh) = body.get_str("revision_history") {
         cut.revision_history = rh.to_string();
     }
+    if let Some(rn) = body.get_str("review_notes") {
+        cut.review_notes = rn.to_string();
+    }
     if let Some(cm) = body.get_str("comment") {
         cut.comment = cm.to_string();
     }
@@ -639,6 +1011,9 @@ fn handle_update_cut(stream: &mut TcpStream, pid: &str, cid: &str, req: &HttpReq
     let now = now_unix_secs();
     if let Some(rev) = body.get_str("append_revision") {
         cut.revision_history = append_revision_line(&cut.revision_history, rev, now);
+    }
+    if let Some(rn_add) = body.get_str("append_review_note") {
+        cut.review_notes = append_revision_line(&cut.review_notes, rn_add, now);
     }
     if let Some(aid_v) = body.get("active_take_id") {
         cut.active_take_id = aid_v.as_str().map(String::from);
@@ -682,6 +1057,7 @@ fn handle_delete_cut(stream: &mut TcpStream, pid: &str, cid: &str, state: &AppSt
         }
     };
     proj.cuts.retain(|c| c.id != cid);
+    proj.sequence_edit.cut_edits.remove(cid);
     if let Err(e) = st.save_project(&proj) {
         send_error(stream, 500, &e);
         return;
@@ -749,6 +1125,9 @@ fn handle_update_asset(stream: &mut TcpStream, pid: &str, aid: &str, req: &HttpR
     };
     if let Some(p) = body.get_str("prompt") {
         meta.prompt = p.to_string();
+    }
+    if let Some(np) = body.get_str("negative_prompt") {
+        meta.negative_prompt = np.to_string();
     }
     let updated = meta.to_json();
     if let Err(e) = st.save_project(&proj) {
@@ -1482,6 +1861,138 @@ fn handle_extract_frame(stream: &mut TcpStream, pid: &str, req: &HttpRequest, st
     send_json(stream, 200, &JsonValue::from_obj(m));
 }
 
+fn handle_get_sequence_edit(stream: &mut TcpStream, pid: &str, state: &AppState) {
+    let st = state.store.lock().unwrap();
+    let proj = match st.load_project(pid) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(stream, 404, &e);
+            return;
+        }
+    };
+    match media::build_sequence_edit_overview(&state.cfg, &st, &proj) {
+        Ok(v) => send_json(stream, 200, &v),
+        Err(e) => send_error(stream, 500, &e),
+    }
+}
+
+fn handle_put_sequence_edit(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: &AppState) {
+    let body = match parse_body_json(req) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let st = state.store.lock().unwrap();
+    let mut proj = match st.load_project(pid) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(stream, 404, &e);
+            return;
+        }
+    };
+
+    if let Some(ce_v) = body.get("cut_edits") {
+        let mut new_edits = std::collections::BTreeMap::new();
+        match ce_v {
+            JsonValue::Object(map) => {
+                for (k, ev) in map {
+                    if let Some(ce) = store::CutSequenceEdit::from_json(ev, Some(k)) {
+                        if let (Some(ts), Some(te)) = (ce.trim_start_sec, ce.trim_end_sec) {
+                            if te <= ts + 0.05 {
+                                send_error(
+                                    stream,
+                                    400,
+                                    &format!("終了時間({:.2}秒)は開始時間({:.2}秒)より大きくしてください", te, ts),
+                                );
+                                return;
+                            }
+                        }
+                        if !ce.is_default() {
+                            new_edits.insert(ce.cut_id.clone(), ce);
+                        }
+                    }
+                }
+            }
+            JsonValue::Array(arr) => {
+                for ev in arr {
+                    if let Some(ce) = store::CutSequenceEdit::from_json(ev, None) {
+                        if let (Some(ts), Some(te)) = (ce.trim_start_sec, ce.trim_end_sec) {
+                            if te <= ts + 0.05 {
+                                send_error(
+                                    stream,
+                                    400,
+                                    &format!("終了時間({:.2}秒)は開始時間({:.2}秒)より大きくしてください", te, ts),
+                                );
+                                return;
+                            }
+                        }
+                        if !ce.is_default() {
+                            new_edits.insert(ce.cut_id.clone(), ce);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        proj.sequence_edit.cut_edits = new_edits;
+    }
+
+    if let Some(ins_arr) = body.get("inserts").and_then(JsonValue::as_array) {
+        let mut new_inserts = Vec::with_capacity(ins_arr.len());
+        for iv in ins_arr {
+            let Some(mut ins) = store::SequenceInsertClip::from_json(iv) else {
+                send_error(stream, 400, "無効な外部動画クリップ項目が含まれています (asset_id が必要)");
+                return;
+            };
+            if !proj.assets.contains_key(&ins.asset_id) {
+                send_error(stream, 400, &format!("アセットが見つかりません: {}", ins.asset_id));
+                return;
+            }
+            if let (Some(ts), Some(te)) = (ins.trim_start_sec, ins.trim_end_sec) {
+                if te <= ts + 0.05 {
+                    send_error(
+                        stream,
+                        400,
+                        &format!(
+                            "外部動画「{}」の終了時間({:.2}秒)は開始時間({:.2}秒)より大きくしてください",
+                            ins.name, te, ts
+                        ),
+                    );
+                    return;
+                }
+            }
+            // Keep after_cut_number synced when after_cut_id matches a cut
+            if ins.position == "after_cut" {
+                if let Some(ref cid) = ins.after_cut_id {
+                    if let Some(c) = proj.cuts.iter().find(|c| c.id == *cid) {
+                        ins.after_cut_number = Some(c.number);
+                    }
+                } else if let Some(cn) = ins.after_cut_number {
+                    if let Some(c) = proj.cuts.iter().find(|c| c.number == cn) {
+                        ins.after_cut_id = Some(c.id.clone());
+                    }
+                }
+            } else {
+                ins.after_cut_id = None;
+                ins.after_cut_number = None;
+            }
+            new_inserts.push(ins);
+        }
+        proj.sequence_edit.inserts = new_inserts;
+    }
+
+    if let Err(e) = st.save_project(&proj) {
+        send_error(stream, 500, &e);
+        return;
+    }
+    match media::build_sequence_edit_overview(&state.cfg, &st, &proj) {
+        Ok(v) => send_json(stream, 200, &v),
+        Err(e) => send_error(stream, 500, &e),
+    }
+}
+
 fn handle_render_sequence(stream: &mut TcpStream, pid: &str, req: &HttpRequest, state: &AppState) {
     let body = match parse_body_json(req) {
         Ok(b) => b,
@@ -1493,12 +2004,30 @@ fn handle_render_sequence(stream: &mut TcpStream, pid: &str, req: &HttpRequest, 
     let start_cut = body.get_i64("start_cut").unwrap_or(0) as i32;
     let end_cut = body.get_i64("end_cut").unwrap_or(9999) as i32;
     let name = body.get_str("name").unwrap_or("");
-    let mut out_overrides: HashMap<String, f64> = HashMap::new();
+    let mut opts = media::RenderSequenceOptions::default();
+    if let Some(inc) = body.get_bool("include_inserts") {
+        opts.include_inserts = inc;
+    }
+    if let Some(w) = body.get_u64("width") {
+        if w >= 64 {
+            opts.width_override = Some(w as usize);
+        }
+    }
+    if let Some(h) = body.get_u64("height") {
+        if h >= 64 {
+            opts.height_override = Some(h as usize);
+        }
+    }
+    if let Some(f) = body.get_u64("fps") {
+        if f >= 1 && f <= 120 {
+            opts.fps_override = Some(f as usize);
+        }
+    }
     if let Some(obj) = body.get("out_overrides").and_then(JsonValue::as_object) {
         for (k, v) in obj {
             if let Some(sec) = v.as_f64() {
                 if sec > 0.05 {
-                    out_overrides.insert(k.clone(), sec);
+                    opts.out_overrides.insert(k.clone(), sec);
                 }
             }
         }
@@ -1512,7 +2041,7 @@ fn handle_render_sequence(stream: &mut TcpStream, pid: &str, req: &HttpRequest, 
             return;
         }
     };
-    match media::render_cut_sequence(&state.cfg, &st, &mut proj, start_cut, end_cut, name, &out_overrides) {
+    match media::render_cut_sequence(&state.cfg, &st, &mut proj, start_cut, end_cut, name, &opts) {
         Ok(rec) => {
             let mut m = JsonValue::obj();
             m.insert("render".into(), rec.to_json());
@@ -1822,6 +2351,11 @@ pub(crate) fn collect_cut_referenced_asset_ids(proj: &ProjectData) -> HashSet<St
             if !sfx.asset.is_empty() {
                 ids.insert(sfx.asset.clone());
             }
+        }
+    }
+    for ins in &proj.sequence_edit.inserts {
+        if !ins.asset_id.is_empty() {
+            ids.insert(ins.asset_id.clone());
         }
     }
     ids

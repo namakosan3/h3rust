@@ -23,6 +23,7 @@ pub struct GpuInfo {
     pub remote_node_id: Option<String>,
     pub remote_node_name: Option<String>,
     pub remote_pci_bus: Option<String>,
+    pub online: bool,
 }
 
 impl GpuInfo {
@@ -49,6 +50,7 @@ impl GpuInfo {
         );
         m.insert("is_rdna4".into(), JsonValue::Bool(self.is_rdna4()));
         m.insert("is_remote".into(), JsonValue::Bool(self.is_remote()));
+        m.insert("online".into(), JsonValue::Bool(self.online));
         m.insert(
             "remote_node_id".into(),
             self.remote_node_id
@@ -154,6 +156,7 @@ pub fn detect_local_gpus(cfg: &AppConfig) -> Vec<GpuInfo> {
                         remote_node_id: None,
                         remote_node_name: None,
                         remote_pci_bus: None,
+                        online: true,
                     });
                 }
             }
@@ -187,6 +190,7 @@ pub fn detect_local_gpus(cfg: &AppConfig) -> Vec<GpuInfo> {
                             remote_node_id: None,
                             remote_node_name: None,
                             remote_pci_bus: None,
+                            online: true,
                         });
                     }
                 }
@@ -203,6 +207,20 @@ pub fn detect_gpus(cfg: &AppConfig) -> Vec<GpuInfo> {
     for p in probes {
         if p.online {
             gpus.extend(p.gpus);
+        } else {
+            gpus.push(GpuInfo {
+                device_id: -1,
+                name: p.node.name.clone(),
+                pci_bus: format!("{}@offline", p.node.id),
+                sm: String::new(),
+                free_gib: 0.0,
+                total_gib: 0.0,
+                util_pct: None,
+                remote_node_id: Some(p.node.id),
+                remote_node_name: Some(p.node.name),
+                remote_pci_bus: None,
+                online: false,
+            });
         }
     }
     gpus
@@ -1397,6 +1415,14 @@ struct QueuedTask {
     is_inbound_remote: bool,
 }
 
+pub(crate) fn remote_poll_backoff_ms(consecutive_errs: usize) -> u64 {
+    if consecutive_errs == 0 {
+        return 500;
+    }
+    let shift = (consecutive_errs - 1).min(4) as u32;
+    (500u64 << shift).min(5_000)
+}
+
 pub fn normalize_gpu_key(bus: &str) -> String {
     if let Some((node, rbus)) = crate::remote::parse_remote_gpu_key(bus) {
         return format!("{}@{}", node, rbus);
@@ -2029,36 +2055,64 @@ impl JobManager {
         );
 
         // 3. Poll progress & logs until remote job reaches terminal state
+        const POLL_MAX_CONSECUTIVE_ERRS: usize = 18;
+        const CANCEL_MAX_ATTEMPTS: usize = 5;
         let mut log_offset: usize = 0;
         let mut cancel_forwarded = false;
+        let mut cancel_attempts: usize = 0;
         let mut consecutive_errs: usize = 0;
         let mut final_status: String;
         let mut final_err: Option<String>;
         let mut remote_outputs: Vec<String> = Vec::new();
 
         loop {
-            if !cancel_forwarded && task.cancel_file.is_file() {
-                cancel_forwarded = true;
+            if !cancel_forwarded && cancel_attempts < CANCEL_MAX_ATTEMPTS && task.cancel_file.is_file() {
+                cancel_attempts += 1;
                 let cancel_url = format!("{}/api/remote/jobs/{}/cancel", base_url, remote_job_id);
-                let _ = crate::remote::http_request_json(
+                match crate::remote::http_request_json(
                     "POST",
                     &cancel_url,
                     tok,
                     None,
                     Duration::from_secs(3),
                     Duration::from_secs(10),
-                );
-                self.push_log(
-                    &task.job_id,
-                    format!("[Remote:{}] キャンセル要求を送信しました...", rspec.node.id),
-                    t0.elapsed().as_secs_f64(),
-                );
+                ) {
+                    Ok((200 | 202 | 204 | 404, _)) => {
+                        cancel_forwarded = true;
+                        self.push_log(
+                            &task.job_id,
+                            format!("[Remote:{}] キャンセル要求を送信しました", rspec.node.id),
+                            t0.elapsed().as_secs_f64(),
+                        );
+                    }
+                    Ok((code, _)) => {
+                        self.push_log(
+                            &task.job_id,
+                            format!(
+                                "[Remote:{}] キャンセル要求を再送予定 ({}/{}, HTTP {})",
+                                rspec.node.id, cancel_attempts, CANCEL_MAX_ATTEMPTS, code
+                            ),
+                            t0.elapsed().as_secs_f64(),
+                        );
+                    }
+                    Err(e) => {
+                        self.push_log(
+                            &task.job_id,
+                            format!(
+                                "[Remote:{}] キャンセル要求送信失敗 ({}/{}): {}",
+                                rspec.node.id, cancel_attempts, CANCEL_MAX_ATTEMPTS, e
+                            ),
+                            t0.elapsed().as_secs_f64(),
+                        );
+                    }
+                }
             }
 
             let poll_url = format!(
                 "{}/api/remote/jobs/{}?log_offset={}",
                 base_url, remote_job_id, log_offset
             );
+            let mut sleep_ms: u64 = 500;
             match crate::remote::http_request_json(
                 "GET",
                 &poll_url,
@@ -2068,7 +2122,17 @@ impl JobManager {
                 Duration::from_secs(15),
             ) {
                 Ok((200, val)) => {
-                    consecutive_errs = 0;
+                    if consecutive_errs > 0 {
+                        self.push_log(
+                            &task.job_id,
+                            format!(
+                                "[Remote:{}] 通信が復帰しました（{} 回リトライ後）",
+                                rspec.node.id, consecutive_errs
+                            ),
+                            t0.elapsed().as_secs_f64(),
+                        );
+                        consecutive_errs = 0;
+                    }
                     if let Some(logs) = val.get("logs").and_then(JsonValue::as_array) {
                         for l in logs {
                             if let Some(s) = l.as_str() {
@@ -2109,7 +2173,8 @@ impl JobManager {
                 }
                 Ok((code, val)) => {
                     consecutive_errs += 1;
-                    if consecutive_errs >= 6 {
+                    sleep_ms = remote_poll_backoff_ms(consecutive_errs);
+                    if consecutive_errs >= POLL_MAX_CONSECUTIVE_ERRS {
                         final_status = "failed".to_string();
                         final_err = Some(format!(
                             "仮想キュー進捗取得失敗 (HTTP {}): {}",
@@ -2118,21 +2183,43 @@ impl JobManager {
                         ));
                         break;
                     }
+                    if consecutive_errs == 1 || consecutive_errs % 3 == 0 {
+                        self.push_log(
+                            &task.job_id,
+                            format!(
+                                "[Remote:{}] 進捗取得リトライ中 ({}/{}, HTTP {}, {}ms待機)",
+                                rspec.node.id, consecutive_errs, POLL_MAX_CONSECUTIVE_ERRS, code, sleep_ms
+                            ),
+                            t0.elapsed().as_secs_f64(),
+                        );
+                    }
                 }
                 Err(e) => {
                     consecutive_errs += 1;
-                    if consecutive_errs >= 6 {
+                    sleep_ms = remote_poll_backoff_ms(consecutive_errs);
+                    if consecutive_errs >= POLL_MAX_CONSECUTIVE_ERRS {
                         final_status = "failed".to_string();
                         final_err = Some(format!("仮想キュー ({}) との通信が途絶えました: {}", rspec.node.name, e));
                         break;
                     }
+                    if consecutive_errs == 1 || consecutive_errs % 3 == 0 {
+                        self.push_log(
+                            &task.job_id,
+                            format!(
+                                "[Remote:{}] 一時通信断・再接続中 ({}/{}, {}ms待機): {}",
+                                rspec.node.id, consecutive_errs, POLL_MAX_CONSECUTIVE_ERRS, sleep_ms, e
+                            ),
+                            t0.elapsed().as_secs_f64(),
+                        );
+                    }
                 }
             }
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(sleep_ms));
         }
 
-        // 4. Pull generated outputs back into Main Studio's project outputs directory
+        // 4. Pull generated outputs back into Main Studio's project outputs directory (with retry)
         if final_status == "done" {
+            const DL_MAX_ATTEMPTS: usize = 3;
             set_phase(format!("仮想キュー ({}) から生成結果を回収中...", rspec.node.name), 96);
             let odir = task.out_prefix.parent().unwrap_or_else(|| Path::new("."));
             let _ = fs::create_dir_all(odir);
@@ -2146,28 +2233,52 @@ impl JobManager {
                 };
                 let dst = odir.join(&local_name);
                 let dl_url = format!("{}/api/remote/jobs/{}/outputs/{}", base_url, remote_job_id, kind);
-                match crate::remote::http_download_file(
-                    &dl_url,
-                    tok,
-                    &dst,
-                    Duration::from_secs(5),
-                    Duration::from_secs(300),
-                ) {
-                    Ok(200) => {
+                let mut ok = false;
+                let mut last_err = String::new();
+                for attempt in 1..=DL_MAX_ATTEMPTS {
+                    match crate::remote::http_download_file(
+                        &dl_url,
+                        tok,
+                        &dst,
+                        Duration::from_secs(5),
+                        Duration::from_secs(300),
+                    ) {
+                        Ok(200) => {
+                            self.push_log(
+                                &task.job_id,
+                                format!("[Remote:{}] Downloaded {}", rspec.node.id, local_name),
+                                t0.elapsed().as_secs_f64(),
+                            );
+                            ok = true;
+                            break;
+                        }
+                        Ok(code) if (400..500).contains(&code) && code != 408 && code != 429 => {
+                            last_err = format!("生成結果 ({}) の回収失敗 (HTTP {})", kind, code);
+                            break;
+                        }
+                        Ok(code) => {
+                            last_err = format!("生成結果 ({}) の回収失敗 (HTTP {})", kind, code);
+                        }
+                        Err(e) => {
+                            last_err = format!("生成結果 ({}) の回収エラー: {}", kind, e);
+                        }
+                    }
+                    if attempt < DL_MAX_ATTEMPTS {
+                        let wait_ms = 1000u64 << (attempt - 1);
                         self.push_log(
                             &task.job_id,
-                            format!("[Remote:{}] Downloaded {}", rspec.node.id, local_name),
+                            format!(
+                                "[Remote:{}] {} 回収リトライ ({}/{}, {}ms待機): {}",
+                                rspec.node.id, local_name, attempt, DL_MAX_ATTEMPTS, wait_ms, last_err
+                            ),
                             t0.elapsed().as_secs_f64(),
                         );
+                        thread::sleep(Duration::from_millis(wait_ms));
                     }
-                    Ok(code) => {
-                        pull_err = Some(format!("生成結果 ({}) の回収失敗 (HTTP {})", kind, code));
-                        break;
-                    }
-                    Err(e) => {
-                        pull_err = Some(format!("生成結果 ({}) の回収エラー: {}", kind, e));
-                        break;
-                    }
+                }
+                if !ok {
+                    pull_err = Some(last_err);
+                    break;
                 }
             }
             if let Some(e) = pull_err {
